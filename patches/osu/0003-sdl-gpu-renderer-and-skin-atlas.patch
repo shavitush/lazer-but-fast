@@ -1,10 +1,11 @@
-From f62de974e0fd246111f007bcfa4c163e82d4705a Mon Sep 17 00:00:00 2001
+From f84b6a655230ea494fe20a3a5044ed4231760f19 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 14:57:13 +0200
-Subject: [PATCH] Graphics: enable Vulkan unconditionally and remove legacy
- OpenGL helpers
+Date: Wed, 30 Dec 2026 01:24:00 +0200
+Subject: [PATCH] Graphics and Skinning: SDL_GPU renderer settings, 2048 px
+ skin atlases, and wrap probe
 
-Removes the Vulkan experimental filter in RendererSettings, removes obsolete Windows OpenGL NVAPI threaded-optimization hooks, and replaces duplicate PositionAndColourVertex / ES30 vertex attributes with framework Vertex2D and SDL_GPU-compatible attributes.
+- Enable Vulkan unconditionally in RendererSettings, remove obsolete Windows OpenGL NVAPI hooks, and switch game vertices off legacy ES30 attributes.
+- Configure Skin.Textures with 2048 px atlas pages and pass wrap modes in LegacySkinExtensions.GetTextures frame 0 probes.
 ---
  osu.Desktop/NVAPI.cs                          | 757 ------------------
  osu.Desktop/Program.cs                        |   6 -
@@ -13,7 +14,9 @@ Removes the Vulkan experimental filter in RendererSettings, removes obsolete Win
  osu.Game/Graphics/Sprites/LogoAnimation.cs    |   7 +-
  .../Sections/Graphics/RendererSettings.cs     |  13 +-
  osu.Game/Rulesets/Mods/ModFlashlight.cs       |   7 +-
- 7 files changed, 12 insertions(+), 815 deletions(-)
+ osu.Game/Skinning/LegacySkinExtensions.cs     |   2 +-
+ osu.Game/Skinning/Skin.cs                     |   2 +-
+ 9 files changed, 14 insertions(+), 817 deletions(-)
  delete mode 100644 osu.Desktop/NVAPI.cs
  delete mode 100644 osu.Game/Graphics/OpenGL/Vertices/PositionAndColourVertex.cs
 
@@ -798,7 +801,7 @@ index 354f62adea..c6ad87558c 100644
              AppDomain.CurrentDomain.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromMilliseconds(1000));
  
 diff --git a/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs b/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs
-index 629a3c1dd4..d38bc30d87 100644
+index 8ddb599c2e..173b70f8ec 100644
 --- a/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs
 +++ b/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs
 @@ -20,7 +20,6 @@
@@ -809,7 +812,7 @@ index 629a3c1dd4..d38bc30d87 100644
  
  namespace osu.Game.Rulesets.Osu.UI.Cursor
  {
-@@ -529,19 +528,19 @@ private record struct CursorTrailParameters
+@@ -405,19 +404,19 @@ private record struct CursorTrailParameters
          [StructLayout(LayoutKind.Sequential)]
          public struct TexturedTrailVertex : IEquatable<TexturedTrailVertex>, IVertex
          {
@@ -964,6 +967,29 @@ index bebeedbd55..aac9de9e89 100644
                          {
                              Position = v.Position,
                              Colour = v.Colour
--- 
-2.56.1
-
+diff --git a/osu.Game/Skinning/LegacySkinExtensions.cs b/osu.Game/Skinning/LegacySkinExtensions.cs
+index 0339194c9e..a2c9cf06ca 100644
+--- a/osu.Game/Skinning/LegacySkinExtensions.cs
++++ b/osu.Game/Skinning/LegacySkinExtensions.cs
+@@ -66,7 +66,7 @@ public static Texture[] GetTextures(this ISkin? source, string componentName, Wr
+             // find the first source which provides either the animated or non-animated version.
+             retrievalSource = (source as ISkinSource)?.FindProvider(s =>
+             {
+-                if (animatable && s.GetTexture(getFrameName(0)) != null)
++                if (animatable && s.GetTexture(getFrameName(0), wrapModeS, wrapModeT) != null)
+                     return true;
+ 
+                 return s.GetTexture(componentName, wrapModeS, wrapModeT) != null;
+diff --git a/osu.Game/Skinning/Skin.cs b/osu.Game/Skinning/Skin.cs
+index 28f9c482e5..86e5856df8 100644
+--- a/osu.Game/Skinning/Skin.cs
++++ b/osu.Game/Skinning/Skin.cs
+@@ -98,7 +98,7 @@ protected Skin(SkinInfo skin, IStorageResourceProvider? resources, IResourceStor
+                 store.AddStore(new RealmBackedResourceStore<SkinInfo>(SkinInfo, resources.Files, resources.RealmAccess));
+ 
+                 RecycleSamples();
+-                Textures = new TextureStore(resources.Renderer, CreateTextureLoaderStore(resources, store));
++                Textures = new TextureStore(resources.Renderer, CreateTextureLoaderStore(resources, store), maxAtlasSize: 2048);
+             }
+             else
+             {
