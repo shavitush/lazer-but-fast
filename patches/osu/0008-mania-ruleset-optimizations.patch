@@ -1,27 +1,30 @@
-From fed38c0e842931a766f7c48239bd78d95655e007 Mon Sep 17 00:00:00 2001
+From 2914c411210bade9c89f1a1e168e94540102bdb2 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 23:50:33 +0200
-Subject: [PATCH] Mania: optimize hold note layout, skinning, hit policy, and
- scrolling
+Date: Wed, 30 Dec 2026 01:24:03 +0200
+Subject: [PATCH] Mania: hold note layout, FastCircle Argon pieces, hit policy,
+ and scrolling optimizations
 
-- Flatten DrawableHoldNote containers, cache layout geometry and masking state, allocate sliding samples lazily only when PlaySlidingSamples is set, clear hold and miss state on recycle, and disable non-positional input traversal on DrawableHoldNoteHead and DrawableHoldNoteTail.
-- Consolidate LegacyBodyPiece and LegacyNotePiece textures and animations, avoiding mid-animation starts while unheld, and move per-hold-note legacy lights onto a shared Column overlay with generation-checked async skin loading.
-- Add allocation-free GetNextAliveObject and CollectAliveObjectsEndingBefore helpers in HitObjectContainer for OrderedHitPolicy.
-- Cache current-time relative positions and last control point interval index in SequentialScrollAlgorithm, fixing TimeAt when no control points exist.
-- Add TestSceneHoldNoteOptimizations covering hold note layout, animation alignment, shared hold lights, hit policy, and scroll algorithm parity.
+- Flatten DrawableHoldNote hierarchy with cached layout geometry and lazy sliding samples, share Column hold lights, replace LINQ lookups in OrderedHitPolicy, and cache positions in SequentialScrollAlgorithm.
+- Replace per-note masking containers across Argon note, hold-note, and key-area pieces with FastCircle, and remove spurious subtractionCache invalidations in DefaultBodyPiece.
 ---
  .../TestSceneHoldNoteOptimizations.cs         | 404 ++++++++++++++++++
  .../Objects/Drawables/DrawableHoldNote.cs     | 193 +++++----
  .../Objects/Drawables/DrawableHoldNoteHead.cs |   2 +
  .../Objects/Drawables/DrawableHoldNoteTail.cs |   2 +
- .../Skinning/Default/DefaultBodyPiece.cs      |  19 +-
+ .../Skinning/Argon/ArgonHoldBodyPiece.cs      |  10 +-
+ .../Skinning/Argon/ArgonHoldNoteHeadPiece.cs  |   2 +-
+ .../Argon/ArgonHoldNoteHittingLayer.cs        |   5 +-
+ .../Skinning/Argon/ArgonHoldNoteTailPiece.cs  |  83 ++--
+ .../Skinning/Argon/ArgonKeyArea.cs            |  13 +-
+ .../Skinning/Argon/ArgonNotePiece.cs          |  52 +--
+ .../Skinning/Default/DefaultBodyPiece.cs      |  21 +-
  .../Skinning/Legacy/LegacyBodyPiece.cs        | 178 +++-----
  .../Skinning/Legacy/LegacyNotePiece.cs        |  47 +-
  osu.Game.Rulesets.Mania/UI/Column.cs          | 194 ++++++++-
  .../UI/OrderedHitPolicy.cs                    |  29 +-
  osu.Game/Rulesets/UI/HitObjectContainer.cs    |  71 +++
  .../Algorithms/SequentialScrollAlgorithm.cs   |  56 ++-
- 11 files changed, 949 insertions(+), 246 deletions(-)
+ 17 files changed, 1027 insertions(+), 335 deletions(-)
  create mode 100644 osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
 
 diff --git a/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs b/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
@@ -793,8 +796,330 @@ index f435fcacb3..e8475a2aa1 100644
          public override bool OnPressed(KeyBindingPressEvent<ManiaAction> e) => false; // Handled by the hold note
  
          public override void OnReleased(KeyBindingReleaseEvent<ManiaAction> e)
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs
+index b0a14d27ab..8d57e65b25 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs
+@@ -27,10 +27,6 @@ public partial class ArgonHoldBodyPiece : CompositeDrawable, IHoldNoteBody
+         public ArgonHoldBodyPiece()
+         {
+             RelativeSizeAxes = Axes.Both;
+-
+-            // Without this, the width of the body will be slightly larger than the head/tail.
+-            Masking = true;
+-            CornerRadius = ArgonNotePiece.CORNER_RADIUS;
+         }
+ 
+         [BackgroundDependencyLoader(true)]
+@@ -38,7 +34,11 @@ private void load(DrawableHitObject? drawableObject)
+         {
+             InternalChildren = new[]
+             {
+-                background = new Box { RelativeSizeAxes = Axes.Both },
++                background = new FastCircle
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    CornerRadius = ArgonNotePiece.CORNER_RADIUS,
++                },
+                 hittingLayer = new ArgonHoldNoteHittingLayer()
+             };
+ 
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHeadPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHeadPiece.cs
+index b9cc73c75c..d913b855d0 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHeadPiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHeadPiece.cs
+@@ -9,7 +9,7 @@ namespace osu.Game.Rulesets.Mania.Skinning.Argon
+ {
+     internal partial class ArgonHoldNoteHeadPiece : ArgonNotePiece
+     {
+-        protected override Drawable CreateIcon() => new Circle
++        protected override Drawable CreateIcon() => new FastCircle
+         {
+             Anchor = Anchor.Centre,
+             Origin = Anchor.Centre,
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHittingLayer.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHittingLayer.cs
+index 9e7afa8b9e..5782f42a29 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHittingLayer.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteHittingLayer.cs
+@@ -4,12 +4,12 @@
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.Color4Extensions;
+ using osu.Framework.Graphics;
++using osu.Framework.Graphics.Shapes;
+ using osuTK.Graphics;
+-using Box = osu.Framework.Graphics.Shapes.Box;
+ 
+ namespace osu.Game.Rulesets.Mania.Skinning.Argon
+ {
+-    public partial class ArgonHoldNoteHittingLayer : Box
++    public partial class ArgonHoldNoteHittingLayer : FastCircle
+     {
+         public readonly Bindable<Color4> AccentColour = new Bindable<Color4>();
+         public readonly Bindable<bool> IsHitting = new Bindable<bool>();
+@@ -17,6 +17,7 @@ public partial class ArgonHoldNoteHittingLayer : Box
+         public ArgonHoldNoteHittingLayer()
+         {
+             RelativeSizeAxes = Axes.Both;
++            CornerRadius = ArgonNotePiece.CORNER_RADIUS;
+             Blending = BlendingParameters.Additive;
+             Alpha = 0;
+         }
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteTailPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteTailPiece.cs
+index 3c69a05003..ac6e836fd4 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteTailPiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldNoteTailPiece.cs
+@@ -1,6 +1,7 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using System;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.Color4Extensions;
+@@ -24,9 +25,9 @@ internal partial class ArgonHoldNoteTailPiece : CompositeDrawable
+         private readonly IBindable<ScrollingDirection> direction = new Bindable<ScrollingDirection>();
+         private readonly IBindable<Color4> accentColour = new Bindable<Color4>();
+ 
+-        private readonly Box foreground;
++        private readonly FastCircle foreground;
++        private readonly FastCircle foregroundHighlight;
+         private readonly ArgonHoldNoteHittingLayer hittingLayer;
+-        private readonly Box foregroundAdditive;
+ 
+         public ArgonHoldNoteTailPiece()
+         {
+@@ -35,45 +36,35 @@ public ArgonHoldNoteTailPiece()
+ 
+             InternalChildren = new Drawable[]
+             {
+-                new Container
++                new FastCircle
+                 {
+-                    RelativeSizeAxes = Axes.X,
+-                    Height = ArgonNotePiece.NOTE_HEIGHT,
++                    RelativeSizeAxes = Axes.Both,
+                     CornerRadius = ArgonNotePiece.CORNER_RADIUS,
+-                    Masking = true,
+-                    Children = new Drawable[]
+-                    {
+-                        new Box
+-                        {
+-                            RelativeSizeAxes = Axes.Both,
+-                            Colour = ColourInfo.GradientVertical(Color4.Black.Opacity(0), Colour4.Black),
+-                            // Avoid ugly single pixel overlap.
+-                            Height = 0.9f,
+-                        },
+-                        new Container
+-                        {
+-                            RelativeSizeAxes = Axes.Both,
+-                            Anchor = Anchor.BottomCentre,
+-                            Origin = Anchor.BottomCentre,
+-                            Height = ArgonNotePiece.NOTE_ACCENT_RATIO,
+-                            CornerRadius = ArgonNotePiece.CORNER_RADIUS,
+-                            Masking = true,
+-                            Children = new Drawable[]
+-                            {
+-                                foreground = new Box
+-                                {
+-                                    RelativeSizeAxes = Axes.Both,
+-                                },
+-                                hittingLayer = new ArgonHoldNoteHittingLayer(),
+-                                foregroundAdditive = new Box
+-                                {
+-                                    RelativeSizeAxes = Axes.Both,
+-                                    Blending = BlendingParameters.Additive,
+-                                    Height = 0.5f,
+-                                },
+-                            },
+-                        },
+-                    }
++                    Colour = ColourInfo.GradientVertical(Color4.Black.Opacity(0), Colour4.Black),
++                    // Avoid ugly single pixel overlap.
++                    Height = 0.9f,
++                },
++                foreground = new FastCircle
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    Anchor = Anchor.BottomCentre,
++                    Origin = Anchor.BottomCentre,
++                    Height = ArgonNotePiece.NOTE_ACCENT_RATIO,
++                    CornerRadius = ArgonNotePiece.CORNER_RADIUS,
++                },
++                foregroundHighlight = new FastCircle
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    RelativePositionAxes = Axes.Y,
++                    Y = 1 - ArgonNotePiece.NOTE_ACCENT_RATIO,
++                    Height = ArgonNotePiece.NOTE_ACCENT_RATIO * 0.5f,
++                    CornerRadius = ArgonNotePiece.CORNER_RADIUS,
++                },
++                hittingLayer = new ArgonHoldNoteHittingLayer
++                {
++                    Anchor = Anchor.BottomCentre,
++                    Origin = Anchor.BottomCentre,
++                    Height = ArgonNotePiece.NOTE_ACCENT_RATIO,
+                 },
+             };
+         }
+@@ -113,12 +104,16 @@ private void onDirectionChanged(ValueChangedEvent<ScrollingDirection> direction)
+ 
+         private void onAccentChanged(ValueChangedEvent<Color4> accent)
+         {
+-            foreground.Colour = accent.NewValue.Darken(0.6f); // matches body
++            Color4 baseColour = accent.NewValue.Darken(0.6f); // matches body
++            foreground.Colour = baseColour;
++
++            Color4 highlightTop = new Color4(
++                Math.Min(1f, baseColour.R + accent.NewValue.R * 0.4f),
++                Math.Min(1f, baseColour.G + accent.NewValue.G * 0.4f),
++                Math.Min(1f, baseColour.B + accent.NewValue.B * 0.4f),
++                baseColour.A);
+ 
+-            foregroundAdditive.Colour = ColourInfo.GradientVertical(
+-                accent.NewValue.Opacity(0.4f),
+-                accent.NewValue.Opacity(0)
+-            );
++            foregroundHighlight.Colour = ColourInfo.GradientVertical(highlightTop, baseColour);
+         }
+ 
+         protected override void Dispose(bool isDisposing)
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonKeyArea.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonKeyArea.cs
+index 95e24f8811..d66a9c9abb 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonKeyArea.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonKeyArea.cs
+@@ -55,19 +55,14 @@ private void load(IScrollingInfo scrollingInfo)
+                 // This is to also allow the main background component to overlap the target line
+                 // and avoid an inner corner radius being shown below the target line.
+                 Height = Stage.HIT_TARGET_POSITION + ArgonNotePiece.CORNER_RADIUS * 2,
+-                Children = new[]
++                Children = new Drawable[]
+                 {
+-                    new Container
++                    background = new FastCircle
+                     {
+-                        Masking = true,
++                        Name = "Key gradient",
++                        Alpha = 0,
+                         RelativeSizeAxes = Axes.Both,
+                         CornerRadius = ArgonNotePiece.CORNER_RADIUS,
+-                        Child = background = new Box
+-                        {
+-                            Name = "Key gradient",
+-                            Alpha = 0,
+-                            RelativeSizeAxes = Axes.Both,
+-                        },
+                     },
+                     hitTargetLine = new Circle
+                     {
+diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonNotePiece.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonNotePiece.cs
+index 3a519283f1..a7f2823a56 100644
+--- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonNotePiece.cs
++++ b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonNotePiece.cs
+@@ -8,7 +8,6 @@
+ using osu.Framework.Graphics.Colour;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Shapes;
+-using osu.Framework.Graphics.Sprites;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.UI.Scrolling;
+ using osuTK;
+@@ -25,40 +24,30 @@ internal partial class ArgonNotePiece : CompositeDrawable
+         private readonly IBindable<ScrollingDirection> direction = new Bindable<ScrollingDirection>();
+         private readonly IBindable<Color4> accentColour = new Bindable<Color4>();
+ 
+-        private readonly Box colouredBox;
++        private readonly FastCircle colouredBox;
+ 
+         public ArgonNotePiece()
+         {
+             RelativeSizeAxes = Axes.X;
+             Height = NOTE_HEIGHT;
+ 
+-            CornerRadius = CORNER_RADIUS;
+-            Masking = true;
+-
+             InternalChildren = new[]
+             {
+-                new Box
++                new FastCircle
+                 {
+                     RelativeSizeAxes = Axes.Both,
++                    CornerRadius = CORNER_RADIUS,
+                     Colour = ColourInfo.GradientVertical(Color4.Black.Opacity(0), Colour4.Black)
+                 },
+-                new Container
++                colouredBox = new FastCircle
+                 {
+                     Anchor = Anchor.BottomLeft,
+                     Origin = Anchor.BottomLeft,
+                     RelativeSizeAxes = Axes.Both,
+                     Height = NOTE_ACCENT_RATIO,
+-                    Masking = true,
+                     CornerRadius = CORNER_RADIUS,
+-                    Children = new Drawable[]
+-                    {
+-                        colouredBox = new Box
+-                        {
+-                            RelativeSizeAxes = Axes.Both,
+-                        }
+-                    }
+                 },
+-                new Circle
++                new FastCircle
+                 {
+                     Anchor = Anchor.BottomLeft,
+                     Origin = Anchor.BottomLeft,
+@@ -69,16 +58,31 @@ public ArgonNotePiece()
+             };
+         }
+ 
+-        protected virtual Drawable CreateIcon() => new SpriteIcon
++        protected virtual Drawable CreateIcon() => new Container
+         {
+             Anchor = Anchor.Centre,
+             Origin = Anchor.Centre,
+             Y = 4,
+-            // TODO: replace with a non-squashed version.
+-            // The 0.7f height scale should be removed.
+-            Icon = FontAwesome.Solid.AngleDown,
+-            Size = new Vector2(20),
+-            Scale = new Vector2(1, 0.7f)
++            Size = new Vector2(14, 8),
++            Children = new Drawable[]
++            {
++                new FastCircle
++                {
++                    Anchor = Anchor.Centre,
++                    Origin = Anchor.Centre,
++                    Size = new Vector2(10, 3),
++                    X = -3.2f,
++                    Rotation = 35,
++                },
++                new FastCircle
++                {
++                    Anchor = Anchor.Centre,
++                    Origin = Anchor.Centre,
++                    Size = new Vector2(10, 3),
++                    X = 3.2f,
++                    Rotation = -35,
++                },
++            }
+         };
+ 
+         [BackgroundDependencyLoader(true)]
+@@ -96,10 +100,6 @@ private void load(IScrollingInfo scrollingInfo, DrawableHitObject? drawableObjec
+ 
+         private void onDirectionChanged(ValueChangedEvent<ScrollingDirection> direction)
+         {
+-            colouredBox.Anchor = colouredBox.Origin = direction.NewValue == ScrollingDirection.Up
+-                ? Anchor.TopCentre
+-                : Anchor.BottomCentre;
+-
+             Scale = new Vector2(1, direction.NewValue == ScrollingDirection.Up ? -1 : 1);
+         }
+ 
 diff --git a/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs
-index 67792e9027..c0e13faf6f 100644
+index 67792e9027..ff12704d1b 100644
 --- a/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs
 +++ b/osu.Game.Rulesets.Mania/Skinning/Default/DefaultBodyPiece.cs
 @@ -54,7 +54,16 @@ private void load(DrawableHitObject? drawableObject)
@@ -830,6 +1155,15 @@ index 67792e9027..c0e13faf6f 100644
              private void onAccentChanged(ValueChangedEvent<Color4> accent)
              {
                  foregroundBuffer.Colour = accent.NewValue.Opacity(0.5f);
+@@ -136,8 +153,6 @@ private void onAccentChanged(ValueChangedEvent<Color4> accent)
+                     using (foregroundBuffer.BeginDelayedSequence(synchronisedOffset))
+                         foregroundBuffer.FadeColour(accent.NewValue.Lighten(0.2f), animation_length).Then().FadeColour(foregroundBuffer.Colour, animation_length).Loop();
+                 }
+-
+-                subtractionCache.Invalidate();
+             }
+ 
+             protected override void Update()
 diff --git a/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs
 index 74caf0d8ef..c5f1b666a2 100644
 --- a/osu.Game.Rulesets.Mania/Skinning/Legacy/LegacyBodyPiece.cs
@@ -1693,6 +2027,3 @@ index cc20d68ad9..fbeec7ff4b 100644
              positionMappings.Add(new PositionMapping(controlPoints[0].Time, controlPoints[0]));
  
              for (int i = 0; i < controlPoints.Count - 1; i++)
--- 
-2.56.1
-
