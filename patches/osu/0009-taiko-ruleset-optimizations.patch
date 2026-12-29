@@ -1,0 +1,471 @@
+From 1c429d62583346b2ea0ffb332ef6d8d834e44774 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:03 +0200
+Subject: [PATCH] Taiko: reuse pooled drawable pieces and replace masked Argon
+ rings with FastCircle
+
+Reuse pooled piece instances across Taiko hit, drumroll, and swell drawables with clean skin invalidation, and replace masked Argon ring and circle containers with hollow FastCircle.
+---
+ .../Objects/Drawables/DrawableDrumRoll.cs     | 35 ++++++++++--
+ .../Objects/Drawables/DrawableDrumRollTick.cs |  3 +-
+ .../Objects/Drawables/DrawableHit.cs          | 56 ++++++++++++++++---
+ .../Drawables/DrawableTaikoHitObject.cs       |  6 +-
+ .../DrawableTaikoStrongableHitObject.cs       |  1 -
+ .../Skinning/Argon/ArgonCentreCirclePiece.cs  | 13 +----
+ .../Skinning/Argon/ArgonCirclePiece.cs        | 47 +++++++++++++++-
+ .../Skinning/Argon/ArgonRimCirclePiece.cs     | 13 +----
+ .../Skinning/Argon/RingPiece.cs               | 22 ++++----
+ .../Skinning/Default/DefaultSwell.cs          |  5 ++
+ .../Skinning/Legacy/LegacySwell.cs            |  3 +
+ 11 files changed, 147 insertions(+), 57 deletions(-)
+
+diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs
+index f4dc1f18bd..23efa5693d 100644
+--- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs
++++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs
+@@ -41,6 +41,7 @@ public partial class DrawableDrumRoll : DrawableTaikoStrongableHitObject<DrumRol
+ 
+         private readonly Container tickContainer;
+         private SkinnableDrawable headPiece;
++        private readonly SkinnableDrawable[] cachedHeadPieces = new SkinnableDrawable[2];
+ 
+         private Color4 colourIdle;
+         private Color4 colourEngaged;
+@@ -80,17 +81,41 @@ protected override void LoadComplete()
+ 
+         protected override void RecreatePieces()
+         {
+-            if (headPiece != null)
+-                Content.Remove(headPiece, true);
++            if (HitObject == null)
++                return;
+ 
+             base.RecreatePieces();
+ 
+-            Content.Add(headPiece = createHeadPiece());
++            int headKey = HitObject.IsStrong ? 1 : 0;
++            if (headPiece != cachedHeadPieces[headKey] || headPiece == null)
++            {
++                if (headPiece != null && headPiece.Parent == Content)
++                    Content.Remove(headPiece, false);
++
++                headPiece = cachedHeadPieces[headKey] ??= createHeadPiece();
++                Content.Add(headPiece);
++            }
+ 
+             updateColour();
+             Height = HitObject.IsStrong ? TaikoStrongableHitObject.DEFAULT_STRONG_SIZE : TaikoHitObject.DEFAULT_SIZE;
+         }
+ 
++        protected override void Dispose(bool isDisposing)
++        {
++            base.Dispose(isDisposing);
++
++            if (isDisposing)
++            {
++                for (int i = 0; i < cachedHeadPieces.Length; i++)
++                {
++                    var piece = cachedHeadPieces[i];
++                    if (piece != null && piece != headPiece && piece.Parent == null)
++                        piece.Dispose();
++                    cachedHeadPieces[i] = null;
++                }
++            }
++        }
++
+         protected override void OnFree()
+         {
+             base.OnFree();
+@@ -190,9 +215,7 @@ private void updateColour(double fadeDuration = 0)
+ 
+             if (fadeDuration == 0)
+             {
+-                // fade duration is 0 when calling via `RecreatePieces()`.
+-                // in this case we want to apply the colour *without* using transforms.
+-                // using transforms may result in the application of colour being undone via `DrawableHitObject.UpdateState()` clearing transforms.
++                // UpdateState clears transforms, so apply the initial colour directly.
+                 if (MainPiece.Drawable is IHasAccentColour mainPieceWithAccentColour)
+                     mainPieceWithAccentColour.AccentColour = newColour;
+ 
+diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRollTick.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRollTick.cs
+index 0f0e2e849c..455c017c94 100644
+--- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRollTick.cs
++++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRollTick.cs
+@@ -48,7 +48,8 @@ protected override void OnApply()
+         protected override void RecreatePieces()
+         {
+             base.RecreatePieces();
+-            Size = new Vector2(HitObject.IsStrong ? TaikoStrongableHitObject.DEFAULT_STRONG_SIZE : TaikoHitObject.DEFAULT_SIZE);
++            if (HitObject != null)
++                Size = new Vector2(HitObject.IsStrong ? TaikoStrongableHitObject.DEFAULT_STRONG_SIZE : TaikoHitObject.DEFAULT_SIZE);
+         }
+ 
+         protected override void CheckForResult(bool userTriggered, double timeOffset)
+diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs
+index 4bf762a510..90f7c636e7 100644
+--- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs
++++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs
+@@ -43,6 +43,11 @@ public TaikoAction? HitAction
+         private readonly Bindable<bool> hitAnimations = new Bindable<bool>(true);
+         private readonly Bindable<HitType> type = new Bindable<HitType>();
+ 
++        private static readonly TaikoAction[] centre_actions = { TaikoAction.LeftCentre, TaikoAction.RightCentre };
++        private static readonly TaikoAction[] rim_actions = { TaikoAction.LeftRim, TaikoAction.RightRim };
++
++        private readonly SkinnableDrawable[] cachedPieces = new SkinnableDrawable[4];
++
+         private bool validActionPressed;
+         private double? lastPressHandleTime;
+ 
+@@ -67,7 +72,6 @@ private void load()
+         protected override void OnApply()
+         {
+             type.BindTo(HitObject.TypeBindable);
+-            // this doesn't need to be run inline as RecreatePieces is called by the base call below.
+             type.BindValueChanged(_ => Scheduler.AddOnce(RecreatePieces));
+ 
+             base.OnApply();
+@@ -75,8 +79,30 @@ protected override void OnApply()
+ 
+         protected override void RecreatePieces()
+         {
+-            updateActionsFromType();
+-            base.RecreatePieces();
++            if (HitObject == null)
++                return;
++
++            HitActions = HitObject.Type == HitType.Centre ? centre_actions : rim_actions;
++
++            int key = (HitObject.Type == HitType.Rim ? 2 : 0) | (HitObject.IsStrong ? 1 : 0);
++
++            if (MainPiece == null || MainPiece != cachedPieces[key])
++            {
++                if (MainPiece != null && MainPiece.Parent == Content)
++                    Content.Remove(MainPiece, false);
++
++                MainPiece = cachedPieces[key] ??= CreateMainPiece();
++
++                if (MainPiece != null)
++                    Content.Add(MainPiece);
++            }
++
++            if (MainPiece != null)
++            {
++                MainPiece.ClearTransforms();
++                MainPiece.X = 0;
++            }
++
+             Size = new Vector2(HitObject.IsStrong ? TaikoStrongableHitObject.DEFAULT_STRONG_SIZE : TaikoHitObject.DEFAULT_SIZE);
+         }
+ 
+@@ -89,18 +115,32 @@ protected override void OnFree()
+ 
+             UnproxyContent();
+ 
++            if (MainPiece != null)
++            {
++                MainPiece.ClearTransforms();
++                MainPiece.X = 0;
++            }
++
+             HitActions = null;
+             HitAction = null;
+             validActionPressed = false;
+             lastPressHandleTime = null;
+         }
+ 
+-        private void updateActionsFromType()
++        protected override void Dispose(bool isDisposing)
+         {
+-            HitActions =
+-                HitObject.Type == HitType.Centre
+-                    ? new[] { TaikoAction.LeftCentre, TaikoAction.RightCentre }
+-                    : new[] { TaikoAction.LeftRim, TaikoAction.RightRim };
++            base.Dispose(isDisposing);
++
++            if (isDisposing)
++            {
++                for (int i = 0; i < cachedPieces.Length; i++)
++                {
++                    var piece = cachedPieces[i];
++                    if (piece != null && piece != MainPiece && piece.Parent == null)
++                        piece.Dispose();
++                    cachedPieces[i] = null;
++                }
++            }
+         }
+ 
+         protected override SkinnableDrawable CreateMainPiece() => HitObject.Type == HitType.Centre
+diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs
+index b47e8a9d58..deca6f51d1 100644
+--- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs
++++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs
+@@ -148,14 +148,16 @@ protected override void OnApply()
+         {
+             base.OnApply();
+ 
+-            // TODO: THIS CANNOT BE HERE, it makes pooling pointless (see https://github.com/ppy/osu/issues/21072).
+             RecreatePieces();
+         }
+ 
++        /// <summary>
++        /// Ensures pieces match the current <see cref="HitObject"/>, reusing existing pieces when possible.
++        /// </summary>
+         protected virtual void RecreatePieces()
+         {
+             if (MainPiece != null)
+-                Content.Remove(MainPiece, true);
++                return;
+ 
+             MainPiece = CreateMainPiece();
+ 
+diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs
+index 7c3ff4f27e..aad3771bc3 100644
+--- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs
++++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs
+@@ -28,7 +28,6 @@ protected DrawableTaikoStrongableHitObject([CanBeNull] TObject hitObject)
+         protected override void OnApply()
+         {
+             isStrong.BindTo(HitObject.IsStrongBindable);
+-            // this doesn't need to be run inline as RecreatePieces is called by the base call below.
+             isStrong.BindValueChanged(_ => Scheduler.AddOnce(RecreatePieces));
+ 
+             base.OnApply();
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCentreCirclePiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCentreCirclePiece.cs
+index dedb276d58..e03af49a23 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCentreCirclePiece.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCentreCirclePiece.cs
+@@ -2,10 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using osu.Framework.Allocation;
+-using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Colour;
+-using osu.Framework.Graphics.Sprites;
+-using osuTK;
+ using osuTK.Graphics;
+ 
+ namespace osu.Game.Rulesets.Taiko.Skinning.Argon
+@@ -20,15 +17,7 @@ private void load()
+                 new Color4(167, 0, 0, 255)
+             );
+ 
+-            AddInternal(new SpriteIcon
+-            {
+-                Anchor = Anchor.Centre,
+-                Origin = Anchor.Centre,
+-                RelativeSizeAxes = Axes.Both,
+-                Icon = FontAwesome.Solid.AngleLeft,
+-                Size = new Vector2(ICON_SIZE),
+-                Scale = new Vector2(0.8f, 1)
+-            });
++            AddHitIcon();
+         }
+     }
+ }
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCirclePiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCirclePiece.cs
+index d94031380b..8564cb4f23 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCirclePiece.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonCirclePiece.cs
+@@ -6,11 +6,13 @@
+ using osu.Framework.Extensions.ObjectExtensions;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Colour;
++using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Shapes;
+ using osu.Game.Beatmaps.ControlPoints;
+ using osu.Game.Graphics.Containers;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.Taiko.Objects;
++using osuTK;
+ using osuTK.Graphics;
+ 
+ namespace osu.Game.Rulesets.Taiko.Skinning.Argon
+@@ -54,16 +56,16 @@ protected ArgonCirclePiece()
+ 
+             EarlyActivationMilliseconds = pre_beat_transition_time;
+ 
+-            AddRangeInternal(new[]
++            AddRangeInternal(new Drawable[]
+             {
+-                new Circle
++                new FastCircle
+                 {
+                     RelativeSizeAxes = Axes.Both,
+                     Colour = new Color4(0, 0, 0, 190)
+                 },
+                 ring = new RingPiece(20 / 70f),
+                 ring2 = new RingPiece(5 / 70f),
+-                flash = new Circle
++                flash = new FastCircle
+                 {
+                     Name = "Flash layer",
+                     Anchor = Anchor.Centre,
+@@ -75,6 +77,40 @@ protected ArgonCirclePiece()
+             });
+         }
+ 
++        protected void AddHitIcon()
++        {
++            AddInternal(new Container
++            {
++                Anchor = Anchor.Centre,
++                Origin = Anchor.Centre,
++                RelativeSizeAxes = Axes.Both,
++                Size = new Vector2(ICON_SIZE),
++                Children = new Drawable[]
++                {
++                    new FastCircle
++                    {
++                        Anchor = Anchor.Centre,
++                        Origin = Anchor.Centre,
++                        RelativeSizeAxes = Axes.Both,
++                        RelativePositionAxes = Axes.Both,
++                        Size = new Vector2(0.28f, 0.72f),
++                        Y = -0.22f,
++                        Rotation = 40,
++                    },
++                    new FastCircle
++                    {
++                        Anchor = Anchor.Centre,
++                        Origin = Anchor.Centre,
++                        RelativeSizeAxes = Axes.Both,
++                        RelativePositionAxes = Axes.Both,
++                        Size = new Vector2(0.28f, 0.72f),
++                        Y = 0.22f,
++                        Rotation = -40,
++                    },
++                }
++            });
++        }
++
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+@@ -90,6 +126,11 @@ private void updateStateTransforms(DrawableHitObject h, ArmedState state)
+ 
+             switch (state)
+             {
++                case ArmedState.Idle:
++                    flash.ClearTransforms();
++                    flash.Alpha = 0;
++                    break;
++
+                 case ArmedState.Hit:
+                     using (BeginAbsoluteSequence(h.HitStateUpdateTime))
+                     {
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonRimCirclePiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonRimCirclePiece.cs
+index b32326a90f..a86de1d5d5 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonRimCirclePiece.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonRimCirclePiece.cs
+@@ -2,10 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using osu.Framework.Allocation;
+-using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Colour;
+-using osu.Framework.Graphics.Sprites;
+-using osuTK;
+ using osuTK.Graphics;
+ 
+ namespace osu.Game.Rulesets.Taiko.Skinning.Argon
+@@ -20,15 +17,7 @@ private void load()
+                 new Color4(0, 111, 167, 255)
+             );
+ 
+-            AddInternal(new SpriteIcon
+-            {
+-                Anchor = Anchor.Centre,
+-                Origin = Anchor.Centre,
+-                RelativeSizeAxes = Axes.Both,
+-                Icon = FontAwesome.Solid.AngleLeft,
+-                Size = new Vector2(ICON_SIZE),
+-                Scale = new Vector2(0.8f, 1)
+-            });
++            AddHitIcon();
+         }
+     }
+ }
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs
+index 719c1c36fa..1a6c73a419 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs
+@@ -2,15 +2,15 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using osu.Framework.Graphics;
+-using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Shapes;
+ using osuTK.Graphics;
+ 
+ namespace osu.Game.Rulesets.Taiko.Skinning.Argon
+ {
+-    public partial class RingPiece : CircularContainer
++    public partial class RingPiece : FastCircle
+     {
+         private readonly float relativeBorderThickness;
++        private float lastDrawHeight = float.NaN;
+ 
+         public RingPiece(float relativeBorderThickness)
+         {
+@@ -20,21 +20,19 @@ public RingPiece(float relativeBorderThickness)
+             Anchor = Anchor.Centre;
+             Origin = Anchor.Centre;
+ 
+-            Masking = true;
+-            BorderColour = Color4.White;
+-
+-            Child = new Box
+-            {
+-                AlwaysPresent = true,
+-                Alpha = 0,
+-                RelativeSizeAxes = Axes.Both
+-            };
++            Colour = Color4.White;
+         }
+ 
+         protected override void Update()
+         {
+             base.Update();
+-            BorderThickness = relativeBorderThickness * DrawSize.Y;
++
++            float drawHeight = DrawSize.Y;
++            if (drawHeight != lastDrawHeight)
++            {
++                lastDrawHeight = drawHeight;
++                BorderThickness = relativeBorderThickness * drawHeight;
++            }
+         }
+     }
+ }
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Default/DefaultSwell.cs b/osu.Game.Rulesets.Taiko/Skinning/Default/DefaultSwell.cs
+index ac72ba73b8..7d603e3506 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Default/DefaultSwell.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Default/DefaultSwell.cs
+@@ -159,7 +159,12 @@ private void updateStateTransforms(DrawableHitObject drawableHitObject, ArmedSta
+             using (BeginAbsoluteSequence(swell.StartTime))
+             {
+                 if (state == ArmedState.Idle)
++                {
++                    numHits = 0;
++                    centreCircle.Rotation = 0;
++                    expandingRing.Scale = Vector2.One;
+                     expandingRing.FadeTo(0);
++                }
+ 
+                 const double ring_appear_offset = 100;
+ 
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs
+index 9f1b692984..e999d50e7c 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs
+@@ -146,6 +146,9 @@ private void updateStateTransforms(DrawableHitObject drawableHitObject, ArmedSta
+             {
+                 if (state == ArmedState.Idle)
+                 {
++                    numHits = 0;
++                    spinnerCircle.Rotation = 0;
++                    spinnerCircle.Scale = new Vector2(0.8f);
+                     remainingHitsText.Text = $"{swell.RequiredHits}";
+                     samplePlayed = false;
+                 }
