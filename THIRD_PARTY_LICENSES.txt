@@ -349,34 +349,16 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ================================================================================
-5. BASS Audio Library (Proprietary Freeware - Non-Commercial Use Only)
-https://www.un4seen.com/bass.html
-================================================================================
-
-Copyright (c) 1999-2025 Un4seen Developments Ltd. All rights reserved.
-
-Prebuilt releases bundle the BASS audio library and add-ons (bass, bass_fx,
-bassmix, and basswasapi on Windows) via ManagedBass / ppy.osu.Framework.NativeLibs.
-
-BASS is free for non-commercial use. If you are a non-commercial entity (not a
-business or commercial organisation) and you are not making any money from your
-product (through sales, advertising, etc.), then you can use BASS in it for
-free. Commercial use requires a separate licence from Un4seen Developments Ltd.
-Prebuilt releases of lazer-but-fast are distributed strictly for non-commercial
-use.
-
-================================================================================
-6. FFmpeg and vkd3d (GNU Lesser General Public License v2.1 or later)
+5. FFmpeg and vkd3d (GNU Lesser General Public License v2.1 or later)
 https://ffmpeg.org/
-https://github.com/ppy/osu-framework-ffmpeg
 https://gitlab.winehq.org/wine/vkd3d
 ================================================================================
 
 FFmpeg:
-Copyright (c) 2000-2024 the FFmpeg developers.
-Prebuilt releases dynamically link against FFmpeg shared libraries (avcodec-58,
-avformat-58, avutil-56, swscale-5) built from LGPL-only configuration via
-ppy/osu-framework-ffmpeg (https://github.com/ppy/osu-framework-ffmpeg).
+Copyright (c) 2000-2025 the FFmpeg developers.
+Prebuilt releases dynamically link against FFmpeg 7.1.1 shared libraries
+(avcodec-61, avformat-61, avutil-59, swscale-8) built from an LGPL-only
+configuration from https://ffmpeg.org/releases/.
 
 vkd3d (macOS builds only):
 Copyright (c) 2016-2025 Jozef Kucia, Henri Verbeet, and vkd3d contributors
@@ -388,8 +370,8 @@ https://gitlab.winehq.org/wine/vkd3d.
 
 Users may replace the dynamically linked FFmpeg or vkd3d shared libraries with
 their own compatible builds in accordance with LGPL 2.1 Section 6. Source code
-for the corresponding versions is available from the upstream repositories
-listed above.
+for the corresponding versions is available from the upstream sources listed
+above.
 
 Full GNU Lesser General Public License, Version 2.1 text:
 
@@ -571,7 +553,7 @@ Ty Coon, President of Vice
 That's all there is to it!
 
 ================================================================================
-7. SDL3 and SDL_shadercross (zlib License)
+6. SDL3 and SDL_shadercross (zlib License)
 https://github.com/libsdl-org/SDL
 https://github.com/libsdl-org/SDL_shadercross
 ================================================================================
@@ -617,13 +599,14 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 ================================================================================
-8. google/shaderc, KhronosGroup/SPIRV-Cross, KhronosGroup/MoltenVK, and Realm
+7. google/shaderc, KhronosGroup/SPIRV-Cross, KhronosGroup/MoltenVK, and Realm
    (Apache License 2.0)
 ================================================================================
 
 - google/shaderc (https://github.com/google/shaderc)
-  Copyright 2015-2024 The Shaderc Authors.
-  Bundled via Silk.NET.Shaderc.Native (MIT License for Silk.NET wrappers).
+  Copyright 2015-2026 The Shaderc Authors.
+  Bundled via Silk.NET.Shaderc.Native on desktop (MIT License for Silk.NET
+  wrappers) and built from v2026.5 source on Android.
 
 - KhronosGroup/SPIRV-Cross (https://github.com/KhronosGroup/SPIRV-Cross)
   Copyright 2015-2024 Arm Limited and contributors.
@@ -841,7 +824,7 @@ Apache License
    limitations under the License.
 
 ================================================================================
-9. microsoft/DirectXShaderCompiler (University of Illinois / NCSA Open Source License)
+8. microsoft/DirectXShaderCompiler (University of Illinois / NCSA Open Source License)
 https://github.com/microsoft/DirectXShaderCompiler
 ================================================================================
 
