@@ -1,0 +1,740 @@
+From 8bc8d927c657452828e345ac86c0a497c695044d Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:19:00 +0200
+Subject: [PATCH] Threading, IO, and Diagnostics: TripleBuffer backoff,
+ FlushingStream toggle, post-swap sleep, QoS, and hidden monitor fast path
+
+- Add bounded 2 ms spin with Dekker-ordered Monitor.Wait backoff and tightened read synchronization in TripleBuffer.
+- Add toggles to skip synchronous FlushFileBuffers/fsync on FlushingStream disposal (keeping Logger flushes forced) and to sleep after swap in SingleThread mode.
+- Replace dictionary lookups with flat arrays and bitmasks in FrameStatistics, skip per-frame allocations in PerformanceMonitor and PerformanceOverlay while hidden, and set QOS_CLASS_USER_INTERACTIVE on macOS and disable EcoQoS on Windows in GameThread.
+---
+ osu.Framework/Allocation/TripleBuffer.cs      | 125 +++++++++++++++++-
+ .../Performance/FrameStatisticsDisplay.cs     |  11 +-
+ .../Graphics/Performance/FrameTimeDisplay.cs  |   8 +-
+ .../Performance/PerformanceOverlay.cs         |   3 +
+ osu.Framework/Logging/Logger.cs               |  27 ++--
+ osu.Framework/Platform/FlushingStream.cs      |  12 +-
+ osu.Framework/Platform/ThreadRunner.cs        |  12 +-
+ osu.Framework/Statistics/FrameStatistics.cs   |  35 ++++-
+ .../Statistics/PerformanceMonitor.cs          | 121 +++++++++++++----
+ osu.Framework/Threading/GameThread.cs         |  80 ++++++++++-
+ 10 files changed, 372 insertions(+), 62 deletions(-)
+
+diff --git a/osu.Framework/Allocation/TripleBuffer.cs b/osu.Framework/Allocation/TripleBuffer.cs
+index 6c7cf49bf..ebe735d5e 100644
+--- a/osu.Framework/Allocation/TripleBuffer.cs
++++ b/osu.Framework/Allocation/TripleBuffer.cs
+@@ -7,6 +7,15 @@
+ 
+ namespace osu.Framework.Allocation
+ {
++    public static class TripleBuffer
++    {
++        /// <summary>
++        /// When enabled, <see cref="TripleBuffer{T}.GetForRead"/> uses a short bounded user-space spin
++        /// before blocking on a monitor instead of spinning continuously on <see cref="Interlocked.Exchange(ref int, int)"/>.
++        /// </summary>
++        public static volatile bool UseBackoffWait;
++    }
++
+     /// <summary>
+     /// Handles triple-buffering of any object type.
+     /// Thread safety assumes at most one writer and one reader.
+@@ -22,12 +31,27 @@ internal class TripleBuffer<T>
+ 
+         private const int buffer_count = 3;
+ 
++        /// <summary>
++        /// Bounded user-space spin window (in microseconds) before blocking when <see cref="TripleBuffer.UseBackoffWait"/> is enabled.
++        /// Exceeds a single 1000 Hz frame period so active high-FPS gameplay avoids per-frame kernel wakeup jitter and writer signaling,
++        /// while stalls, low FPS, and idle periods still block cleanly on <see cref="waitLock"/>.
++        /// </summary>
++        private const int backoff_spin_microseconds = 2000;
++
++        private static readonly double ticks_per_millisecond = Stopwatch.Frequency / 1000.0;
++        private static readonly double milliseconds_per_tick = 1000.0 / Stopwatch.Frequency;
++        private static readonly long backoff_spin_ticks = Environment.ProcessorCount > 1
++            ? Math.Max(1, (long)(Stopwatch.Frequency * (backoff_spin_microseconds / 1_000_000.0)))
++            : 0;
++
+         private readonly Buffer[] buffers = new Buffer[buffer_count];
+         private readonly Stopwatch stopwatch = new Stopwatch();
++        private readonly object waitLock = new object();
+ 
+         private int writeIndex;
+         private int flipIndex = 1;
+         private int readIndex = 2;
++        private int readerWaiting;
+ 
+         public TripleBuffer()
+         {
+@@ -53,19 +77,98 @@ public Buffer GetForWrite()
+         /// <returns>An available buffer to be read, or <c>null</c> if no buffer has been written.</returns>
+         public Buffer? GetForRead(int timeout = DEFAULT_READ_TIMEOUT)
+         {
++            if (TripleBuffer.UseBackoffWait)
++                return getForReadWithBackoff(timeout);
++
++            if (tryFlipRead())
++                return takeReadBuffer();
++
++            if (timeout == 0)
++                return null;
++
+             stopwatch.Restart();
+ 
+             while (true)
+             {
+-                flip(ref readIndex);
++                Thread.SpinWait(8);
+ 
+-                if (buffers[readIndex].LastUsage != UsageType.Read)
+-                    break;
++                if (tryFlipRead())
++                    return takeReadBuffer();
+ 
+-                if (timeout == 0 || stopwatch.ElapsedMilliseconds > timeout)
++                if (stopwatch.ElapsedMilliseconds > timeout)
+                     return null;
+             }
++        }
++
++        private Buffer? getForReadWithBackoff(int timeout)
++        {
++            if (tryFlipRead())
++                return takeReadBuffer();
++
++            if (timeout <= 0)
++                return null;
+ 
++            long startTicks = Stopwatch.GetTimestamp();
++            long timeoutTicks = (long)(timeout * ticks_per_millisecond);
++            long spinDeadlineTicks = startTicks + Math.Min(backoff_spin_ticks, timeoutTicks);
++            int spinIterations = 4;
++
++            while (Stopwatch.GetTimestamp() < spinDeadlineTicks)
++            {
++                Thread.SpinWait(spinIterations);
++
++                if (tryFlipRead())
++                    return takeReadBuffer();
++
++                if (spinIterations < 64)
++                    spinIterations <<= 1;
++            }
++
++            while (true)
++            {
++                lock (waitLock)
++                {
++                    // Publish readerWaiting with a full barrier before re-checking flipIndex
++                    // to pair with the writer's Interlocked.Exchange(ref flipIndex, ...) + Volatile.Read(ref readerWaiting).
++                    Interlocked.Exchange(ref readerWaiting, 1);
++
++                    try
++                    {
++                        if (tryFlipRead())
++                            return takeReadBuffer();
++
++                        long elapsedTicks = Stopwatch.GetTimestamp() - startTicks;
++                        if (elapsedTicks >= timeoutTicks)
++                            return null;
++
++                        int remainingMs = (int)Math.Ceiling((timeoutTicks - elapsedTicks) * milliseconds_per_tick);
++                        Monitor.Wait(waitLock, remainingMs);
++                    }
++                    finally
++                    {
++                        Volatile.Write(ref readerWaiting, 0);
++                    }
++                }
++
++                if (tryFlipRead())
++                    return takeReadBuffer();
++
++                if (Stopwatch.GetTimestamp() - startTicks >= timeoutTicks)
++                    return null;
++            }
++        }
++
++        private bool tryFlipRead()
++        {
++            if (buffers[Volatile.Read(ref flipIndex)].LastUsage == UsageType.Read)
++                return false;
++
++            flip(ref readIndex);
++            return buffers[readIndex].LastUsage != UsageType.Read;
++        }
++
++        private Buffer takeReadBuffer()
++        {
+             Buffer usage = buffers[readIndex];
+ 
+             Debug.Assert(usage.LastUsage == UsageType.Write);
+@@ -77,7 +180,21 @@ public Buffer GetForWrite()
+         private void finishUsage(Buffer usage)
+         {
+             if (usage.LastUsage == UsageType.Write)
++            {
+                 flip(ref writeIndex);
++
++                if (Volatile.Read(ref readerWaiting) != 0)
++                    signalReader();
++            }
++        }
++
++        private void signalReader()
++        {
++            lock (waitLock)
++            {
++                if (readerWaiting != 0)
++                    Monitor.Pulse(waitLock);
++            }
+         }
+ 
+         private void flip(ref int localIndex)
+diff --git a/osu.Framework/Graphics/Performance/FrameStatisticsDisplay.cs b/osu.Framework/Graphics/Performance/FrameStatisticsDisplay.cs
+index 82229295c..6b388eefc 100644
+--- a/osu.Framework/Graphics/Performance/FrameStatisticsDisplay.cs
++++ b/osu.Framework/Graphics/Performance/FrameStatisticsDisplay.cs
+@@ -414,8 +414,12 @@ private void applyFrame(FrameStatistics frame)
+                 applyFrameTime(frame);
+             }
+ 
+-            foreach (var pair in frame.Counts)
+-                counterBars[pair.Key].Value = pair.Value;
++            ulong countsMask = frame.CountsMask;
++            for (int i = 0; countsMask != 0 && i < frame.Counts.Length; i++, countsMask >>= 1)
++            {
++                if ((countsMask & 1UL) != 0)
++                    counterBars[(StatisticsCounterType)i].Value = frame.Counts[i];
++            }
+         }
+ 
+         private Color4 getColour(PerformanceCollectionType type)
+@@ -483,8 +487,9 @@ private int addArea(FrameStatistics frame, PerformanceCollectionType? frameTimeT
+ 
+             if (!frameTimeType.HasValue)
+                 drawHeight = currentHeight;
+-            else if (frame.CollectedTimes.TryGetValue(frameTimeType.Value, out double elapsedMilliseconds))
++            else if ((frame.CollectedTimesMask & (1u << (int)frameTimeType.Value)) != 0)
+             {
++                double elapsedMilliseconds = frame.CollectedTimes[(int)frameTimeType.Value];
+                 legendMapping[(int)frameTimeType].Alpha = 1;
+                 drawHeight = (int)(elapsedMilliseconds * scale);
+             }
+diff --git a/osu.Framework/Graphics/Performance/FrameTimeDisplay.cs b/osu.Framework/Graphics/Performance/FrameTimeDisplay.cs
+index 6a8ec6008..31536f9e0 100644
+--- a/osu.Framework/Graphics/Performance/FrameTimeDisplay.cs
++++ b/osu.Framework/Graphics/Performance/FrameTimeDisplay.cs
+@@ -107,10 +107,12 @@ public void NewFrame(FrameStatistics frame)
+         {
+             if (!Counting) return;
+ 
+-            foreach (var pair in frame.CollectedTimes)
++            uint mask = frame.CollectedTimesMask;
++
++            for (int i = 0; mask != 0 && i < frame.CollectedTimes.Length; i++, mask >>= 1)
+             {
+-                if (pair.Key != PerformanceCollectionType.Sleep && pair.Key != PerformanceCollectionType.SwapBuffer)
+-                    elapsedSinceLastUpdate += pair.Value;
++                if ((mask & 1u) != 0 && i != (int)PerformanceCollectionType.Sleep && i != (int)PerformanceCollectionType.SwapBuffer)
++                    elapsedSinceLastUpdate += frame.CollectedTimes[i];
+             }
+ 
+             framesSinceLastUpdate++;
+diff --git a/osu.Framework/Graphics/Performance/PerformanceOverlay.cs b/osu.Framework/Graphics/Performance/PerformanceOverlay.cs
+index 598a2e51f..6d9431d2d 100644
+--- a/osu.Framework/Graphics/Performance/PerformanceOverlay.cs
++++ b/osu.Framework/Graphics/Performance/PerformanceOverlay.cs
+@@ -159,6 +159,9 @@ protected override void OnTouchUp(TouchUpEvent e)
+ 
+         private void updateState()
+         {
++            bool overlayActive = state != FrameStatisticsMode.None;
++            host.SetPerformanceOverlayActive(overlayActive);
++
+             switch (state)
+             {
+                 case FrameStatisticsMode.None:
+diff --git a/osu.Framework/Logging/Logger.cs b/osu.Framework/Logging/Logger.cs
+index 8b44feabc..9b2fcbf05 100644
+--- a/osu.Framework/Logging/Logger.cs
++++ b/osu.Framework/Logging/Logger.cs
+@@ -385,21 +385,26 @@ private void writePendingLines()
+             try
+             {
+                 using (var stream = Storage.GetStream(Filename, FileAccess.Write, FileMode.Append))
+-                using (var writer = new StreamWriter(stream))
+                 {
+-                    if (!headerAdded)
++                    if (stream is Platform.FlushingStream flushingStream)
++                        flushingStream.ForceDiskFlush = true;
++
++                    using (var writer = new StreamWriter(stream))
+                     {
+-                        writer.WriteLine("----------------------------------------------------------");
+-                        writer.WriteLine($"{Name} Log (LogLevel: {Level})");
+-                        writer.WriteLine($"Running {GameIdentifier} {VersionIdentifier} on .NET {Environment.Version}");
+-                        writer.WriteLine($"Environment: {RuntimeInfo.OS} ({Environment.OSVersion}), {Environment.ProcessorCount} cores ");
+-                        writer.WriteLine("----------------------------------------------------------");
++                        if (!headerAdded)
++                        {
++                            writer.WriteLine("----------------------------------------------------------");
++                            writer.WriteLine($"{Name} Log (LogLevel: {Level})");
++                            writer.WriteLine($"Running {GameIdentifier} {VersionIdentifier} on .NET {Environment.Version}");
++                            writer.WriteLine($"Environment: {RuntimeInfo.OS} ({Environment.OSVersion}), {Environment.ProcessorCount} cores ");
++                            writer.WriteLine("----------------------------------------------------------");
+ 
+-                        headerAdded = true;
+-                    }
++                            headerAdded = true;
++                        }
+ 
+-                    foreach (string line in lines)
+-                        writer.WriteLine(line);
++                        foreach (string line in lines)
++                            writer.WriteLine(line);
++                    }
+                 }
+             }
+             catch
+diff --git a/osu.Framework/Platform/FlushingStream.cs b/osu.Framework/Platform/FlushingStream.cs
+index e6609f6d2..4c157a6c8 100644
+--- a/osu.Framework/Platform/FlushingStream.cs
++++ b/osu.Framework/Platform/FlushingStream.cs
+@@ -14,6 +14,16 @@ namespace osu.Framework.Platform
+     /// </remarks>
+     public class FlushingStream : FileStream
+     {
++        /// <summary>
++        /// When enabled, skips the synchronous OS disk flush barrier on disposal.
++        /// </summary>
++        public static volatile bool SkipDiskFlush;
++
++        /// <summary>
++        /// Forces an OS disk flush on disposal even when <see cref="SkipDiskFlush"/> is enabled.
++        /// </summary>
++        public bool ForceDiskFlush { get; set; }
++
+         public FlushingStream(string path, FileMode mode, FileAccess access)
+             : base(path, mode, access)
+         {
+@@ -30,7 +40,7 @@ protected override void Dispose(bool disposing)
+ 
+                 try
+                 {
+-                    Flush(true);
++                    Flush(ForceDiskFlush || !SkipDiskFlush);
+                 }
+                 catch
+                 {
+diff --git a/osu.Framework/Platform/ThreadRunner.cs b/osu.Framework/Platform/ThreadRunner.cs
+index 3e4ffd3e3..5027a9696 100644
+--- a/osu.Framework/Platform/ThreadRunner.cs
++++ b/osu.Framework/Platform/ThreadRunner.cs
+@@ -22,6 +22,11 @@ namespace osu.Framework.Platform
+     /// </summary>
+     public class ThreadRunner
+     {
++        /// <summary>
++        /// When enabled, <see cref="ExecutionMode.SingleThread"/> sleeps after swap instead of before Update and Draw.
++        /// </summary>
++        public static volatile bool UsePostSwapSingleThreadThrottle;
++
+         private readonly InputThread mainThread;
+ 
+         private readonly List<GameThread> threads = new List<GameThread>();
+@@ -108,8 +113,13 @@ public virtual void RunMainLoop()
+                 {
+                     lock (threads)
+                     {
++                        bool postSwapThrottle = UsePostSwapSingleThreadThrottle;
++
+                         foreach (var t in threads)
+-                            t.RunSingleFrame();
++                            t.RunSingleFrame(processClock: !postSwapThrottle || t != mainThread);
++
++                        if (postSwapThrottle)
++                            mainThread.FinishClockFrame();
+                     }
+ 
+                     break;
+diff --git a/osu.Framework/Statistics/FrameStatistics.cs b/osu.Framework/Statistics/FrameStatistics.cs
+index 123087f05..e4e696b82 100644
+--- a/osu.Framework/Statistics/FrameStatistics.cs
++++ b/osu.Framework/Statistics/FrameStatistics.cs
+@@ -8,8 +8,12 @@ namespace osu.Framework.Statistics
+ {
+     internal class FrameStatistics
+     {
+-        internal readonly Dictionary<PerformanceCollectionType, double> CollectedTimes = new Dictionary<PerformanceCollectionType, double>(NUM_STATISTICS_COUNTER_TYPES);
+-        internal readonly Dictionary<StatisticsCounterType, long> Counts = new Dictionary<StatisticsCounterType, long>(NUM_STATISTICS_COUNTER_TYPES);
++        internal readonly double[] CollectedTimes = new double[NUM_PERFORMANCE_COLLECTION_TYPES];
++        internal uint CollectedTimesMask;
++
++        internal readonly long[] Counts = new long[NUM_STATISTICS_COUNTER_TYPES];
++        internal ulong CountsMask;
++
+         internal readonly List<int> GarbageCollections = new List<int>();
+ 
+         public double FramesPerSecond { get; set; }
+@@ -21,11 +25,34 @@ internal class FrameStatistics
+ 
+         public double Jitter;
+ 
++        internal void AddCollectedTime(PerformanceCollectionType type, double elapsedMs)
++        {
++            int index = (int)type;
++            CollectedTimes[index] += elapsedMs;
++            CollectedTimesMask |= 1u << index;
++        }
++
++        internal void SetCount(int index, long count)
++        {
++            Counts[index] = count;
++            CountsMask |= 1UL << index;
++        }
++
+         internal void Clear()
+         {
+-            CollectedTimes.Clear();
++            if (CollectedTimesMask != 0)
++            {
++                Array.Clear(CollectedTimes);
++                CollectedTimesMask = 0;
++            }
++
++            if (CountsMask != 0)
++            {
++                Array.Clear(Counts);
++                CountsMask = 0;
++            }
++
+             GarbageCollections.Clear();
+-            Counts.Clear();
+             FramesPerSecond = 0;
+             Jitter = 0;
+         }
+diff --git a/osu.Framework/Statistics/PerformanceMonitor.cs b/osu.Framework/Statistics/PerformanceMonitor.cs
+index 49c974edc..528ca2cae 100644
+--- a/osu.Framework/Statistics/PerformanceMonitor.cs
++++ b/osu.Framework/Statistics/PerformanceMonitor.cs
+@@ -40,7 +40,16 @@ internal class PerformanceMonitor : IDisposable
+ 
+         internal bool[] ActiveCounters { get; } = new bool[FrameStatistics.NUM_STATISTICS_COUNTER_TYPES];
+ 
+-        private bool enablePerformanceProfiling;
++        private volatile bool enablePerformanceProfiling;
++        private volatile bool collectOverlayStatistics;
++        private bool wasCollectingDetailed;
++
++        private bool collectDetailedStatistics => collectOverlayStatistics || enablePerformanceProfiling;
++
++        public bool CollectOverlayStatistics
++        {
++            set => collectOverlayStatistics = value;
++        }
+ 
+         public bool EnablePerformanceProfiling
+         {
+@@ -104,6 +113,9 @@ public void MakeCurrent()
+         /// </summary>
+         public InvokeOnDisposal BeginCollecting(PerformanceCollectionType type)
+         {
++            if (!collectDetailedStatistics)
++                return null;
++
+             // Consume time, regardless of whether we are using it at this point.
+             // If not, an `EndCollecting` call may end up reporting more time than actually passed between
+             // the Begin-End pair.
+@@ -113,11 +125,8 @@ public InvokeOnDisposal BeginCollecting(PerformanceCollectionType type)
+             {
+                 PerformanceCollectionType t = currentCollectionTypeStack.Peek();
+ 
+-                currentFrame.CollectedTimes.TryAdd(t, 0);
+-                currentFrame.CollectedTimes[t] += workMs;
+-
+-                currentFrame.CollectedTimes.TryAdd(PerformanceCollectionType.GC, 0);
+-                currentFrame.CollectedTimes[PerformanceCollectionType.GC] += pauseMs;
++                currentFrame.AddCollectedTime(t, workMs);
++                currentFrame.AddCollectedTime(PerformanceCollectionType.GC, pauseMs);
+             }
+ 
+             currentCollectionTypeStack.Push(type);
+@@ -131,46 +140,100 @@ public InvokeOnDisposal BeginCollecting(PerformanceCollectionType type)
+         /// <param name="type"></param>
+         private void endCollecting(PerformanceCollectionType type)
+         {
+-            currentCollectionTypeStack.Pop();
++            if (currentCollectionTypeStack.Count > 0)
++                currentCollectionTypeStack.Pop();
+ 
+-            (double workMs, double pauseMs) = consumeStopwatchElapsedTime();
++            if (!collectDetailedStatistics)
++                return;
+ 
+-            currentFrame.CollectedTimes.TryAdd(type, 0);
+-            currentFrame.CollectedTimes[type] += workMs;
++            (double workMs, double pauseMs) = consumeStopwatchElapsedTime();
+ 
+-            currentFrame.CollectedTimes.TryAdd(PerformanceCollectionType.GC, 0);
+-            currentFrame.CollectedTimes[PerformanceCollectionType.GC] += pauseMs;
++            currentFrame.AddCollectedTime(type, workMs);
++            currentFrame.AddCollectedTime(PerformanceCollectionType.GC, pauseMs);
+         }
+ 
+         private readonly int[] lastAmountGarbageCollects = new int[3];
+ 
+         public bool HandleGC;
+ 
+-        private readonly Dictionary<StatisticsCounterType, GlobalStatistic<long>> globalStatistics = new Dictionary<StatisticsCounterType, GlobalStatistic<long>>();
++        private (int CounterIndex, GlobalStatistic<long> GlobalStat)[] activeCounterEntries;
++
++        private void ensureActiveCounterEntries()
++        {
++            if (activeCounterEntries != null)
++                return;
++
++            int count = 0;
++            for (int i = 0; i < ActiveCounters.Length; i++)
++            {
++                if (ActiveCounters[i])
++                    count++;
++            }
++
++            var entries = new (int, GlobalStatistic<long>)[count];
++            int writeIdx = 0;
++
++            for (int i = 0; i < ActiveCounters.Length; i++)
++            {
++                if (ActiveCounters[i])
++                    entries[writeIdx++] = (i, GlobalStatistics.Get<long>(threadName, ((StatisticsCounterType)i).ToString()));
++            }
++
++            activeCounterEntries = entries;
++        }
+ 
+         /// <summary>
+         /// Resets all frame statistics. Run exactly once per frame.
+         /// </summary>
+         public void NewFrame()
+         {
+-            // Reset the counters we keep track of
+-            for (int i = 0; i < ActiveCounters.Length; ++i)
++            ensureActiveCounterEntries();
++
++            bool detailed = collectDetailedStatistics;
++            var entries = activeCounterEntries;
++
++            if (detailed)
+             {
+-                if (ActiveCounters[i])
+-                {
+-                    long count = FrameStatistics.COUNTERS[i];
+-                    var type = (StatisticsCounterType)i;
++                double fps = Clock.FramesPerSecond;
++                double jitter = Clock.Jitter;
+ 
+-                    if (!globalStatistics.TryGetValue(type, out var global))
+-                        globalStatistics[type] = global = GlobalStatistics.Get<long>(threadName, type.ToString());
++                for (int i = 0; i < entries.Length; ++i)
++                {
++                    int counterIdx = entries[i].CounterIndex;
++                    long count = FrameStatistics.COUNTERS[counterIdx];
++                    entries[i].GlobalStat.Value = count;
++                    currentFrame.SetCount(counterIdx, count);
++                    FrameStatistics.COUNTERS[counterIdx] = 0;
++                }
+ 
+-                    global.Value = count;
+-                    currentFrame.Counts[type] = count;
+-                    currentFrame.FramesPerSecond = Clock.FramesPerSecond;
+-                    currentFrame.Jitter = Clock.Jitter;
++                currentFrame.FramesPerSecond = fps;
++                currentFrame.Jitter = jitter;
++            }
++            else
++            {
++                for (int i = 0; i < entries.Length; ++i)
++                {
++                    int counterIdx = entries[i].CounterIndex;
++                    entries[i].GlobalStat.Value = FrameStatistics.COUNTERS[counterIdx];
++                    FrameStatistics.COUNTERS[counterIdx] = 0;
++                }
+ 
+-                    FrameStatistics.COUNTERS[i] = 0;
++                if (wasCollectingDetailed)
++                {
++                    wasCollectingDetailed = false;
++                    currentCollectionTypeStack.Clear();
++                    currentFrame.Clear();
+                 }
++
++                return;
++            }
++
++            if (!wasCollectingDetailed)
++            {
++                wasCollectingDetailed = true;
++                consumptionTime = ourClock.CurrentTime;
++                consumptionGCTotalPauseDuration = GC.GetTotalPauseDuration().TotalMilliseconds;
++                currentFrame.Clear();
+             }
+ 
+             if (PendingFrames.Count < max_pending_frames - 1)
+@@ -199,14 +262,16 @@ public void NewFrame()
+             averageFrameTime = Interpolation.Damp(averageFrameTime, Clock.ElapsedFrameTime, 0.01, dampRate);
+ 
+             //check for dropped (stutter) frames
+-            traceCollector?.NewFrame(Clock.ElapsedFrameTime, Math.Max(10, Math.Max(1000 / Clock.MaximumUpdateHz, averageFrameTime) * 4));
++            if (enablePerformanceProfiling)
++                traceCollector?.NewFrame(Clock.ElapsedFrameTime, Math.Max(10, Math.Max(1000 / Clock.MaximumUpdateHz, averageFrameTime) * 4));
+ 
+             consumeStopwatchElapsedTime();
+         }
+ 
+         public void EndFrame()
+         {
+-            traceCollector?.EndFrame();
++            if (enablePerformanceProfiling)
++                traceCollector?.EndFrame();
+         }
+ 
+         private void updateEnabledState()
+diff --git a/osu.Framework/Threading/GameThread.cs b/osu.Framework/Threading/GameThread.cs
+index 931e80dd4..3d5d15324 100644
+--- a/osu.Framework/Threading/GameThread.cs
++++ b/osu.Framework/Threading/GameThread.cs
+@@ -5,6 +5,7 @@
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Globalization;
++using System.Runtime.InteropServices;
+ using System.Threading;
+ using osu.Framework.Bindables;
+ using osu.Framework.Development;
+@@ -295,14 +296,26 @@ internal virtual void MakeCurrent()
+         /// <summary>
+         /// Runs a single frame, updating the execution state if required.
+         /// </summary>
+-        internal void RunSingleFrame()
++        internal void RunSingleFrame(bool processClock = true)
+         {
+-            var newState = processFrame();
++            var newState = processFrame(processClock);
+ 
+             if (newState.HasValue)
+                 setExitState(newState.Value);
+         }
+ 
++        /// <summary>
++        /// Finishes a frame whose clock processing was deferred from <see cref="RunSingleFrame"/>.
++        /// </summary>
++        internal void FinishClockFrame()
++        {
++            if (state.Value != GameThreadState.Running)
++                return;
++
++            MakeCurrent();
++            finishClockFrame();
++        }
++
+         /// <summary>
+         /// Pause this thread. Must be run from <see cref="ThreadRunner"/> in a safe manner.
+         /// </summary>
+@@ -411,6 +424,7 @@ private void createThread()
+ 
+             void runWork()
+             {
++                configureNativeThreadQos();
+                 Initialize(true);
+ 
+                 while (Running)
+@@ -418,11 +432,57 @@ void runWork()
+             }
+         }
+ 
++        private static unsafe void configureNativeThreadQos()
++        {
++            try
++            {
++                if (OperatingSystem.IsMacOS())
++                {
++                    // QOS_CLASS_USER_INTERACTIVE (0x21) keeps game threads on Apple Silicon performance cores.
++                    const uint qos_class_user_interactive = 0x21;
++                    pthread_set_qos_class_self_np(qos_class_user_interactive, 0);
++                }
++                else if (OperatingSystem.IsWindows())
++                {
++                    // Explicitly opt out of EcoQoS power throttling so hybrid CPUs do not demote game threads to E-cores.
++                    const int thread_power_throttling = 4;
++                    var state = new ThreadPowerThrottlingState
++                    {
++                        Version = 1,
++                        ControlMask = 1,
++                        StateMask = 0,
++                    };
++                    SetThreadInformation(GetCurrentThread(), thread_power_throttling, &state, (uint)sizeof(ThreadPowerThrottlingState));
++                }
++            }
++            catch
++            {
++                // Best-effort OS hint; ignore on unsupported OS builds or restricted sandboxes.
++            }
++        }
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct ThreadPowerThrottlingState
++        {
++            public uint Version;
++            public uint ControlMask;
++            public uint StateMask;
++        }
++
++        [DllImport("libSystem.B.dylib")]
++        private static extern int pthread_set_qos_class_self_np(uint qosClass, int relativePriority);
++
++        [DllImport("kernel32.dll")]
++        private static extern IntPtr GetCurrentThread();
++
++        [DllImport("kernel32.dll", SetLastError = true)]
++        private static extern unsafe bool SetThreadInformation(IntPtr hThread, int threadInformationClass, void* threadInformation, uint threadInformationSize);
++
+         /// <summary>
+         /// Process a single frame of this thread's work.
+         /// </summary>
+         /// <returns>A potential execution state change.</returns>
+-        private GameThreadState? processFrame()
++        private GameThreadState? processFrame(bool processClock = true)
+         {
+             if (state.Value != GameThreadState.Running)
+                 // host could be in a suspended state. the input thread will still make calls to ProcessFrame so we can't throw.
+@@ -457,10 +517,8 @@ void runWork()
+                 using (Monitor?.BeginCollecting(PerformanceCollectionType.Work))
+                     OnNewFrame?.Invoke();
+ 
+-                using (Monitor?.BeginCollecting(PerformanceCollectionType.Sleep))
+-                    Clock.ProcessFrame();
+-
+-                Monitor?.EndFrame();
++                if (processClock)
++                    finishClockFrame();
+             }
+             catch (Exception e)
+             {
+@@ -474,6 +532,14 @@ void runWork()
+             return null;
+         }
+ 
++        private void finishClockFrame()
++        {
++            using (Monitor?.BeginCollecting(PerformanceCollectionType.Sleep))
++                Clock.ProcessFrame();
++
++            Monitor?.EndFrame();
++        }
++
+         private void updateCulture()
+         {
+             if (culture == null) return;
