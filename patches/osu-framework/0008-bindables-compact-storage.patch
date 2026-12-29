@@ -1,0 +1,708 @@
+From 3520b8b6ea1d3bb42db0fb3cd9faa5d046c4cbd9 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:17:00 +0200
+Subject: [PATCH] Bindables: compact single-listener storage and
+ allocation-free propagation
+
+Store single Bindable listeners inline before allocating listener lists, cache WeakReference instances atomically with Interlocked.CompareExchange, and remove boxing and LINQ allocations across Bindable, BindableNumber, RangeConstrainedBindable, BindableList, and BindableDictionary.
+---
+ osu.Framework/Bindables/Bindable.cs           | 210 ++++++++++++++++--
+ osu.Framework/Bindables/BindableDictionary.cs |  10 +-
+ osu.Framework/Bindables/BindableList.cs       |  40 ++--
+ osu.Framework/Bindables/BindableNumber.cs     |  21 +-
+ .../Bindables/RangeConstrainedBindable.cs     |  41 +++-
+ 5 files changed, 263 insertions(+), 59 deletions(-)
+
+diff --git a/osu.Framework/Bindables/Bindable.cs b/osu.Framework/Bindables/Bindable.cs
+index dbf2393ca..ff6e48828 100644
+--- a/osu.Framework/Bindables/Bindable.cs
++++ b/osu.Framework/Bindables/Bindable.cs
+@@ -7,6 +7,7 @@
+ using System.Collections.Generic;
+ using System.Globalization;
+ using System.Linq;
++using System.Threading;
+ using JetBrains.Annotations;
+ using Newtonsoft.Json;
+ using osu.Framework.Extensions.ObjectExtensions;
+@@ -136,7 +137,18 @@ internal void SetDefaultValue(T previousValue, T value, bool bypassChecks = fals
+ 
+         private WeakReference<Bindable<T>> weakReferenceInstance;
+ 
+-        private WeakReference<Bindable<T>> weakReference => weakReferenceInstance ??= new WeakReference<Bindable<T>>(this);
++        private WeakReference<Bindable<T>> weakReference
++        {
++            get
++            {
++                var instance = Volatile.Read(ref weakReferenceInstance);
++                if (instance != null)
++                    return instance;
++
++                var created = new WeakReference<Bindable<T>>(this);
++                return Interlocked.CompareExchange(ref weakReferenceInstance, created, null) ?? created;
++            }
++        }
+ 
+         /// <summary>
+         /// Creates a new bindable instance. This is used for deserialization of bindables.
+@@ -156,7 +168,35 @@ public Bindable(T defaultValue = default)
+             value = Default = defaultValue;
+         }
+ 
+-        protected LockedWeakList<Bindable<T>> Bindings { get; private set; }
++        // Stores either null (0 bindings), a single WeakReference<Bindable<T>> (1 binding),
++        // or a LockedWeakList<Bindable<T>> (2+ bindings or after protected Bindings access).
++        private object bindingsStorage;
++
++        internal object BindingsStorage => Volatile.Read(ref bindingsStorage);
++
++        protected LockedWeakList<Bindable<T>> Bindings
++        {
++            get
++            {
++                while (true)
++                {
++                    object storage = BindingsStorage;
++
++                    if (storage == null)
++                        return null;
++
++                    if (storage is LockedWeakList<Bindable<T>> list)
++                        return list;
++
++                    var single = (WeakReference<Bindable<T>>)storage;
++                    var promoted = new LockedWeakList<Bindable<T>>();
++                    promoted.Add(single);
++
++                    if (Interlocked.CompareExchange(ref bindingsStorage, promoted, single) == single)
++                        return promoted;
++                }
++            }
++        }
+ 
+         void IBindable.BindTo(IBindable them)
+         {
+@@ -202,7 +242,8 @@ public virtual void CopyTo(Bindable<T> them)
+         /// <exception cref="InvalidOperationException">Thrown when attempting to bind to an already bound object.</exception>
+         public virtual void BindTo(Bindable<T> them)
+         {
+-            if (Bindings?.Contains(them.weakReference) == true)
++            var themWeakRef = Volatile.Read(ref them.weakReferenceInstance);
++            if (themWeakRef != null && hasBinding(themWeakRef))
+                 throw new ArgumentException("An already bound bindable cannot be bound again.");
+ 
+             them.CopyTo(this);
+@@ -235,13 +276,80 @@ public void BindDisabledChanged(Action<bool> onChange, bool runOnceImmediately =
+                 onChange(Disabled);
+         }
+ 
++        private bool hasBinding(WeakReference<Bindable<T>> target)
++        {
++            object storage = BindingsStorage;
++
++            if (storage is WeakReference<Bindable<T>> single)
++                return ReferenceEquals(single, target);
++
++            if (storage is LockedWeakList<Bindable<T>> list)
++                return list.Contains(target);
++
++            return false;
++        }
++
+         private void addWeakReference(WeakReference<Bindable<T>> weakReference)
+         {
+-            Bindings ??= new LockedWeakList<Bindable<T>>();
+-            Bindings.Add(weakReference);
++            while (true)
++            {
++                object storage = BindingsStorage;
++
++                if (storage == null)
++                {
++                    if (Interlocked.CompareExchange(ref bindingsStorage, weakReference, null) == null)
++                        return;
++
++                    continue;
++                }
++
++                if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    list.Add(weakReference);
++                    return;
++                }
++
++                var existing = (WeakReference<Bindable<T>>)storage;
++
++                if (!existing.TryGetTarget(out _))
++                {
++                    if (Interlocked.CompareExchange(ref bindingsStorage, weakReference, existing) == existing)
++                        return;
++
++                    continue;
++                }
++
++                var promoted = new LockedWeakList<Bindable<T>>();
++                promoted.Add(existing);
++                promoted.Add(weakReference);
++
++                if (Interlocked.CompareExchange(ref bindingsStorage, promoted, existing) == existing)
++                    return;
++            }
+         }
+ 
+-        private void removeWeakReference(WeakReference<Bindable<T>> weakReference) => Bindings?.Remove(weakReference);
++        private void removeWeakReference(WeakReference<Bindable<T>> weakReference)
++        {
++            while (true)
++            {
++                object storage = BindingsStorage;
++
++                if (storage == null)
++                    return;
++
++                if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    list.Remove(weakReference);
++                    return;
++                }
++
++                if (!ReferenceEquals(storage, weakReference))
++                    return;
++
++                if (Interlocked.CompareExchange(ref bindingsStorage, null, storage) == storage)
++                    return;
++            }
++        }
+ 
+         /// <summary>
+         /// Parse an object into this instance.
+@@ -317,13 +425,23 @@ protected void TriggerValueChange(T previousValue, Bindable<T> source, bool prop
+             // check a bound bindable hasn't changed the value again (it will fire its own event)
+             T beforePropagation = value;
+ 
+-            if (propagateToBindings && Bindings != null)
++            if (propagateToBindings)
+             {
+-                foreach (var b in Bindings)
++                object storage = BindingsStorage;
++
++                if (storage is WeakReference<Bindable<T>> single)
++                {
++                    if (single.TryGetTarget(out var b) && b != source)
++                        b.SetValue(previousValue, value, bypassChecks, this);
++                }
++                else if (storage is LockedWeakList<Bindable<T>> list)
+                 {
+-                    if (b == source) continue;
++                    foreach (var b in list)
++                    {
++                        if (b == source) continue;
+ 
+-                    b.SetValue(previousValue, value, bypassChecks, this);
++                        b.SetValue(previousValue, value, bypassChecks, this);
++                    }
+                 }
+             }
+ 
+@@ -336,13 +454,23 @@ protected void TriggerDefaultChange(T previousValue, Bindable<T> source, bool pr
+             // check a bound bindable hasn't changed the value again (it will fire its own event)
+             T beforePropagation = defaultValue;
+ 
+-            if (propagateToBindings && Bindings != null)
++            if (propagateToBindings)
+             {
+-                foreach (var b in Bindings)
++                object storage = BindingsStorage;
++
++                if (storage is WeakReference<Bindable<T>> single)
+                 {
+-                    if (b == source) continue;
++                    if (single.TryGetTarget(out var b) && b != source)
++                        b.SetDefaultValue(previousValue, defaultValue, bypassChecks, this);
++                }
++                else if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    foreach (var b in list)
++                    {
++                        if (b == source) continue;
+ 
+-                    b.SetDefaultValue(previousValue, defaultValue, bypassChecks, this);
++                        b.SetDefaultValue(previousValue, defaultValue, bypassChecks, this);
++                    }
+                 }
+             }
+ 
+@@ -355,13 +483,23 @@ protected void TriggerDisabledChange(Bindable<T> source, bool propagateToBinding
+             // check a bound bindable hasn't changed the value again (it will fire its own event)
+             bool beforePropagation = disabled;
+ 
+-            if (propagateToBindings && Bindings != null)
++            if (propagateToBindings)
+             {
+-                foreach (var b in Bindings)
++                object storage = BindingsStorage;
++
++                if (storage is WeakReference<Bindable<T>> single)
+                 {
+-                    if (b == source) continue;
++                    if (single.TryGetTarget(out var b) && b != source)
++                        b.SetDisabled(disabled, bypassChecks, this);
++                }
++                else if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    foreach (var b in list)
++                    {
++                        if (b == source) continue;
+ 
+-                    b.SetDisabled(disabled, bypassChecks, this);
++                        b.SetDisabled(disabled, bypassChecks, this);
++                    }
+                 }
+             }
+ 
+@@ -384,12 +522,26 @@ public virtual void UnbindEvents()
+         /// </summary>
+         public void UnbindBindings()
+         {
+-            if (Bindings == null)
++            object storage = BindingsStorage;
++
++            if (storage == null)
+                 return;
+ 
++            if (storage is WeakReference<Bindable<T>> single)
++            {
++                if (single.TryGetTarget(out var target))
++                    UnbindFrom(target);
++                else
++                    Interlocked.CompareExchange(ref bindingsStorage, null, single);
++
++                return;
++            }
++
++            var list = (LockedWeakList<Bindable<T>>)storage;
++
+             // ToArray required as this may be called from an async disposal thread.
+             // This can lead to deadlocks since each child is also enumerating its Bindings.
+-            foreach (var b in Bindings.ToArray())
++            foreach (var b in list.ToArray())
+                 UnbindFrom(b);
+         }
+ 
+@@ -413,8 +565,13 @@ public virtual void UnbindFrom(IUnbindable them)
+             if (!(them is Bindable<T> tThem))
+                 throw new InvalidCastException($"Can't unbind a bindable of type {them.GetType()} from a bindable of type {GetType()}.");
+ 
+-            removeWeakReference(tThem.weakReference);
+-            tThem.removeWeakReference(weakReference);
++            var themWeakRef = Volatile.Read(ref tThem.weakReferenceInstance);
++            if (themWeakRef != null)
++                removeWeakReference(themWeakRef);
++
++            var selfWeakRef = Volatile.Read(ref weakReferenceInstance);
++            if (selfWeakRef != null)
++                tThem.removeWeakReference(selfWeakRef);
+         }
+ 
+         public string Description { get; set; }
+@@ -481,12 +638,17 @@ private bool checkForLease(Bindable<T> source)
+             if (isLeased)
+                 return true;
+ 
+-            if (Bindings == null)
++            object storage = BindingsStorage;
++
++            if (storage == null)
+                 return false;
+ 
++            if (storage is WeakReference<Bindable<T>> single)
++                return single.TryGetTarget(out var b) && b != source && b.checkForLease(this);
++
+             bool found = false;
+ 
+-            foreach (var b in Bindings)
++            foreach (var b in (LockedWeakList<Bindable<T>>)storage)
+             {
+                 if (b != source)
+                     found |= b.checkForLease(this);
+diff --git a/osu.Framework/Bindables/BindableDictionary.cs b/osu.Framework/Bindables/BindableDictionary.cs
+index 6043237e8..0ef08ef49 100644
+--- a/osu.Framework/Bindables/BindableDictionary.cs
++++ b/osu.Framework/Bindables/BindableDictionary.cs
+@@ -9,7 +9,6 @@
+ using System.Diagnostics.CodeAnalysis;
+ using System.Globalization;
+ using System.Linq;
+-using osu.Framework.Caching;
+ using osu.Framework.Extensions.TypeExtensions;
+ using osu.Framework.Lists;
+ 
+@@ -27,10 +26,10 @@ public class BindableDictionary<TKey, TValue> : IBindableDictionary<TKey, TValue
+ 
+         private readonly Dictionary<TKey, TValue> collection;
+ 
+-        private readonly Cached<WeakReference<BindableDictionary<TKey, TValue>>> weakReferenceCache = new Cached<WeakReference<BindableDictionary<TKey, TValue>>>();
++        private WeakReference<BindableDictionary<TKey, TValue>>? weakReferenceField;
+ 
+         private WeakReference<BindableDictionary<TKey, TValue>> weakReference
+-            => weakReferenceCache.IsValid ? weakReferenceCache.Value : weakReferenceCache.Value = new WeakReference<BindableDictionary<TKey, TValue>>(this);
++            => weakReferenceField ??= new WeakReference<BindableDictionary<TKey, TValue>>(this);
+ 
+         private LockedWeakList<BindableDictionary<TKey, TValue>>? bindings;
+ 
+@@ -177,7 +176,7 @@ private void clear(BindableDictionary<TKey, TValue>? caller)
+                 return;
+ 
+             // Preserve items for subscribers
+-            var clearedItems = collection.ToArray();
++            KeyValuePair<TKey, TValue>[]? clearedItems = CollectionChanged == null ? null : collection.ToArray();
+ 
+             collection.Clear();
+ 
+@@ -192,7 +191,8 @@ private void clear(BindableDictionary<TKey, TValue>? caller)
+                 }
+             }
+ 
+-            notifyDictionaryChanged(new NotifyDictionaryChangedEventArgs<TKey, TValue>(NotifyDictionaryChangedAction.Remove, clearedItems));
++            if (clearedItems != null)
++                notifyDictionaryChanged(new NotifyDictionaryChangedEventArgs<TKey, TValue>(NotifyDictionaryChangedAction.Remove, clearedItems));
+         }
+ 
+         bool IDictionary.Contains(object key)
+diff --git a/osu.Framework/Bindables/BindableList.cs b/osu.Framework/Bindables/BindableList.cs
+index a167d1322..60073ea1b 100644
+--- a/osu.Framework/Bindables/BindableList.cs
++++ b/osu.Framework/Bindables/BindableList.cs
+@@ -10,7 +10,6 @@
+ using System.Globalization;
+ using System.Linq;
+ using JetBrains.Annotations;
+-using osu.Framework.Caching;
+ using osu.Framework.Extensions.TypeExtensions;
+ using osu.Framework.Lists;
+ 
+@@ -31,9 +30,9 @@ public class BindableList<T> : IBindableList<T>, IBindable, IParseable, IList<T>
+ 
+         private readonly List<T> collection = new List<T>();
+ 
+-        private readonly Cached<WeakReference<BindableList<T>>> weakReferenceCache = new Cached<WeakReference<BindableList<T>>>();
++        private WeakReference<BindableList<T>> weakReferenceField;
+ 
+-        private WeakReference<BindableList<T>> weakReference => weakReferenceCache.IsValid ? weakReferenceCache.Value : weakReferenceCache.Value = new WeakReference<BindableList<T>>(this);
++        private WeakReference<BindableList<T>> weakReference => weakReferenceField ??= new WeakReference<BindableList<T>>(this);
+ 
+         private LockedWeakList<BindableList<T>> bindings;
+ 
+@@ -57,7 +56,7 @@ public BindableList(IEnumerable<T> items = null)
+         public T this[int index]
+         {
+             get => collection[index];
+-            set => setIndex(index, value, new HashSet<BindableList<T>>());
++            set => setIndex(index, value, null);
+         }
+ 
+         private void setIndex(int index, T item, HashSet<BindableList<T>> appliedInstances)
+@@ -72,6 +71,7 @@ private void setIndex(int index, T item, HashSet<BindableList<T>> appliedInstanc
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.setIndex(index, item, appliedInstances);
+             }
+@@ -85,7 +85,7 @@ private void setIndex(int index, T item, HashSet<BindableList<T>> appliedInstanc
+         /// <param name="item">The item to be added.</param>
+         /// <exception cref="InvalidOperationException">Thrown when this <see cref="BindableList{T}"/> is <see cref="Disabled"/>.</exception>
+         public void Add(T item)
+-            => add(item, new HashSet<BindableList<T>>());
++            => add(item, null);
+ 
+         private void add(T item, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -97,6 +97,7 @@ private void add(T item, HashSet<BindableList<T>> appliedInstances)
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.add(item, appliedInstances);
+             }
+@@ -118,7 +119,7 @@ private void add(T item, HashSet<BindableList<T>> appliedInstances)
+         /// <param name="item">The item to insert.</param>
+         /// <exception cref="InvalidOperationException">Thrown when this <see cref="BindableList{T}"/> is <see cref="Disabled"/>.</exception>
+         public void Insert(int index, T item)
+-            => insert(index, item, new HashSet<BindableList<T>>());
++            => insert(index, item, null);
+ 
+         private void insert(int index, T item, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -130,6 +131,7 @@ private void insert(int index, T item, HashSet<BindableList<T>> appliedInstances
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.insert(index, item, appliedInstances);
+             }
+@@ -142,7 +144,7 @@ private void insert(int index, T item, HashSet<BindableList<T>> appliedInstances
+         /// </summary>
+         /// <exception cref="InvalidOperationException">Thrown when this <see cref="BindableList{T}"/> is <see cref="Disabled"/>.</exception>
+         public void Clear()
+-            => clear(new HashSet<BindableList<T>>());
++            => clear(null);
+ 
+         private void clear(HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -160,6 +162,7 @@ private void clear(HashSet<BindableList<T>> appliedInstances)
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.clear(appliedInstances);
+             }
+@@ -182,7 +185,7 @@ public bool Contains(T item)
+         /// <returns><code>true</code> if the removal was successful.</returns>
+         /// <exception cref="InvalidOperationException">Thrown if this <see cref="BindableList{T}"/> is <see cref="Disabled"/>.</exception>
+         public bool Remove(T item)
+-            => remove(item, new HashSet<BindableList<T>>());
++            => remove(item, null);
+ 
+         private bool remove(T item, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -204,6 +207,7 @@ private bool remove(T item, HashSet<BindableList<T>> appliedInstances)
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                 {
+                     // prevent re-removing from the callee.
+@@ -224,7 +228,7 @@ private bool remove(T item, HashSet<BindableList<T>> appliedInstances)
+         /// <param name="count">The count of items to be removed.</param>
+         public void RemoveRange(int index, int count)
+         {
+-            removeRange(index, count, new HashSet<BindableList<T>>());
++            removeRange(index, count, null);
+         }
+ 
+         private void removeRange(int index, int count, HashSet<BindableList<T>> appliedInstances)
+@@ -243,6 +247,7 @@ private void removeRange(int index, int count, HashSet<BindableList<T>> appliedI
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                 {
+                     // Prevent re-adding the item back to the callee.
+@@ -260,7 +265,7 @@ private void removeRange(int index, int count, HashSet<BindableList<T>> appliedI
+         /// <param name="index">The index of the item to remove.</param>
+         /// <exception cref="InvalidOperationException">Thrown if this <see cref="BindableList{T}"/> is <see cref="Disabled"/>.</exception>
+         public void RemoveAt(int index)
+-            => removeAt(index, new HashSet<BindableList<T>>());
++            => removeAt(index, null);
+ 
+         private void removeAt(int index, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -274,6 +279,7 @@ private void removeAt(int index, HashSet<BindableList<T>> appliedInstances)
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.removeAt(index, appliedInstances);
+             }
+@@ -286,7 +292,7 @@ private void removeAt(int index, HashSet<BindableList<T>> appliedInstances)
+         /// </summary>
+         /// <param name="match">The predicate.</param>
+         public int RemoveAll(Predicate<T> match)
+-            => removeAll(match, new HashSet<BindableList<T>>());
++            => removeAll(match, null);
+ 
+         private int removeAll(Predicate<T> match, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -305,6 +311,7 @@ private int removeAll(Predicate<T> match, HashSet<BindableList<T>> appliedInstan
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.removeAll(match, appliedInstances);
+             }
+@@ -320,7 +327,7 @@ private int removeAll(Predicate<T> match, HashSet<BindableList<T>> appliedInstan
+         /// <param name="count">The count of items to be removed.</param>
+         /// <param name="newItems">The items to replace the removed items with.</param>
+         public void ReplaceRange(int index, int count, IEnumerable<T> newItems)
+-            => replaceRange(index, count, newItems as IList ?? newItems.ToArray(), new HashSet<BindableList<T>>());
++            => replaceRange(index, count, newItems as IList ?? newItems.ToArray(), null);
+ 
+         private void replaceRange(int index, int count, IList newItems, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -339,6 +346,7 @@ private void replaceRange(int index, int count, IList newItems, HashSet<Bindable
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                 {
+                     // Prevent re-adding the item back to the callee.
+@@ -360,7 +368,7 @@ private void replaceRange(int index, int count, IList newItems, HashSet<Bindable
+         /// <returns>Whether the current instance has already been applied.</returns>
+         private bool checkAlreadyApplied(HashSet<BindableList<T>> appliedInstances)
+         {
+-            return !appliedInstances.Add(this);
++            return appliedInstances != null && !appliedInstances.Add(this);
+         }
+ 
+         /// <summary>
+@@ -544,7 +552,7 @@ public virtual void UnbindFrom(IUnbindable them)
+         /// <param name="items">The collection whose items should be added to this collection.</param>
+         /// <exception cref="InvalidOperationException">Thrown if this collection is <see cref="Disabled"/></exception>
+         public void AddRange(IEnumerable<T> items)
+-            => addRange(items as IList ?? items.ToArray(), new HashSet<BindableList<T>>());
++            => addRange(items as IList ?? items.ToArray(), null);
+ 
+         private void addRange(IList items, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -556,6 +564,7 @@ private void addRange(IList items, HashSet<BindableList<T>> appliedInstances)
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.addRange(items, appliedInstances);
+             }
+@@ -569,7 +578,7 @@ private void addRange(IList items, HashSet<BindableList<T>> appliedInstances)
+         /// <param name="oldIndex">The index of the item to move.</param>
+         /// <param name="newIndex">The index specifying the new location of the item.</param>
+         public void Move(int oldIndex, int newIndex)
+-            => move(oldIndex, newIndex, new HashSet<BindableList<T>>());
++            => move(oldIndex, newIndex, null);
+ 
+         private void move(int oldIndex, int newIndex, HashSet<BindableList<T>> appliedInstances)
+         {
+@@ -584,6 +593,7 @@ private void move(int oldIndex, int newIndex, HashSet<BindableList<T>> appliedIn
+ 
+             if (bindings != null)
+             {
++                appliedInstances ??= new HashSet<BindableList<T>> { this };
+                 foreach (var b in bindings)
+                     b.move(oldIndex, newIndex, appliedInstances);
+             }
+diff --git a/osu.Framework/Bindables/BindableNumber.cs b/osu.Framework/Bindables/BindableNumber.cs
+index 32dac09c1..85561c95c 100644
+--- a/osu.Framework/Bindables/BindableNumber.cs
++++ b/osu.Framework/Bindables/BindableNumber.cs
+@@ -6,6 +6,7 @@
+ using System;
+ using System.Numerics;
+ using JetBrains.Annotations;
++using osu.Framework.Lists;
+ using osu.Framework.Utils;
+ 
+ namespace osu.Framework.Bindables
+@@ -121,15 +122,25 @@ protected void TriggerPrecisionChange(BindableNumber<T> source = null, bool prop
+             // check a bound bindable hasn't changed the value again (it will fire its own event)
+             T beforePropagation = precision;
+ 
+-            if (propagateToBindings && Bindings != null)
++            if (propagateToBindings)
+             {
+-                foreach (var b in Bindings)
+-                {
+-                    if (b == source) continue;
++                object storage = BindingsStorage;
+ 
+-                    if (b is BindableNumber<T> bn)
++                if (storage is WeakReference<Bindable<T>> single)
++                {
++                    if (single.TryGetTarget(out var b) && b != source && b is BindableNumber<T> bn)
+                         bn.SetPrecision(precision, false, this);
+                 }
++                else if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    foreach (var b in list)
++                    {
++                        if (b == source) continue;
++
++                        if (b is BindableNumber<T> bn)
++                            bn.SetPrecision(precision, false, this);
++                    }
++                }
+             }
+ 
+             if (beforePropagation.Equals(precision))
+diff --git a/osu.Framework/Bindables/RangeConstrainedBindable.cs b/osu.Framework/Bindables/RangeConstrainedBindable.cs
+index 8721ecc41..0f7bd3226 100644
+--- a/osu.Framework/Bindables/RangeConstrainedBindable.cs
++++ b/osu.Framework/Bindables/RangeConstrainedBindable.cs
+@@ -5,6 +5,7 @@
+ 
+ using System;
+ using System.Collections.Generic;
++using osu.Framework.Lists;
+ 
+ namespace osu.Framework.Bindables
+ {
+@@ -164,15 +165,25 @@ protected void TriggerMinValueChange(RangeConstrainedBindable<T> source = null,
+             // check a bound bindable hasn't changed the value again (it will fire its own event)
+             T beforePropagation = minValue;
+ 
+-            if (propagateToBindings && Bindings != null)
++            if (propagateToBindings)
+             {
+-                foreach (var b in Bindings)
+-                {
+-                    if (b == source) continue;
++                object storage = BindingsStorage;
+ 
+-                    if (b is RangeConstrainedBindable<T> cb)
++                if (storage is WeakReference<Bindable<T>> single)
++                {
++                    if (single.TryGetTarget(out var b) && b != source && b is RangeConstrainedBindable<T> cb)
+                         cb.SetMinValue(minValue, false, this);
+                 }
++                else if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    foreach (var b in list)
++                    {
++                        if (b == source) continue;
++
++                        if (b is RangeConstrainedBindable<T> cb)
++                            cb.SetMinValue(minValue, false, this);
++                    }
++                }
+             }
+ 
+             if (EqualityComparer<T>.Default.Equals(beforePropagation, minValue))
+@@ -184,15 +195,25 @@ protected void TriggerMaxValueChange(RangeConstrainedBindable<T> source = null,
+             // check a bound bindable hasn't changed the value again (it will fire its own event)
+             T beforePropagation = maxValue;
+ 
+-            if (propagateToBindings && Bindings != null)
++            if (propagateToBindings)
+             {
+-                foreach (var b in Bindings)
+-                {
+-                    if (b == source) continue;
++                object storage = BindingsStorage;
+ 
+-                    if (b is RangeConstrainedBindable<T> cb)
++                if (storage is WeakReference<Bindable<T>> single)
++                {
++                    if (single.TryGetTarget(out var b) && b != source && b is RangeConstrainedBindable<T> cb)
+                         cb.SetMaxValue(maxValue, false, this);
+                 }
++                else if (storage is LockedWeakList<Bindable<T>> list)
++                {
++                    foreach (var b in list)
++                    {
++                        if (b == source) continue;
++
++                        if (b is RangeConstrainedBindable<T> cb)
++                            cb.SetMaxValue(maxValue, false, this);
++                    }
++                }
+             }
+ 
+             if (EqualityComparer<T>.Default.Equals(beforePropagation, maxValue))
