@@ -1,0 +1,2353 @@
+From b2350da9e088bced4c9d736655c4fe12cd15c2a6 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:02 +0200
+Subject: [PATCH] HUD: batched hit error meters, Argon health display cache,
+ and zero-alloc counters and particles
+
+- Batch judgement lines in BarHitErrorMeter and LegacyBarHitErrorMeter and remove LINQ reverse in ColourHitErrorMeter.
+- Skip child draw-node collection when HUDOverlay alpha is zero.
+- Cache ArgonHealthDisplayBackground in a BufferedContainer and scissor ArgonHealthDisplayBar to the active progress range.
+- Remove steady-state allocations and redundant invalidations across counters, SongProgressInfo, ClicksPerSecondController, SegmentedGraph, particles, and FailAnimationContainer.
+---
+ .../Visual/Gameplay/TestSceneHitErrorMeter.cs |  30 +-
+ osu.Game/Graphics/ParticleExplosion.cs        | 135 +++---
+ osu.Game/Graphics/ParticleSpewer.cs           | 108 +++--
+ .../UserInterface/PercentageCounter.cs        |  16 +-
+ .../Graphics/UserInterface/ScoreCounter.cs    |  15 +-
+ .../Graphics/UserInterface/SegmentedGraph.cs  | 119 ++++--
+ .../Screens/Play/FailAnimationContainer.cs    |  30 +-
+ .../Screens/Play/HUD/ArgonAccuracyCounter.cs  |  85 +++-
+ .../Screens/Play/HUD/ArgonHealthDisplay.cs    |  27 +-
+ .../ArgonHealthDisplayBar.cs                  | 168 +++++++-
+ .../Screens/Play/HUD/ArgonScoreCounter.cs     |  15 +-
+ .../ClicksPerSecondController.cs              |  48 ++-
+ .../HUD/HitErrorMeters/BarHitErrorMeter.cs    | 394 +++++++++++++++---
+ .../HUD/HitErrorMeters/ColourHitErrorMeter.cs |  34 +-
+ .../Play/HUD/HitErrorMeters/HitErrorMeter.cs  |  52 ++-
+ .../HitErrorMeters/LegacyBarHitErrorMeter.cs  | 222 ++++++++--
+ osu.Game/Screens/Play/HUD/SongProgressInfo.cs |  12 +-
+ osu.Game/Screens/Play/HUDOverlay.cs           |  41 ++
+ 18 files changed, 1265 insertions(+), 286 deletions(-)
+
+diff --git a/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs b/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs
+index cde132c4e1..5500eb90c7 100644
+--- a/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs
++++ b/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs
+@@ -113,13 +113,15 @@ public void TestEmpty()
+             AddStep("empty windows", () => recreateDisplay(HitWindows.Empty, 5));
+ 
+             AddStep("hit", () => newJudgement());
+-            AddAssert("no bars added", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("no bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("no legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("circle added", () =>
+                 this.ChildrenOfType<ColourHitErrorMeter>().All(
+                     meter => meter.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Count() == 1));
+ 
+             AddStep("miss", () => newJudgement(50, HitResult.Miss));
+-            AddAssert("no bars added", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("no bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("no legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("circle added", () =>
+                 this.ChildrenOfType<ColourHitErrorMeter>().All(
+                     meter => meter.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Count() == 2));
+@@ -131,11 +133,13 @@ public void TestBonus()
+             AddStep("OD 1", () => recreateDisplay(new OsuHitWindows(), 1));
+ 
+             AddStep("small bonus", () => newJudgement(result: HitResult.SmallBonus));
+-            AddAssert("no bars added", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("no bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("no legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("no circle added", () => !this.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Any());
+ 
+             AddStep("large bonus", () => newJudgement(result: HitResult.LargeBonus));
+-            AddAssert("no bars added", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("no bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("no legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("no circle added", () => !this.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Any());
+         }
+ 
+@@ -145,11 +149,13 @@ public void TestIgnore()
+             AddStep("OD 1", () => recreateDisplay(new OsuHitWindows(), 1));
+ 
+             AddStep("ignore hit", () => newJudgement(result: HitResult.IgnoreHit));
+-            AddAssert("no bars added", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("no bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("no legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("no circle added", () => !this.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Any());
+ 
+             AddStep("ignore miss", () => newJudgement(result: HitResult.IgnoreMiss));
+-            AddAssert("no bars added", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("no bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("no legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("no circle added", () => !this.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Any());
+         }
+ 
+@@ -167,10 +173,11 @@ public void TestProcessingWhileHidden()
+ 
+             AddRepeatStep("hit", () => newJudgement(), max_displayed_judgements * 2);
+ 
+-            AddAssert("bars added", () => this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("bars added", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount > 0));
++            AddAssert("legacy bars added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount > 0));
+             AddAssert("circle added", () => this.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Any());
+ 
+-            AddUntilStep("wait for bars to disappear", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddUntilStep("wait for bars to disappear", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddUntilStep("ensure max circles not exceeded", () =>
+                 this.ChildrenOfType<ColourHitErrorMeter>().First().ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Count(), () => Is.LessThanOrEqualTo(max_displayed_judgements));
+ 
+@@ -188,13 +195,16 @@ public void TestClear()
+ 
+             AddStep("hit", () => newJudgement(0.2D));
+             AddAssert("bar added", () => this.ChildrenOfType<BarHitErrorMeter>().All(
+-                meter => meter.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Count() == 1));
++                meter => meter.ActiveJudgementLineCount == 1));
++            AddAssert("legacy bar added", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(
++                meter => meter.ActiveJudgementLineCount == 1));
+             AddAssert("circle added", () => this.ChildrenOfType<ColourHitErrorMeter>().All(
+                 meter => meter.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Count() == 1));
+ 
+             AddStep("clear", () => this.ChildrenOfType<HitErrorMeter>().ForEach(meter => meter.Clear()));
+ 
+-            AddAssert("bar cleared", () => !this.ChildrenOfType<BarHitErrorMeter.JudgementLine>().Any());
++            AddAssert("bar cleared", () => this.ChildrenOfType<BarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
++            AddAssert("legacy bar cleared", () => this.ChildrenOfType<LegacyBarHitErrorMeter>().All(m => m.ActiveJudgementLineCount == 0));
+             AddAssert("colour cleared", () => !this.ChildrenOfType<ColourHitErrorMeter.HitErrorShape>().Any());
+         }
+ 
+diff --git a/osu.Game/Graphics/ParticleExplosion.cs b/osu.Game/Graphics/ParticleExplosion.cs
+index e16913c6c9..af71c99da9 100644
+--- a/osu.Game/Graphics/ParticleExplosion.cs
++++ b/osu.Game/Graphics/ParticleExplosion.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Collections.Generic;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Primitives;
+ using osu.Framework.Graphics.Rendering;
+@@ -10,6 +9,7 @@
+ using osu.Framework.Graphics.Textures;
+ using osu.Framework.Utils;
+ using osuTK;
++using osuTK.Graphics;
+ 
+ namespace osu.Game.Graphics
+ {
+@@ -22,7 +22,7 @@ public partial class ParticleExplosion : Sprite
+         private readonly double duration;
+         private double startTime;
+ 
+-        private readonly List<ParticlePart> parts = new List<ParticlePart>();
++        private ParticlePart[] parts = Array.Empty<ParticlePart>();
+ 
+         public ParticleExplosion(Texture texture, int particleCount, double duration)
+         {
+@@ -47,9 +47,15 @@ public void Restart()
+             startTime = TransformStartTime;
+             this.FadeOutFromOne(duration);
+ 
+-            parts.Clear();
+-            for (int i = 0; i < particleCount; i++)
+-                parts.Add(new ParticlePart(duration));
++            var newParts = particleCount > 0 ? new ParticlePart[particleCount] : Array.Empty<ParticlePart>();
++            for (int i = 0; i < newParts.Length; i++)
++                newParts[i] = new ParticlePart(duration);
++
++            // Sort by descending duration so Blit can exit early once particles expire.
++            if (newParts.Length > 1)
++                Array.Sort(newParts, static (a, b) => b.Duration.CompareTo(a.Duration));
++
++            parts = newParts;
+         }
+ 
+         protected override void Update()
+@@ -62,7 +68,8 @@ protected override void Update()
+ 
+         private class ParticleExplosionDrawNode : SpriteDrawNode
+         {
+-            private readonly List<ParticlePart> parts = new List<ParticlePart>();
++            private ParticlePart[] parts = Array.Empty<ParticlePart>();
++            private TexturedQuad2D[] quads = Array.Empty<TexturedQuad2D>();
+ 
+             private ParticleExplosion source => (ParticleExplosion)Source;
+ 
+@@ -79,9 +86,7 @@ public override void ApplyState()
+             {
+                 base.ApplyState();
+ 
+-                parts.Clear();
+-                parts.AddRange(source.parts);
+-
++                parts = source.parts;
+                 sourceSize = source.Size;
+                 startTime = source.startTime;
+                 currentTime = source.Time.Current;
+@@ -89,31 +94,72 @@ public override void ApplyState()
+ 
+             protected override void Blit(IRenderer renderer)
+             {
+-                double time = currentTime - startTime;
++                int count = parts.Length;
++                if (count == 0)
++                    return;
+ 
+-                foreach (var p in parts)
++                double time = currentTime - startTime;
++                double clampedTime = time < 0 ? 0 : time;
++
++                float texW = Texture.DisplayWidth;
++                float texH = Texture.DisplayHeight;
++                float halfTexW = texW * 0.5f;
++                float halfTexH = texH * 0.5f;
++                float centerX = 0.5f * sourceSize.X - halfTexW;
++                float centerY = 0.5f * sourceSize.Y - halfTexH;
++
++                Matrix3 m = DrawInfo.Matrix;
++                Vector2 origin = new Vector2(m.Row2.X, m.Row2.Y);
++                Vector2 basisX = new Vector2(m.Row0.X, m.Row0.Y);
++                Vector2 basisY = new Vector2(m.Row1.X, m.Row1.Y);
++                Vector2 dx = basisX * texW;
++                Vector2 dy = basisY * texH;
++
++                bool canBatch = DrawColourInfo.Colour.HasSingleColour
++                                && InflationAmount == Vector2.Zero
++                                && TextureCoords == new RectangleF(0, 0, texW, texH);
++
++                if (canBatch && quads.Length < count)
++                    quads = new TexturedQuad2D[count];
++
++                Color4 baseColour = canBatch ? DrawColourInfo.Colour.TopLeft.SRGB : default;
++                Vector2 inflationPercentage = canBatch ? default : new Vector2(InflationAmount.X / DrawRectangle.Width, InflationAmount.Y / DrawRectangle.Height);
++                int quadCount = 0;
++
++                for (int i = 0; i < count; i++)
+                 {
+-                    Vector2 pos = p.PositionAtTime(time);
+-                    float alpha = p.AlphaAtTime(time);
+-
+-                    var rect = new RectangleF(
+-                        pos.X * sourceSize.X - Texture.DisplayWidth / 2,
+-                        pos.Y * sourceSize.Y - Texture.DisplayHeight / 2,
+-                        Texture.DisplayWidth,
+-                        Texture.DisplayHeight);
+-
+-                    // convert to screen space.
+-                    var quad = new Quad(
+-                        Vector2Extensions.Transform(rect.TopLeft, DrawInfo.Matrix),
+-                        Vector2Extensions.Transform(rect.TopRight, DrawInfo.Matrix),
+-                        Vector2Extensions.Transform(rect.BottomLeft, DrawInfo.Matrix),
+-                        Vector2Extensions.Transform(rect.BottomRight, DrawInfo.Matrix)
+-                    );
+-
+-                    renderer.DrawQuad(Texture, quad, DrawColourInfo.Colour.MultiplyAlpha(alpha),
+-                        inflationPercentage: new Vector2(InflationAmount.X / DrawRectangle.Width, InflationAmount.Y / DrawRectangle.Height),
+-                        textureCoords: TextureCoords);
++                    ref readonly var p = ref parts[i];
++                    if (clampedTime >= p.Duration)
++                        break;
++
++                    float progress = (float)(clampedTime * p.InvDuration);
++                    float alpha = 1f - progress;
++                    if (alpha <= 0)
++                        continue;
++
++                    float x = centerX + p.DeltaX * progress * sourceSize.X;
++                    float y = centerY + p.DeltaY * progress * sourceSize.Y;
++
++                    Vector2 tl = origin + basisX * x + basisY * y;
++                    Vector2 tr = tl + dx;
++                    Vector2 bl = tl + dy;
++                    Vector2 br = tr + dy;
++
++                    if (canBatch)
++                    {
++                        quads[quadCount++] = new TexturedQuad2D(tl, tr, br, bl,
++                            new Color4(baseColour.R, baseColour.G, baseColour.B, baseColour.A * alpha));
++                    }
++                    else
++                    {
++                        renderer.DrawQuad(Texture, new Quad(tl, tr, bl, br), DrawColourInfo.Colour.MultiplyAlpha(alpha),
++                            inflationPercentage: inflationPercentage,
++                            textureCoords: TextureCoords);
++                    }
+                 }
++
++                if (quadCount > 0)
++                    renderer.DrawTexturedQuads(Texture, quads.AsSpan(0, quadCount));
+             }
+ 
+             protected override bool CanDrawOpaqueInterior => false;
+@@ -121,26 +167,21 @@ protected override void Blit(IRenderer renderer)
+ 
+         private readonly struct ParticlePart
+         {
+-            private readonly double duration;
+-            private readonly float direction;
+-            private readonly float distance;
++            public readonly double Duration;
++            public readonly double InvDuration;
++            public readonly float DeltaX;
++            public readonly float DeltaY;
+ 
+             public ParticlePart(double availableDuration)
+             {
+-                distance = RNG.NextSingle(0.5f);
+-                duration = RNG.NextDouble(availableDuration / 3, availableDuration);
+-                direction = RNG.NextSingle(0, MathF.PI * 2);
++                float distance = RNG.NextSingle(0.5f);
++                Duration = RNG.NextDouble(availableDuration / 3, availableDuration);
++                InvDuration = Duration > 0 ? 1.0 / Duration : 0;
++                float direction = RNG.NextSingle(0, MathF.PI * 2);
++                (float sin, float cos) = MathF.SinCos(direction);
++                DeltaX = distance * sin;
++                DeltaY = distance * cos;
+             }
+-
+-            public float AlphaAtTime(double time) => 1 - progressAtTime(time);
+-
+-            public Vector2 PositionAtTime(double time)
+-            {
+-                float travelledDistance = distance * progressAtTime(time);
+-                return new Vector2(0.5f) + travelledDistance * new Vector2(MathF.Sin(direction), MathF.Cos(direction));
+-            }
+-
+-            private float progressAtTime(double time) => (float)Math.Clamp(time / duration, 0, 1);
+         }
+     }
+ }
+diff --git a/osu.Game/Graphics/ParticleSpewer.cs b/osu.Game/Graphics/ParticleSpewer.cs
+index 51fbd134d5..3a927192c9 100644
+--- a/osu.Game/Graphics/ParticleSpewer.cs
++++ b/osu.Game/Graphics/ParticleSpewer.cs
+@@ -13,6 +13,7 @@
+ using osu.Framework.Graphics.Textures;
+ using osu.Framework.Utils;
+ using osuTK;
++using osuTK.Graphics;
+ 
+ namespace osu.Game.Graphics
+ {
+@@ -20,6 +21,7 @@ public abstract partial class ParticleSpewer : Sprite
+     {
+         private readonly FallingParticle[] particles;
+         private int currentIndex;
++        private int particlesVersion;
+         private double? lastParticleAdded;
+ 
+         private readonly double timeBetweenSpawns;
+@@ -106,6 +108,7 @@ private void spawnParticle()
+             particles[currentIndex] = newParticle;
+ 
+             currentIndex = (currentIndex + 1) % particles.Length;
++            particlesVersion++;
+         }
+ 
+         /// <summary>
+@@ -120,6 +123,8 @@ private void spawnParticle()
+         private class ParticleSpewerDrawNode : SpriteDrawNode
+         {
+             private readonly FallingParticle[] particles;
++            private TexturedQuad2D[] quads = Array.Empty<TexturedQuad2D>();
++            private int lastSyncedVersion = -1;
+ 
+             protected new ParticleSpewer Source => (ParticleSpewer)base.Source;
+ 
+@@ -141,7 +146,11 @@ public override void ApplyState()
+             {
+                 base.ApplyState();
+ 
+-                Source.particles.CopyTo(particles, 0);
++                if (lastSyncedVersion != Source.particlesVersion)
++                {
++                    Source.particles.CopyTo(particles, 0);
++                    lastSyncedVersion = Source.particlesVersion;
++                }
+ 
+                 currentTime = (float)Source.Time.Current;
+                 gravity = Source.ParticleGravity;
+@@ -151,8 +160,33 @@ public override void ApplyState()
+ 
+             protected override void Blit(IRenderer renderer)
+             {
+-                foreach (var p in particles)
++                float texW = Texture.DisplayWidth;
++                float texH = Texture.DisplayHeight;
++                float halfTexW = texW * 0.5f;
++                float halfTexH = texH * 0.5f;
++
++                Matrix3 m = DrawInfo.Matrix;
++                Vector2 origin = new Vector2(m.Row2.X, m.Row2.Y);
++                Vector2 basisX = new Vector2(m.Row0.X, m.Row0.Y);
++                Vector2 basisY = new Vector2(m.Row1.X, m.Row1.Y);
++
++                bool relX = relativePositionAxes.HasFlag(Axes.X);
++                bool relY = relativePositionAxes.HasFlag(Axes.Y);
++
++                bool canBatch = DrawColourInfo.Colour.HasSingleColour
++                                && InflationAmount == Vector2.Zero
++                                && TextureCoords == new RectangleF(0, 0, texW, texH);
++
++                if (canBatch && quads.Length < particles.Length)
++                    quads = new TexturedQuad2D[particles.Length];
++
++                Color4 baseColour = canBatch ? DrawColourInfo.Colour.TopLeft.SRGB : default;
++                Vector2 inflationPercentage = canBatch ? default : new Vector2(InflationAmount.X / DrawRectangle.Width, InflationAmount.Y / DrawRectangle.Height);
++                int quadCount = 0;
++
++                for (int i = 0; i < particles.Length; i++)
+                 {
++                    ref readonly var p = ref particles[i];
+                     if (p.Duration == 0)
+                         continue;
+ 
+@@ -169,47 +203,39 @@ protected override void Blit(IRenderer renderer)
+                     float scale = p.ScaleAtTime(timeSinceStart);
+                     float angle = p.AngleAtTime(timeSinceStart);
+ 
+-                    var rect = createDrawRect(pos, scale);
+-
+-                    var quad = new Quad(
+-                        transformPosition(rect.TopLeft, rect.Centre, angle),
+-                        transformPosition(rect.TopRight, rect.Centre, angle),
+-                        transformPosition(rect.BottomLeft, rect.Centre, angle),
+-                        transformPosition(rect.BottomRight, rect.Centre, angle)
+-                    );
+-
+-                    renderer.DrawQuad(Texture, quad, DrawColourInfo.Colour.MultiplyAlpha(alpha),
+-                        inflationPercentage: new Vector2(InflationAmount.X / DrawRectangle.Width, InflationAmount.Y / DrawRectangle.Height),
+-                        textureCoords: TextureCoords);
++                    if (relX)
++                        pos.X *= sourceSize.X;
++                    if (relY)
++                        pos.Y *= sourceSize.Y;
++
++                    float hw = halfTexW * scale;
++                    float hh = halfTexH * scale;
++                    (float sin, float cos) = MathF.SinCos(angle);
++
++                    Vector2 centreScreen = origin + basisX * pos.X + basisY * pos.Y;
++                    Vector2 rx = basisX * (hw * cos) - basisY * (hw * sin);
++                    Vector2 ry = basisX * (hh * sin) + basisY * (hh * cos);
++
++                    Vector2 tl = centreScreen - rx - ry;
++                    Vector2 tr = centreScreen + rx - ry;
++                    Vector2 bl = centreScreen - rx + ry;
++                    Vector2 br = centreScreen + rx + ry;
++
++                    if (canBatch)
++                    {
++                        quads[quadCount++] = new TexturedQuad2D(tl, tr, br, bl,
++                            new Color4(baseColour.R, baseColour.G, baseColour.B, baseColour.A * alpha));
++                    }
++                    else
++                    {
++                        renderer.DrawQuad(Texture, new Quad(tl, tr, bl, br), DrawColourInfo.Colour.MultiplyAlpha(alpha),
++                            inflationPercentage: inflationPercentage,
++                            textureCoords: TextureCoords);
++                    }
+                 }
+-            }
+-
+-            private RectangleF createDrawRect(Vector2 position, float scale)
+-            {
+-                float width = Texture.DisplayWidth * scale;
+-                float height = Texture.DisplayHeight * scale;
+-
+-                if (relativePositionAxes.HasFlag(Axes.X))
+-                    position.X *= sourceSize.X;
+-                if (relativePositionAxes.HasFlag(Axes.Y))
+-                    position.Y *= sourceSize.Y;
+-
+-                return new RectangleF(
+-                    position.X - width / 2,
+-                    position.Y - height / 2,
+-                    width,
+-                    height);
+-            }
+-
+-            private Vector2 transformPosition(Vector2 pos, Vector2 centre, float angle)
+-            {
+-                float cos = MathF.Cos(angle);
+-                float sin = MathF.Sin(angle);
+-
+-                float x = centre.X + (pos.X - centre.X) * cos + (pos.Y - centre.Y) * sin;
+-                float y = centre.Y + (pos.Y - centre.Y) * cos - (pos.X - centre.X) * sin;
+ 
+-                return Vector2Extensions.Transform(new Vector2(x, y), DrawInfo.Matrix);
++                if (canBatch && quadCount > 0)
++                    renderer.DrawTexturedQuads(Texture, quads.AsSpan(0, quadCount));
+             }
+ 
+             protected override bool CanDrawOpaqueInterior => false;
+diff --git a/osu.Game/Graphics/UserInterface/PercentageCounter.cs b/osu.Game/Graphics/UserInterface/PercentageCounter.cs
+index 1f9103b3bd..851970e3ef 100644
+--- a/osu.Game/Graphics/UserInterface/PercentageCounter.cs
++++ b/osu.Game/Graphics/UserInterface/PercentageCounter.cs
+@@ -18,6 +18,10 @@ public partial class PercentageCounter : RollingCounter<double>
+ 
+         private float epsilon => 1e-10f;
+ 
++        private bool hasLastFormatted;
++        private double lastFormattedValue;
++        private LocalisableString lastFormattedText;
++
+         public void SetFraction(float numerator, float denominator)
+         {
+             Current.Value = Math.Abs(denominator) < epsilon ? 1.0f : numerator / denominator;
+@@ -28,7 +32,17 @@ public PercentageCounter()
+             Current.Value = DisplayedCount = 1.0f;
+         }
+ 
+-        protected override LocalisableString FormatCount(double count) => count.FormatAccuracy();
++        protected override LocalisableString FormatCount(double count)
++        {
++            double floored = count.FloorToDecimalDigits(4);
++
++            if (hasLastFormatted && floored == lastFormattedValue)
++                return lastFormattedText;
++
++            lastFormattedValue = floored;
++            hasLastFormatted = true;
++            return lastFormattedText = count.FormatAccuracy();
++        }
+ 
+         protected override double GetProportionalDuration(double currentValue, double newValue)
+         {
+diff --git a/osu.Game/Graphics/UserInterface/ScoreCounter.cs b/osu.Game/Graphics/UserInterface/ScoreCounter.cs
+index 62cdefda43..37e6f6906f 100644
+--- a/osu.Game/Graphics/UserInterface/ScoreCounter.cs
++++ b/osu.Game/Graphics/UserInterface/ScoreCounter.cs
+@@ -18,6 +18,9 @@ public abstract partial class ScoreCounter : RollingCounter<long>
+         public Bindable<int> RequiredDisplayDigits { get; } = new Bindable<int>();
+ 
+         private string formatString;
++        private long lastFormattedCount = long.MinValue;
++        private string lastFormatString;
++        private LocalisableString lastFormattedText;
+ 
+         /// <summary>
+         /// Displays score.
+@@ -38,7 +41,17 @@ private void displayDigitsChanged(ValueChangedEvent<int> _)
+         protected override double GetProportionalDuration(long currentValue, long newValue) =>
+             currentValue > newValue ? currentValue - newValue : newValue - currentValue;
+ 
+-        protected override LocalisableString FormatCount(long count) => count.ToString(formatString);
++        protected override LocalisableString FormatCount(long count)
++        {
++            if (count == lastFormattedCount && ReferenceEquals(formatString, lastFormatString))
++                return lastFormattedText;
++
++            lastFormattedCount = count;
++            lastFormatString = formatString;
++            return lastFormattedText = count == 0 && !string.IsNullOrEmpty(formatString)
++                ? formatString
++                : count.ToString(formatString);
++        }
+ 
+         protected override OsuSpriteText CreateSpriteText()
+             => base.CreateSpriteText().With(s => s.Font = s.Font.With(fixedWidth: true));
+diff --git a/osu.Game/Graphics/UserInterface/SegmentedGraph.cs b/osu.Game/Graphics/UserInterface/SegmentedGraph.cs
+index 9f467687a4..10f2bd19b0 100644
+--- a/osu.Game/Graphics/UserInterface/SegmentedGraph.cs
++++ b/osu.Game/Graphics/UserInterface/SegmentedGraph.cs
+@@ -4,7 +4,6 @@
+ using System;
+ using System.Collections;
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Colour;
+@@ -20,6 +19,7 @@ public partial class SegmentedGraph<T> : Drawable
+         where T : struct, IComparable<T>, IConvertible, IEquatable<T>
+     {
+         private bool graphNeedsUpdate;
++        private int graphVersion;
+ 
+         private T[]? values;
+         private int[] tiers = Array.Empty<int>();
+@@ -81,6 +81,7 @@ protected override void Update()
+             {
+                 recalculateTiers(values);
+                 recalculateSegments();
++                graphVersion++;
+                 Invalidate(Invalidation.DrawNode);
+                 graphNeedsUpdate = false;
+             }
+@@ -94,25 +95,32 @@ private void recalculateTiers(T[]? arr)
+                 return;
+             }
+ 
+-            float[] floatValues = arr.Select(v => Convert.ToSingle(v)).ToArray();
++            int length = arr.Length;
++            float[] floatValues = new float[length];
+ 
+-            // Shift values to eliminate negative ones
+-            float min = floatValues.Min();
++            float min = float.PositiveInfinity;
++            float max = float.NegativeInfinity;
+ 
+-            if (min < 0)
++            for (int i = 0; i < length; i++)
+             {
+-                for (int i = 0; i < floatValues.Length; i++)
+-                    floatValues[i] += Math.Abs(min);
++                float v = Convert.ToSingle(arr[i]);
++                floatValues[i] = v;
++                if (v < min) min = v;
++                if (v > max) max = v;
+             }
+ 
+-            // Normalize values
+-            float max = floatValues.Max();
++            // Shift values to eliminate negative ones
++            float shift = min < 0 ? -min : 0f;
++            float shiftedMax = max + shift;
+ 
+-            for (int i = 0; i < floatValues.Length; i++)
+-                floatValues[i] /= max;
++            if (tiers.Length != length)
++                tiers = new int[length];
+ 
+-            // Deduce tiers from values
+-            tiers = floatValues.Select(v => (int)Math.Floor(v * tierCount)).ToArray();
++            for (int i = 0; i < length; i++)
++            {
++                float normalized = (floatValues[i] + shift) / shiftedMax;
++                tiers[i] = (int)Math.Floor(normalized * tierCount);
++            }
+         }
+ 
+         private void recalculateSegments()
+@@ -200,6 +208,9 @@ private class SegmentedGraphDrawNode : DrawNode
+             private readonly List<SegmentInfo> segments = new List<SegmentInfo>();
+             private Vector2 drawSize;
+             private readonly List<Colour4> tierColours = new List<Colour4>();
++            private TexturedQuad2D[] quads = Array.Empty<TexturedQuad2D>();
++            private int lastGraphVersion = -1;
++            private float lastDrawWidth = float.NaN;
+ 
+             public SegmentedGraphDrawNode(SegmentedGraph<T> source)
+                 : base(source)
+@@ -214,53 +225,79 @@ public override void ApplyState()
+                 shader = Source.shader;
+                 drawSize = Source.DrawSize;
+ 
+-                segments.Clear();
+-                segments.AddRange(Source.segments.Where(s => s.Length * drawSize.X > 1));
++                if (lastGraphVersion != Source.graphVersion || lastDrawWidth != drawSize.X)
++                {
++                    segments.Clear();
++                    var sourceSegments = Source.segments.Items;
++                    float width = drawSize.X;
+ 
+-                tierColours.Clear();
+-                tierColours.AddRange(Source.tierColours);
++                    for (int i = 0; i < sourceSegments.Count; i++)
++                    {
++                        var segment = sourceSegments[i];
++                        if (segment.Length * width > 1)
++                            segments.Add(segment);
++                    }
++
++                    tierColours.Clear();
++                    var sourceColours = Source.tierColours;
++                    for (int i = 0; i < sourceColours.Count; i++)
++                        tierColours.Add(sourceColours[i]);
++
++                    lastGraphVersion = Source.graphVersion;
++                    lastDrawWidth = width;
++                }
+             }
+ 
+             protected override void Draw(IRenderer renderer)
+             {
+                 base.Draw(renderer);
+ 
++                int count = segments.Count;
++                if (count == 0)
++                    return;
++
++                Matrix3 m = DrawInfo.Matrix;
++                Vector2 origin = new Vector2(m.Row2.X, m.Row2.Y);
++                Vector2 basisX = new Vector2(m.Row0.X, m.Row0.Y) * drawSize.X;
++                Vector2 basisY = new Vector2(m.Row1.X, m.Row1.Y) * drawSize.Y;
++
++                ColourInfo parentColour = DrawColourInfo.Colour;
++
++                if (parentColour.HasSingleColour && quads.Length < count)
++                    quads = new TexturedQuad2D[count];
++
+                 shader.Bind();
+ 
+-                foreach (SegmentInfo segment in segments)
++                for (int i = 0; i < count; i++)
+                 {
+-                    Vector2 topLeft = new Vector2(segment.Start * drawSize.X, 0);
+-                    Vector2 topRight = new Vector2(segment.End * drawSize.X, 0);
+-                    Vector2 bottomLeft = new Vector2(segment.Start * drawSize.X, drawSize.Y);
+-                    Vector2 bottomRight = new Vector2(segment.End * drawSize.X, drawSize.Y);
+-
+-                    renderer.DrawQuad(
+-                        texture,
+-                        new Quad(
+-                            Vector2Extensions.Transform(topLeft, DrawInfo.Matrix),
+-                            Vector2Extensions.Transform(topRight, DrawInfo.Matrix),
+-                            Vector2Extensions.Transform(bottomLeft, DrawInfo.Matrix),
+-                            Vector2Extensions.Transform(bottomRight, DrawInfo.Matrix)),
+-                        getSegmentColour(segment));
++                    SegmentInfo segment = segments[i];
++                    Vector2 tl = origin + basisX * segment.Start;
++                    Vector2 tr = origin + basisX * segment.End;
++                    Vector2 bl = tl + basisY;
++                    Vector2 br = tr + basisY;
++
++                    ColourInfo segmentColour = parentColour.HasSingleColour
++                        ? parentColour
++                        : parentColour.Interpolate(new Quad(segment.Start, 0f, segment.End - segment.Start, 1f));
++                    segmentColour.ApplyChild(segment.Tier >= 0 ? tierColours[segment.Tier] : new Colour4(0, 0, 0, 0));
++
++                    if (parentColour.HasSingleColour)
++                        quads[i] = new TexturedQuad2D(tl, tr, br, bl, segmentColour.TopLeft.SRGB);
++                    else
++                        renderer.DrawQuad(texture, new Quad(tl, tr, bl, br), segmentColour);
+                 }
+ 
+-                shader.Unbind();
+-            }
+-
+-            private ColourInfo getSegmentColour(SegmentInfo segment)
+-            {
+-                var segmentColour = DrawColourInfo.Colour.Interpolate(new Quad(segment.Start, 0f, segment.End - segment.Start, 1f));
++                if (parentColour.HasSingleColour)
++                    renderer.DrawTexturedQuads(texture, quads.AsSpan(0, count));
+ 
+-                var tierColour = segment.Tier >= 0 ? tierColours[segment.Tier] : new Colour4(0, 0, 0, 0);
+-                segmentColour.ApplyChild(tierColour);
+-
+-                return segmentColour;
++                shader.Unbind();
+             }
+         }
+ 
+         protected class SegmentManager : IEnumerable<SegmentInfo>
+         {
+             private readonly List<SegmentInfo> segments = new List<SegmentInfo>();
++            internal List<SegmentInfo> Items => segments;
+ 
+             private readonly SegmentInfo?[] pendingSegments;
+ 
+diff --git a/osu.Game/Screens/Play/FailAnimationContainer.cs b/osu.Game/Screens/Play/FailAnimationContainer.cs
+index 303d46fcf0..af793429ae 100644
+--- a/osu.Game/Screens/Play/FailAnimationContainer.cs
++++ b/osu.Game/Screens/Play/FailAnimationContainer.cs
+@@ -102,6 +102,7 @@ private void load(AudioManager audio, IBindable<WorkingBeatmap> beatmap)
+         }
+ 
+         private bool started;
++        private bool completed;
+         private bool filtersRemoved;
+ 
+         /// <summary>
+@@ -117,6 +118,7 @@ public void Start()
+ 
+             this.TransformBindableTo(trackFreq, 0, duration).OnComplete(_ =>
+             {
++                completed = true;
+                 // Don't reset frequency as the pause screen may appear post transform, causing a second frequency sweep.
+                 removeFilters(false);
+                 OnComplete?.Invoke();
+@@ -157,6 +159,7 @@ public void Start()
+         /// </summary>
+         public void Stop()
+         {
++            completed = true;
+             failSample.Stop();
+             removeFilters();
+         }
+@@ -183,13 +186,13 @@ protected override void Update()
+         {
+             base.Update();
+ 
+-            if (!started)
++            if (!started || completed)
+                 return;
+ 
+             applyToPlayfield(drawableRuleset.Playfield);
+         }
+ 
+-        private readonly List<DrawableHitObject> appliedObjects = new List<DrawableHitObject>();
++        private readonly HashSet<DrawableHitObject> appliedObjects = new HashSet<DrawableHitObject>();
+ 
+         private void applyToPlayfield(Playfield playfield)
+         {
+@@ -202,20 +205,21 @@ private void applyToPlayfield(Playfield playfield)
+             {
+                 var obj = entry.Value;
+ 
+-                if (appliedObjects.Contains(obj))
+-                    continue;
+-
+-                float rotation = RNG.NextSingle(-90, 90);
+-                Vector2 originalPosition = obj.Position;
+-                Vector2 originalScale = obj.Scale;
++                if (appliedObjects.Add(obj))
++                    applyToObject(obj, failTime);
++            }
++        }
+ 
+-                dropOffScreen(obj, failTime, rotation, originalScale, originalPosition);
++        private void applyToObject(DrawableHitObject obj, double failTime)
++        {
++            float rotation = RNG.NextSingle(-90, 90);
++            Vector2 originalPosition = obj.Position;
++            Vector2 originalScale = obj.Scale;
+ 
+-                // need to reapply the fail drop after judgement state changes
+-                obj.ApplyCustomUpdateState += (_, _) => dropOffScreen(obj, failTime, rotation, originalScale, originalPosition);
++            dropOffScreen(obj, failTime, rotation, originalScale, originalPosition);
+ 
+-                appliedObjects.Add(obj);
+-            }
++            // need to reapply the fail drop after judgement state changes
++            obj.ApplyCustomUpdateState += (_, _) => dropOffScreen(obj, failTime, rotation, originalScale, originalPosition);
+         }
+ 
+         private void dropOffScreen(DrawableHitObject obj, double failTime, float randomRotation, Vector2 originalScale, Vector2 originalPosition)
+diff --git a/osu.Game/Screens/Play/HUD/ArgonAccuracyCounter.cs b/osu.Game/Screens/Play/HUD/ArgonAccuracyCounter.cs
+index bb46cd9f86..be7e2dd1dd 100644
+--- a/osu.Game/Screens/Play/HUD/ArgonAccuracyCounter.cs
++++ b/osu.Game/Screens/Play/HUD/ArgonAccuracyCounter.cs
+@@ -1,6 +1,7 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using System;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.LocalisationExtensions;
+ using osu.Framework.Graphics;
+@@ -11,6 +12,7 @@
+ using osu.Game.Localisation.SkinComponents;
+ using osu.Game.Resources.Localisation.Web;
+ using osu.Game.Skinning;
++using osu.Game.Utils;
+ using osuTK;
+ 
+ namespace osu.Game.Screens.Play.HUD
+@@ -30,36 +32,111 @@ public partial class ArgonAccuracyCounter : GameplayAccuracyCounter, ISerialisab
+         [SettingSource(typeof(SkinnableComponentStrings), nameof(SkinnableComponentStrings.ShowLabel))]
+         public Bindable<bool> ShowLabel { get; } = new BindableBool(true);
+ 
++        private ArgonAccuracyTextComponent? accuracyText;
++        private int lastBasisPoints = int.MinValue;
++
+         public bool UsesFixedAnchor { get; set; }
+ 
+-        protected override IHasText CreateText() => new ArgonAccuracyTextComponent
++        protected override IHasText CreateText() => accuracyText = new ArgonAccuracyTextComponent
+         {
+             WireframeOpacity = { BindTarget = WireframeOpacity },
+             ShowLabel = { BindTarget = ShowLabel },
+         };
+ 
++        protected override void UpdateDisplay()
++        {
++            if (accuracyText != null)
++            {
++                double floored = DisplayedCount.FloorToDecimalDigits(4);
++                double scaled = floored * 10000;
++
++                if (scaled >= 0 && scaled <= 10000)
++                {
++                    int basisPoints = (int)Math.Floor(scaled + 0.5);
++
++                    if (basisPoints == lastBasisPoints)
++                        return;
++
++                    lastBasisPoints = basisPoints;
++                    accuracyText.SetAccuracyParts(basisPoints / 100, basisPoints % 100);
++                    return;
++                }
++
++                lastBasisPoints = int.MinValue;
++            }
++
++            base.UpdateDisplay();
++        }
++
+         private partial class ArgonAccuracyTextComponent : CompositeDrawable, IHasText
+         {
++            private static readonly string[] whole_part_strings = createWholePartStrings();
++            private static readonly string[] fraction_part_strings = createFractionPartStrings();
++
+             private readonly ArgonCounterTextComponent wholePart;
+             private readonly ArgonCounterTextComponent fractionPart;
+             private readonly ArgonCounterTextComponent percentText;
++            private LocalisableString lastText;
++            private bool hasLastText;
+ 
+             public IBindable<float> WireframeOpacity { get; } = new BindableFloat();
+ 
+             public Bindable<bool> ShowLabel { get; } = new BindableBool();
+ 
++            public void SetAccuracyParts(int whole, int fraction)
++            {
++                hasLastText = false;
++                wholePart.Text = whole_part_strings[whole];
++                fractionPart.Text = fraction_part_strings[fraction];
++            }
++
+             public LocalisableString Text
+             {
+                 get => wholePart.Text;
+                 set
+                 {
+-                    string[] split = value.ToString().Replace("%", string.Empty).Split(".");
++                    if (hasLastText && lastText.Equals(value))
++                        return;
++
++                    lastText = value;
++                    hasLastText = true;
++
++                    string raw = value.ToString();
++                    int dotIndex = raw.IndexOf('.');
++
++                    if (dotIndex < 0)
++                    {
++                        wholePart.Text = raw.Replace("%", string.Empty);
++                        fractionPart.Text = string.Empty;
++                        return;
++                    }
+ 
+-                    wholePart.Text = split[0];
+-                    fractionPart.Text = "." + split[1];
++                    int percentIndex = raw.IndexOf('%');
++                    int fractionEnd = percentIndex > dotIndex ? percentIndex : raw.Length;
++
++                    wholePart.Text = percentIndex >= 0 && percentIndex < dotIndex
++                        ? raw.Substring(0, dotIndex).Replace("%", string.Empty)
++                        : raw.Substring(0, dotIndex);
++                    fractionPart.Text = raw.Substring(dotIndex, fractionEnd - dotIndex);
+                 }
+             }
+ 
++            private static string[] createWholePartStrings()
++            {
++                var strings = new string[101];
++                for (int i = 0; i < strings.Length; i++)
++                    strings[i] = i.ToString();
++                return strings;
++            }
++
++            private static string[] createFractionPartStrings()
++            {
++                var strings = new string[100];
++                for (int i = 0; i < strings.Length; i++)
++                    strings[i] = $".{i:00}";
++                return strings;
++            }
++
+             public ArgonAccuracyTextComponent()
+             {
+                 AutoSizeAxes = Axes.Both;
+diff --git a/osu.Game/Screens/Play/HUD/ArgonHealthDisplay.cs b/osu.Game/Screens/Play/HUD/ArgonHealthDisplay.cs
+index 052db8f918..38abffa226 100644
+--- a/osu.Game/Screens/Play/HUD/ArgonHealthDisplay.cs
++++ b/osu.Game/Screens/Play/HUD/ArgonHealthDisplay.cs
+@@ -45,6 +45,9 @@ public partial class ArgonHealthDisplay : HealthDisplay, ISerialisableDrawable
+         private ArgonHealthDisplayBar glowBar = null!;
+ 
+         private Container content = null!;
++        private BufferedContainer backgroundBuffer = null!;
++        private Vector4 lastBackgroundLinearTransform;
++        private readonly LayoutValue backgroundDrawInfoLayout = new LayoutValue(Invalidation.DrawInfo);
+ 
+         private static readonly Colour4 main_bar_colour = Colour4.White;
+         private static readonly Colour4 main_bar_glow_colour = Color4Extensions.FromHex("#7ED7FD").Opacity(0.5f);
+@@ -67,6 +70,7 @@ public partial class ArgonHealthDisplay : HealthDisplay, ISerialisableDrawable
+         public ArgonHealthDisplay()
+         {
+             AddLayout(drawSizeLayout);
++            AddLayout(backgroundDrawInfoLayout);
+ 
+             // sane default width specification.
+             // this only matters if the health display isn't part of the default skin
+@@ -85,9 +89,15 @@ private void load()
+             {
+                 Children = new Drawable[]
+                 {
+-                    new ArgonHealthDisplayBackground
++                    backgroundBuffer = new BufferedContainer(cachedFrameBuffer: true)
+                     {
+-                        RelativeSizeAxes = Axes.Both
++                        RelativeSizeAxes = Axes.Both,
++                        Child = new ArgonHealthDisplayBackground
++                        {
++                            RelativeSizeAxes = Axes.Both,
++                            // Apply alpha once when drawing the cached background.
++                            Blending = BlendingParameters.None,
++                        }
+                     },
+                     new Container
+                     {
+@@ -154,6 +164,19 @@ protected override void Update()
+                 drawSizeLayout.Validate();
+             }
+ 
++            if (!backgroundDrawInfoLayout.IsValid)
++            {
++                Matrix3 m = DrawInfo.Matrix;
++                var linearTransform = new Vector4(m.M11, m.M12, m.M21, m.M22);
++                if (linearTransform != lastBackgroundLinearTransform)
++                {
++                    lastBackgroundLinearTransform = linearTransform;
++                    backgroundBuffer.ForceRedraw();
++                }
++
++                backgroundDrawInfoLayout.Validate();
++            }
++
+             healthBarValue = Interpolation.DampContinuously(healthBarValue, Current.Value, 50, Time.Elapsed);
+             if (!displayingMiss)
+                 glowBarValue = Interpolation.DampContinuously(glowBarValue, Current.Value, 50, Time.Elapsed);
+diff --git a/osu.Game/Screens/Play/HUD/ArgonHealthDisplayParts/ArgonHealthDisplayBar.cs b/osu.Game/Screens/Play/HUD/ArgonHealthDisplayParts/ArgonHealthDisplayBar.cs
+index 28e56183bf..97ffc615c9 100644
+--- a/osu.Game/Screens/Play/HUD/ArgonHealthDisplayParts/ArgonHealthDisplayBar.cs
++++ b/osu.Game/Screens/Play/HUD/ArgonHealthDisplayParts/ArgonHealthDisplayBar.cs
+@@ -6,6 +6,7 @@
+ using osu.Framework.Allocation;
+ using osu.Framework.Extensions.Color4Extensions;
+ using osu.Framework.Graphics;
++using osu.Framework.Graphics.Primitives;
+ using osu.Framework.Graphics.Rendering;
+ using osu.Framework.Graphics.Shaders;
+ using osu.Framework.Graphics.Shaders.Types;
+@@ -136,7 +137,172 @@ protected override void Draw(IRenderer renderer)
+                 if (pathRadius == 0)
+                     return;
+ 
+-                base.Draw(renderer);
++                if (!tryComputeTightScissor(renderer, out RectangleI scissor) || scissor == renderer.Scissor)
++                {
++                    base.Draw(renderer);
++                    return;
++                }
++
++                renderer.PushScissor(scissor);
++                try
++                {
++                    base.Draw(renderer);
++                }
++                finally
++                {
++                    renderer.PopScissor();
++                }
++            }
++
++            private bool tryComputeTightScissor(IRenderer renderer, out RectangleI tightScissor)
++            {
++                tightScissor = default;
++
++                if (pathRadius <= 0f || glowPortion <= 0f || size.X <= 0f || size.Y <= 0f
++                    || InflationAmount != Vector2.Zero
++                    || (DrawColourInfo.Blending != BlendingParameters.Additive && DrawColourInfo.Blending != BlendingParameters.Mixture)
++                    || (renderer.IsMaskingActive && renderer.CurrentMaskingInfo.BorderThickness > 0f)
++                    || renderer.CurrentDepthInfo.WriteDepth
++                    || renderer.CurrentStencilInfo.StencilTest
++                    || (!renderer.UsingBackbuffer && !renderer.IsUvOriginTopLeft))
++                    return false;
++
++                if (!float.IsFinite(progressRange.X) || !float.IsFinite(progressRange.Y)
++                    || progressRange.X < 0f || progressRange.Y > 1f)
++                    return false;
++
++                RectangleI vp = renderer.Viewport;
++                if (vp.Width <= 0 || vp.Height <= 0)
++                    return false;
++
++                Matrix4 proj = renderer.ProjectionMatrix;
++                if (proj.Row0.W != 0f || proj.Row1.W != 0f || proj.Row2.W != 0f || proj.Row3.W <= 0f)
++                    return false;
++
++                if (!tryComputeActiveLocalBounds(out Vector2 min, out Vector2 max))
++                    return false;
++
++                // Allow two extra local units for half-precision shader rounding.
++                float pad = pathRadius + 2f;
++                float u0 = Math.Clamp((min.X - pad) / size.X, 0f, 1f);
++                float u1 = Math.Clamp((max.X + pad) / size.X, 0f, 1f);
++                float v0 = Math.Clamp((min.Y - pad) / size.Y, 0f, 1f);
++                float v1 = Math.Clamp((max.Y + pad) / size.Y, 0f, 1f);
++
++                if (u0 <= 0f && u1 >= 1f && v0 <= 0f && v1 >= 1f)
++                    return false;
++
++                Vector2 origin = ScreenSpaceDrawQuad.TopLeft;
++                Vector2 axisU = ScreenSpaceDrawQuad.TopRight - origin;
++                Vector2 axisV = ScreenSpaceDrawQuad.BottomLeft - origin;
++
++                float invW = 1f / proj.Row3.W;
++                var quad = new Quad(project(u0, v0), project(u1, v0), project(u0, v1), project(u1, v1));
++                foreach (Vector2 point in quad.GetVertices())
++                {
++                    if (!float.IsFinite(point.X) || !float.IsFinite(point.Y))
++                        return false;
++                }
++
++                tightScissor = renderer.Scissor.Intersect(quad.AABB.Inflate(1));
++                return true;
++
++                Vector2 project(float u, float v)
++                {
++                    Vector2 c = origin + u * axisU + v * axisV;
++                    float ndcX = (c.X * proj.Row0.X + c.Y * proj.Row1.X + proj.Row2.X + proj.Row3.X) * invW;
++                    float ndcY = (c.X * proj.Row0.Y + c.Y * proj.Row1.Y + proj.Row2.Y + proj.Row3.Y) * invW;
++
++                    return new Vector2(vp.X + (ndcX * 0.5f + 0.5f) * vp.Width, vp.Y + (0.5f - ndcY * 0.5f) * vp.Height);
++                }
++            }
++
++            private bool tryComputeActiveLocalBounds(out Vector2 min, out Vector2 max)
++            {
++                min = max = default;
++
++                // Match the path geometry in sh_ArgonBarPathUtils.h.
++                Vector2 p1 = new Vector2(MathF.Min(pathRadius, size.X * 0.5f), MathF.Min(pathRadius, size.Y * 0.5f));
++                Vector2 p4 = new Vector2(MathF.Max(size.X - pathRadius, size.X * 0.5f), MathF.Max(size.Y - pathRadius, size.Y * 0.5f));
++
++                if (p4.Y == p1.Y)
++                {
++                    min = new Vector2(p1.X + progressRange.X * (p4.X - p1.X), p1.Y);
++                    max = new Vector2(p1.X + progressRange.Y * (p4.X - p1.X), p1.Y);
++                    return true;
++                }
++
++                // Avoid CPU/fp16 branch mismatch on near-degenerate heights.
++                if (p4.Y - p1.Y < 1e-3f)
++                    return false;
++
++                const float curve_start_offset = 70f;
++                const float curve_end_offset = 40f;
++                const float curve_smoothness = 10f;
++
++                float topWidth = MathF.Max(size.X - pathRadius - curve_start_offset, p1.X) - p1.X;
++                float bottomWidth = p4.X - MathF.Max(size.X - pathRadius - curve_end_offset, p1.X);
++
++                if (topWidth < bottomWidth)
++                    topWidth = bottomWidth = (topWidth + bottomWidth) * 0.5f;
++
++                Vector2 p2 = new Vector2(p1.X + topWidth, p1.Y);
++                Vector2 p3 = new Vector2(p4.X - bottomWidth, p4.Y);
++
++                float slashLength = Vector2.Distance(p2, p3);
++                float roundOffset = MathF.Min(MathF.Min(topWidth, slashLength * 0.5f), curve_smoothness);
++
++                Vector2 arc1Start = new Vector2(p2.X - roundOffset, p2.Y);
++                Vector2 arc1End = Vector2.Lerp(p2, p3, roundOffset / slashLength);
++                Vector2 arc2Start = Vector2.Lerp(p2, p3, 1f - roundOffset / slashLength);
++                Vector2 arc2End = new Vector2(p3.X + roundOffset, p3.Y);
++
++                float slashAngle = MathF.Atan2(p2.Y - p3.Y, p2.X - p3.X) - MathF.PI * 0.5f;
++                if (slashAngle < 0f)
++                    slashAngle += MathF.Tau;
++                slashAngle = MathF.Tau - MathF.PI * 0.5f - slashAngle;
++
++                float arcAngle = (MathF.PI * 0.5f - slashAngle * 0.5f) * 2f;
++                float arcLength = arcAngle * roundOffset * MathF.Tan(slashAngle * 0.5f);
++
++                float length1 = arc1Start.X - p1.X;
++                float length2 = Vector2.Distance(arc1End, arc2Start);
++                float length3 = p4.X - arc2End.X;
++                float totalLength = length1 + length2 + length3 + arcLength * 2f;
++
++                if (totalLength <= 1e-4f || !float.IsFinite(totalLength))
++                    return false;
++
++                float pA1Start = length1 / totalLength;
++                float pA1End = (length1 + arcLength) / totalLength;
++                float pA2Start = (length1 + arcLength + length2) / totalLength;
++                float pA2End = (length1 + length2 + arcLength * 2f) / totalLength;
++
++                // The path increases along both axes. Include the full arc at either endpoint.
++                min = boundPointAt(MathF.Max(0f, progressRange.X - 0.002f), isUpper: false);
++                max = boundPointAt(MathF.Min(1f, progressRange.Y + 0.002f), isUpper: true);
++                return true;
++
++                Vector2 boundPointAt(float r, bool isUpper)
++                {
++                    if (r < pA1Start)
++                        return pA1Start < 0.001f ? arc1Start : Vector2.Lerp(p1, arc1Start, r / pA1Start);
++
++                    if (r <= pA1End)
++                        return isUpper ? arc1End : arc1Start;
++
++                    if (r < pA2Start)
++                    {
++                        float span = pA2Start - pA1End;
++                        return span <= 1e-5f ? (isUpper ? arc2Start : arc1End) : Vector2.Lerp(arc1End, arc2Start, (r - pA1End) / span);
++                    }
++
++                    if (r <= pA2End)
++                        return isUpper ? arc2End : arc2Start;
++
++                    float tailSpan = 1f - pA2End;
++                    return tailSpan < 0.001f ? (isUpper ? p4 : arc2End) : Vector2.Lerp(arc2End, p4, (r - pA2End) / tailSpan);
++                }
+             }
+ 
+             protected override void BindUniformResources(IShader shader, IRenderer renderer)
+diff --git a/osu.Game/Screens/Play/HUD/ArgonScoreCounter.cs b/osu.Game/Screens/Play/HUD/ArgonScoreCounter.cs
+index 9578b58363..d18e0f079b 100644
+--- a/osu.Game/Screens/Play/HUD/ArgonScoreCounter.cs
++++ b/osu.Game/Screens/Play/HUD/ArgonScoreCounter.cs
+@@ -31,9 +31,19 @@ public partial class ArgonScoreCounter : GameplayScoreCounter, ISerialisableDraw
+         [SettingSource(typeof(SkinnableComponentStrings), nameof(SkinnableComponentStrings.ShowLabel))]
+         public Bindable<bool> ShowLabel { get; } = new BindableBool(true);
+ 
++        private long lastFormattedCount = long.MinValue;
++        private LocalisableString lastFormattedText;
++
+         public bool UsesFixedAnchor { get; set; }
+ 
+-        protected override LocalisableString FormatCount(long count) => count.ToString();
++        protected override LocalisableString FormatCount(long count)
++        {
++            if (count == lastFormattedCount)
++                return lastFormattedText;
++
++            lastFormattedCount = count;
++            return lastFormattedText = count == 0 ? @"0" : count.ToString();
++        }
+ 
+         protected override IHasText CreateText() => scoreText = new ArgonScoreTextComponent(Anchor.TopRight, BeatmapsetsStrings.ShowScoreboardHeadersScore.ToUpper())
+         {
+@@ -58,6 +68,9 @@ public override long DisplayedCount
+ 
+         private void updateWireframe()
+         {
++            if (scoreText == null)
++                return;
++
+             int digitsRequiredForDisplayCount = Math.Max(RequiredDisplayDigits.Value, getDigitsRequiredForDisplayCount());
+ 
+             if (digitsRequiredForDisplayCount != scoreText.WireframeTemplate.Length)
+diff --git a/osu.Game/Screens/Play/HUD/ClicksPerSecond/ClicksPerSecondController.cs b/osu.Game/Screens/Play/HUD/ClicksPerSecond/ClicksPerSecondController.cs
+index f2dd20cc8e..28fbce4c88 100644
+--- a/osu.Game/Screens/Play/HUD/ClicksPerSecond/ClicksPerSecondController.cs
++++ b/osu.Game/Screens/Play/HUD/ClicksPerSecond/ClicksPerSecondController.cs
+@@ -11,6 +11,7 @@ namespace osu.Game.Screens.Play.HUD.ClicksPerSecond
+     public partial class ClicksPerSecondController : Component
+     {
+         private readonly List<double> timestamps = new List<double>();
++        private int windowStart;
+ 
+         [Resolved]
+         private IGameplayClock gameplayClock { get; set; } = null!;
+@@ -27,7 +28,26 @@ public ClicksPerSecondController()
+             RelativeSizeAxes = Axes.Both;
+         }
+ 
+-        public void AddInputTimestamp() => timestamps.Add(clock.CurrentTime);
++        public void AddInputTimestamp()
++        {
++            double now = clock.CurrentTime;
++
++            if (timestamps.Count > 0 && now < timestamps[^1])
++            {
++                int insertIndex = timestamps.BinarySearch(now);
++                if (insertIndex < 0)
++                    insertIndex = ~insertIndex;
++
++                timestamps.Insert(insertIndex, now);
++
++                if (insertIndex < windowStart)
++                    windowStart = insertIndex;
++            }
++            else
++            {
++                timestamps.Add(now);
++            }
++        }
+ 
+         protected override void Update()
+         {
+@@ -36,22 +56,20 @@ protected override void Update()
+             double latestValidTime = clock.CurrentTime;
+             double earliestTimeValid = latestValidTime - 1000 * gameplayClock.GetTrueGameplayRate();
+ 
+-            int count = 0;
++            // handle rewinding by removing future timestamps from the sorted tail
++            while (timestamps.Count > 0 && timestamps[^1] > latestValidTime)
++                timestamps.RemoveAt(timestamps.Count - 1);
+ 
+-            for (int i = timestamps.Count - 1; i >= 0; i--)
+-            {
+-                // handle rewinding by removing future timestamps as we go
+-                if (timestamps[i] > latestValidTime)
+-                {
+-                    timestamps.RemoveAt(i);
+-                    continue;
+-                }
+-
+-                if (timestamps[i] >= earliestTimeValid)
+-                    count++;
+-            }
++            if (windowStart > timestamps.Count)
++                windowStart = timestamps.Count;
++
++            while (windowStart > 0 && timestamps[windowStart - 1] >= earliestTimeValid)
++                windowStart--;
++
++            while (windowStart < timestamps.Count && timestamps[windowStart] < earliestTimeValid)
++                windowStart++;
+ 
+-            Value = count;
++            Value = timestamps.Count - windowStart;
+         }
+     }
+ }
+diff --git a/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs b/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs
+index e27a7544c9..cabce47c4a 100644
+--- a/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs
++++ b/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs
+@@ -2,6 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Collections.Generic;
+ using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+@@ -9,10 +10,14 @@
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Colour;
+ using osu.Framework.Graphics.Containers;
+-using osu.Framework.Graphics.Pooling;
++using osu.Framework.Graphics.Primitives;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Rendering.Vertices;
++using osu.Framework.Graphics.Shaders;
+ using osu.Framework.Graphics.Shapes;
+ using osu.Framework.Graphics.Sprites;
+ using osu.Framework.Localisation;
++using osu.Framework.Utils;
+ using osu.Game.Configuration;
+ using osu.Game.Graphics;
+ using osu.Game.Graphics.Containers;
+@@ -21,6 +26,7 @@
+ using osu.Game.Rulesets.Judgements;
+ using osu.Game.Rulesets.Scoring;
+ using osuTK;
++using osuTK.Graphics;
+ 
+ namespace osu.Game.Screens.Play.HUD.HitErrorMeters
+ {
+@@ -57,8 +63,6 @@ public partial class BarHitErrorMeter : HitErrorMeter
+ 
+         private double floatingAverage;
+ 
+-        private readonly DrawablePool<JudgementLine> judgementLinePool = new DrawablePool<JudgementLine>(50);
+-
+         private SpriteIcon arrow = null!;
+         private UprightAspectMaintainingContainer labelEarly = null!;
+         private UprightAspectMaintainingContainer labelLate = null!;
+@@ -66,7 +70,9 @@ public partial class BarHitErrorMeter : HitErrorMeter
+         private Container colourBarsEarly = null!;
+         private Container colourBarsLate = null!;
+ 
+-        private Container judgementsContainer = null!;
++        private JudgementLineBatch judgementsBatch = null!;
++
++        internal int ActiveJudgementLineCount => judgementsBatch.ActiveCount;
+ 
+         private Container colourBars = null!;
+         private Container arrowContainer = null!;
+@@ -96,7 +102,6 @@ private void load()
+                 Margin = new MarginPadding(2),
+                 Children = new Drawable[]
+                 {
+-                    judgementLinePool,
+                     colourBars = new Container
+                     {
+                         Name = "colour axis",
+@@ -126,7 +131,7 @@ private void load()
+                                 RelativeSizeAxes = Axes.Y,
+                                 Height = 0.5f,
+                             },
+-                            judgementsContainer = new Container
++                            judgementsBatch = new JudgementLineBatch
+                             {
+                                 Name = "judgements",
+                                 Anchor = Anchor.TopCentre,
+@@ -185,6 +190,7 @@ protected override void LoadComplete()
+ 
+             CentreMarkerStyle.BindValueChanged(style => recreateCentreMarker(style.NewValue), true);
+             LabelStyle.BindValueChanged(style => recreateLabels(style.NewValue), true);
++            JudgementLineThickness.BindValueChanged(thickness => judgementsBatch.LineThickness = thickness.NewValue, true);
+             ColourBarVisibility.BindValueChanged(visible =>
+             {
+                 colourBarsEarly.FadeTo(visible.NewValue ? 1 : 0, 500, Easing.OutQuint);
+@@ -405,27 +411,7 @@ protected override void OnNewJudgement(JudgementResult judgement)
+             if (!judgement.Type.IsScorable() || judgement.Type.IsBonus())
+                 return;
+ 
+-            if (judgementsContainer.Count > max_concurrent_judgements)
+-            {
+-                const double quick_fade_time = 100;
+-
+-                // check with a bit of lenience to avoid precision error in comparison.
+-                var old = judgementsContainer.FirstOrDefault(j => j.LifetimeEnd > Clock.CurrentTime + quick_fade_time * 1.1);
+-
+-                if (old != null)
+-                {
+-                    old.ClearTransforms();
+-                    old.FadeOut(quick_fade_time).Expire();
+-                }
+-            }
+-
+-            judgementLinePool.Get(drawableJudgement =>
+-            {
+-                drawableJudgement.Y = getRelativeJudgementPosition(judgement.TimeOffset);
+-                drawableJudgement.Colour = GetColourForHitResult(judgement.Type);
+-
+-                judgementsContainer.Add(drawableJudgement);
+-            });
++            judgementsBatch.Add(Clock.CurrentTime, getRelativeJudgementPosition(judgement.TimeOffset), GetColourForHitResult(judgement.Type));
+ 
+             arrow.MoveToY(
+                 getRelativeJudgementPosition(floatingAverage = floatingAverage * 0.9 + judgement.TimeOffset * 0.1)
+@@ -434,63 +420,347 @@ protected override void OnNewJudgement(JudgementResult judgement)
+ 
+         private float getRelativeJudgementPosition(double value) => Math.Clamp((float)((value / maxHitWindow) + 1) / 2, 0, 1);
+ 
+-        internal partial class JudgementLine : PoolableDrawable
++        public override void Clear() => judgementsBatch.Clear();
++
++        private struct JudgementEntry
++        {
++            public double StartTime;
++            public float RelativeY;
++            public Color4 Colour;
++            public double LifetimeEnd;
++            public double EvictTime;
++            public float EvictAlpha;
++            public float EvictWidthFactor;
++        }
++
++        private partial class JudgementLineBatch : Drawable
+         {
+-            public readonly BindableNumber<float> JudgementLineThickness = new BindableFloat();
++            private const double fade_in_duration = 100;
++            private const double fade_out_duration = 5000;
++            private const double quick_fade_duration = 100;
++            private const float peak_alpha = 0.6f;
++
++            private readonly List<JudgementEntry> entries = new List<JudgementEntry>(max_concurrent_judgements + 8);
++            private int entriesVersion;
++            private double earliestLifetimeEnd = double.PositiveInfinity;
++            private IShader fastCircleShader = null!;
++            private float lineThickness = 4;
+ 
+-            [Resolved]
+-            private BarHitErrorMeter barHitErrorMeter { get; set; } = null!;
++            public int ActiveCount => entries.Count;
+ 
+-            public JudgementLine()
++            public float LineThickness
+             {
+-                RelativeSizeAxes = Axes.X;
+-                RelativePositionAxes = Axes.Y;
++                get => lineThickness;
++                set
++                {
++                    if (lineThickness == value)
++                        return;
++
++                    lineThickness = value;
++
++                    if (entries.Count > 0)
++                        Invalidate(Invalidation.DrawNode);
++                }
++            }
+ 
++            public JudgementLineBatch()
++            {
+                 Blending = BlendingParameters.Additive;
++            }
+ 
+-                Origin = Anchor.Centre;
+-                Anchor = Anchor.TopCentre;
++            [BackgroundDependencyLoader]
++            private void load(ShaderManager shaders)
++            {
++                fastCircleShader = shaders.Load(VertexShaderDescriptor.TEXTURE_2, "FastCircle");
++            }
+ 
+-                InternalChild = new Circle
++            public void Add(double now, float relativeY, Color4 colour)
++            {
++                if (entries.Count > max_concurrent_judgements)
+                 {
+-                    RelativeSizeAxes = Axes.Both,
+-                };
++                    double evictThreshold = now + quick_fade_duration * 1.1;
++
++                    for (int i = 0; i < entries.Count; i++)
++                    {
++                        var candidate = entries[i];
++
++                        if (candidate.LifetimeEnd > evictThreshold)
++                        {
++                            evaluateEntry(in candidate, now, out float currentAlpha, out float currentWidthFactor);
++
++                            candidate.EvictTime = now;
++                            candidate.EvictAlpha = currentAlpha;
++                            candidate.EvictWidthFactor = currentWidthFactor;
++                            candidate.LifetimeEnd = now + quick_fade_duration;
++                            entries[i] = candidate;
++                            if (candidate.LifetimeEnd < earliestLifetimeEnd)
++                                earliestLifetimeEnd = candidate.LifetimeEnd;
++                            break;
++                        }
++                    }
++                }
++
++                double lifetimeEnd = now + fade_in_duration + fade_out_duration;
++                entries.Add(new JudgementEntry
++                {
++                    StartTime = now,
++                    RelativeY = relativeY,
++                    Colour = colour,
++                    LifetimeEnd = lifetimeEnd,
++                    EvictTime = double.PositiveInfinity,
++                });
++
++                if (lifetimeEnd < earliestLifetimeEnd)
++                    earliestLifetimeEnd = lifetimeEnd;
++
++                entriesVersion++;
++                Invalidate(Invalidation.DrawNode);
+             }
+ 
+-            protected override void LoadComplete()
++            public void Clear()
+             {
+-                base.LoadComplete();
++                if (entries.Count == 0)
++                    return;
+ 
+-                JudgementLineThickness.BindTo(barHitErrorMeter.JudgementLineThickness);
+-                JudgementLineThickness.BindValueChanged(thickness => Height = thickness.NewValue, true);
++                entries.Clear();
++                earliestLifetimeEnd = double.PositiveInfinity;
++                entriesVersion++;
++                Invalidate(Invalidation.DrawNode);
+             }
+ 
+-            protected override void PrepareForUse()
++            protected override void Update()
+             {
+-                base.PrepareForUse();
++                base.Update();
+ 
+-                const int judgement_fade_in_duration = 100;
+-                const int judgement_fade_out_duration = 5000;
++                int count = entries.Count;
++                if (count == 0)
++                    return;
+ 
+-                Alpha = 0;
+-                Width = 0;
++                double now = Time.Current;
+ 
+-                this
+-                    .FadeTo(0.6f, judgement_fade_in_duration, Easing.OutQuint)
+-                    .ResizeWidthTo(1, judgement_fade_in_duration, Easing.OutQuint)
+-                    .Then()
+-                    .FadeOut(judgement_fade_out_duration)
+-                    .ResizeWidthTo(0, judgement_fade_out_duration, Easing.InQuint)
+-                    .Expire();
++                if (now >= earliestLifetimeEnd)
++                {
++                    int writeIndex = 0;
++                    double nextEarliest = double.PositiveInfinity;
++
++                    for (int i = 0; i < count; i++)
++                    {
++                        var entry = entries[i];
++                        if (now < entry.LifetimeEnd)
++                        {
++                            if (writeIndex != i)
++                                entries[writeIndex] = entry;
++
++                            if (entry.LifetimeEnd < nextEarliest)
++                                nextEarliest = entry.LifetimeEnd;
++
++                            writeIndex++;
++                        }
++                    }
++
++                    earliestLifetimeEnd = nextEarliest;
++
++                    if (writeIndex < count)
++                    {
++                        entries.RemoveRange(writeIndex, count - writeIndex);
++                        entriesVersion++;
++                    }
++                }
++
++                Invalidate(Invalidation.DrawNode);
+             }
+-        }
+ 
+-        public override void Clear()
+-        {
+-            foreach (var j in judgementsContainer)
++            private static bool evaluateEntry(in JudgementEntry entry, double time, out float alpha, out float widthFactor)
+             {
+-                j.ClearTransforms();
+-                j.Expire();
++                if (time >= entry.LifetimeEnd)
++                {
++                    alpha = 0;
++                    widthFactor = 0;
++                    return false;
++                }
++
++                if (time >= entry.EvictTime)
++                {
++                    alpha = entry.EvictAlpha * (float)(1.0 - (time - entry.EvictTime) / quick_fade_duration);
++                    widthFactor = entry.EvictWidthFactor;
++                    return alpha > 0 && widthFactor > 0;
++                }
++
++                double elapsed = Math.Max(0, time - entry.StartTime);
++
++                if (elapsed < fade_in_duration)
++                {
++                    double t = Interpolation.ApplyEasing(Easing.OutQuint, elapsed / fade_in_duration);
++                    alpha = peak_alpha * (float)t;
++                    widthFactor = (float)t;
++                    return alpha > 0 && widthFactor > 0;
++                }
++
++                double fadeOutProgress = (elapsed - fade_in_duration) / fade_out_duration;
++                alpha = peak_alpha * (float)(1.0 - fadeOutProgress);
++                widthFactor = (float)(1.0 - Interpolation.ApplyEasing(Easing.InQuint, fadeOutProgress));
++                return alpha > 0 && widthFactor > 0;
++            }
++
++            protected override DrawNode CreateDrawNode() => new JudgementLineBatchDrawNode(this);
++
++            private class JudgementLineBatchDrawNode : DrawNode
++            {
++                protected new JudgementLineBatch Source => (JudgementLineBatch)base.Source;
++
++                private JudgementEntry[] entries = Array.Empty<JudgementEntry>();
++                private int entryCount;
++                private int lastSyncedVersion = -1;
++                private double currentTime;
++                private Vector2 drawSize;
++                private float lineThickness;
++                private IShader fastCircleShader = null!;
++                private IVertexBatch<TexturedVertex2D>? quadBatch;
++
++                public JudgementLineBatchDrawNode(JudgementLineBatch source)
++                    : base(source)
++                {
++                }
++
++                public override void ApplyState()
++                {
++                    base.ApplyState();
++
++                    fastCircleShader = Source.fastCircleShader;
++                    drawSize = Source.DrawSize;
++                    currentTime = Source.Time.Current;
++                    lineThickness = Source.lineThickness;
++
++                    if (lastSyncedVersion != Source.entriesVersion)
++                    {
++                        entryCount = Source.entries.Count;
++
++                        if (entryCount > entries.Length)
++                            entries = new JudgementEntry[Math.Max(entryCount, entries.Length * 2)];
++
++                        if (entryCount > 0)
++                            Source.entries.CopyTo(entries, 0);
++
++                        lastSyncedVersion = Source.entriesVersion;
++                    }
++                }
++
++                protected override void Draw(IRenderer renderer)
++                {
++                    base.Draw(renderer);
++
++                    if (entryCount == 0 || drawSize.X <= 0 || drawSize.Y <= 0 || lineThickness <= 0)
++                        return;
++
++                    if (!renderer.BindTexture(renderer.WhitePixel))
++                        return;
++
++                    Matrix3 m = DrawInfo.Matrix;
++                    Vector2 origin = new Vector2(m.Row2.X, m.Row2.Y);
++                    Vector2 basisX = new Vector2(m.Row0.X, m.Row0.Y);
++                    Vector2 basisY = new Vector2(m.Row1.X, m.Row1.Y);
++                    float basisXLen = basisX.Length;
++                    float basisYLen = basisY.Length;
++
++                    if (basisXLen <= 0 || basisYLen <= 0)
++                        return;
++
++                    float h = lineThickness;
++                    float halfH = h * 0.5f;
++                    float screenH = h * basisYLen;
++                    ColourInfo parentColour = DrawColourInfo.Colour;
++                    bool hasSingleParentColour = parentColour.HasSingleColour;
++                    float invW = 1f / drawSize.X;
++                    float invH = 1f / drawSize.Y;
++
++                    quadBatch ??= renderer.CreateQuadBatch<TexturedVertex2D>(max_concurrent_judgements + 16, 1);
++
++                    fastCircleShader.Bind();
++
++                    for (int i = 0; i < entryCount; i++)
++                    {
++                        ref readonly var entry = ref entries[i];
++                        if (!evaluateEntry(in entry, currentTime, out float alpha, out float widthFactor))
++                            continue;
++
++                        float w = widthFactor * drawSize.X;
++                        if (w <= 0)
++                            continue;
++
++                        float x0 = (drawSize.X - w) * 0.5f;
++                        float y0 = entry.RelativeY * drawSize.Y - halfH;
++
++                        Vector2 topLeft = origin + basisX * x0 + basisY * y0;
++                        Vector2 dx = basisX * w;
++                        Vector2 dy = basisY * h;
++                        Vector2 topRight = topLeft + dx;
++                        Vector2 bottomLeft = topLeft + dy;
++                        Vector2 bottomRight = topRight + dy;
++
++                        Vector2 blend = new Vector2(MathF.Min(w, h) / MathF.Min(w * basisXLen, screenH), 0);
++                        Vector4 texRect = new Vector4(0, 0, w, h);
++
++                        Color4 childColour = new Color4(entry.Colour.R, entry.Colour.G, entry.Colour.B, entry.Colour.A * alpha);
++                        ColourInfo combined = parentColour;
++
++                        if (hasSingleParentColour)
++                        {
++                            combined.ApplyChild(childColour);
++                        }
++                        else
++                        {
++                            float u0 = x0 * invW;
++                            float u1 = (x0 + w) * invW;
++                            float v0 = y0 * invH;
++                            float v1 = (y0 + h) * invH;
++                            combined.ApplyChild(
++                                childColour,
++                                new Quad(new Vector2(u0, v0), new Vector2(u1, v0), new Vector2(u0, v1), new Vector2(u1, v1)));
++                        }
++
++                        quadBatch.Add(new TexturedVertex2D(renderer)
++                        {
++                            Position = bottomLeft,
++                            TexturePosition = new Vector2(0, h),
++                            TextureRect = texRect,
++                            BlendRange = blend,
++                            Colour = combined.BottomLeft.SRGB,
++                        });
++                        quadBatch.Add(new TexturedVertex2D(renderer)
++                        {
++                            Position = bottomRight,
++                            TexturePosition = new Vector2(w, h),
++                            TextureRect = texRect,
++                            BlendRange = blend,
++                            Colour = combined.BottomRight.SRGB,
++                        });
++                        quadBatch.Add(new TexturedVertex2D(renderer)
++                        {
++                            Position = topRight,
++                            TexturePosition = new Vector2(w, 0),
++                            TextureRect = texRect,
++                            BlendRange = blend,
++                            Colour = combined.TopRight.SRGB,
++                        });
++                        quadBatch.Add(new TexturedVertex2D(renderer)
++                        {
++                            Position = topLeft,
++                            TexturePosition = Vector2.Zero,
++                            TextureRect = texRect,
++                            BlendRange = blend,
++                            Colour = combined.TopLeft.SRGB,
++                        });
++                    }
++
++                    fastCircleShader.Unbind();
++                }
++
++                protected override void Dispose(bool isDisposing)
++                {
++                    base.Dispose(isDisposing);
++
++                    quadBatch?.Dispose();
++                }
+             }
+         }
+ 
+diff --git a/osu.Game/Screens/Play/HUD/HitErrorMeters/ColourHitErrorMeter.cs b/osu.Game/Screens/Play/HUD/HitErrorMeters/ColourHitErrorMeter.cs
+index 72b5fed646..eb385ccc47 100644
+--- a/osu.Game/Screens/Play/HUD/HitErrorMeters/ColourHitErrorMeter.cs
++++ b/osu.Game/Screens/Play/HUD/HitErrorMeters/ColourHitErrorMeter.cs
+@@ -1,8 +1,6 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
+-using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+@@ -78,14 +76,14 @@ public override void Clear()
+ 
+         private partial class JudgementFlow : FillFlowContainer<HitErrorShape>
+         {
+-            public override IEnumerable<Drawable> FlowingChildren => base.FlowingChildren.Reverse();
+-
+             public readonly Bindable<ShapeStyle> JudgementShape = new Bindable<ShapeStyle>();
+ 
+             public readonly Bindable<float> JudgementSpacing = new Bindable<float>();
+ 
+             public readonly Bindable<int> JudgementCount = new Bindable<int>();
+ 
++            private int nextLayoutPosition;
++
+             public JudgementFlow()
+             {
+                 Width = drawable_judgement_size;
+@@ -109,16 +107,34 @@ protected override void LoadComplete()
+ 
+             public void Push(HitErrorShape shape)
+             {
+-                Add(shape);
++                if (Children.Count == 0)
++                    nextLayoutPosition = 0;
++
++                Insert(--nextLayoutPosition, shape);
+                 removeExtraJudgements();
+             }
+ 
+             private void removeExtraJudgements()
+             {
+-                var remainingChildren = Children.Where(c => !c.IsRemoved);
++                int maxCount = JudgementCount.Value;
++
++                if (Children.Count <= maxCount)
++                    return;
++
++                int kept = 0;
+ 
+-                while (remainingChildren.Count() > JudgementCount.Value)
+-                    remainingChildren.First().Remove();
++                for (int i = Children.Count - 1; i >= 0; i--)
++                {
++                    var child = Children[i];
++
++                    if (child.IsRemoved)
++                        continue;
++
++                    if (kept < maxCount)
++                        kept++;
++                    else
++                        child.Remove();
++                }
+             }
+ 
+             private void updateMetrics()
+@@ -159,7 +175,7 @@ protected override void LoadComplete()
+                     switch (shape.NewValue)
+                     {
+                         case ShapeStyle.Circle:
+-                            content.Child = new Circle { RelativeSizeAxes = Axes.Both };
++                            content.Child = new FastCircle { RelativeSizeAxes = Axes.Both };
+                             break;
+ 
+                         case ShapeStyle.Square:
+diff --git a/osu.Game/Screens/Play/HUD/HitErrorMeters/HitErrorMeter.cs b/osu.Game/Screens/Play/HUD/HitErrorMeters/HitErrorMeter.cs
+index 5d65208afe..0af8d23407 100644
+--- a/osu.Game/Screens/Play/HUD/HitErrorMeters/HitErrorMeter.cs
++++ b/osu.Game/Screens/Play/HUD/HitErrorMeters/HitErrorMeter.cs
+@@ -3,6 +3,8 @@
+ 
+ #nullable disable
+ 
++using System;
++using System.Collections.Generic;
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics.Containers;
+ using osu.Game.Graphics;
+@@ -27,12 +29,17 @@ public abstract partial class HitErrorMeter : CompositeDrawable, ISerialisableDr
+         [Resolved(canBeNull: true)]
+         private GameplayClockContainer gameplayClockContainer { get; set; }
+ 
++        private readonly Queue<JudgementResult> pendingJudgements = new Queue<JudgementResult>();
++        private Action drainPendingJudgementsDelegate;
++        private bool drainScheduled;
++
+         public bool UsesFixedAnchor { get; set; }
+ 
+         [BackgroundDependencyLoader(true)]
+         private void load(DrawableRuleset drawableRuleset)
+         {
+             HitWindows = drawableRuleset?.FirstAvailableHitWindows ?? HitWindows.Empty;
++            drainPendingJudgementsDelegate = drainPendingJudgements;
+ 
+             // This is to allow the visual state to be correct after HUD comes visible after being hidden.
+             AlwaysPresent = true;
+@@ -43,13 +50,52 @@ protected override void LoadComplete()
+             base.LoadComplete();
+ 
+             if (gameplayClockContainer != null)
+-                gameplayClockContainer.OnSeek += Clear;
++                gameplayClockContainer.OnSeek += onSeek;
+ 
+             processor.NewJudgement += processorNewJudgement;
+         }
+ 
++        private void onSeek()
++        {
++            lock (pendingJudgements)
++                pendingJudgements.Clear();
++
++            Clear();
++        }
++
+         // Scheduled as meter implementations are likely going to change/add drawables when reacting to this.
+-        private void processorNewJudgement(JudgementResult j) => Schedule(() => OnNewJudgement(j));
++        private void processorNewJudgement(JudgementResult j)
++        {
++            lock (pendingJudgements)
++            {
++                pendingJudgements.Enqueue(j);
++                if (drainScheduled)
++                    return;
++
++                drainScheduled = true;
++            }
++
++            Schedule(drainPendingJudgementsDelegate);
++        }
++
++        private void drainPendingJudgements()
++        {
++            while (true)
++            {
++                JudgementResult next;
++
++                lock (pendingJudgements)
++                {
++                    if (!pendingJudgements.TryDequeue(out next))
++                    {
++                        drainScheduled = false;
++                        return;
++                    }
++                }
++
++                OnNewJudgement(next);
++            }
++        }
+ 
+         /// <summary>
+         /// Fired when a new judgement arrives.
+@@ -76,7 +122,7 @@ protected override void Dispose(bool isDisposing)
+                 processor.NewJudgement -= processorNewJudgement;
+ 
+             if (gameplayClockContainer != null)
+-                gameplayClockContainer.OnSeek -= Clear;
++                gameplayClockContainer.OnSeek -= onSeek;
+         }
+     }
+ }
+diff --git a/osu.Game/Screens/Play/HUD/HitErrorMeters/LegacyBarHitErrorMeter.cs b/osu.Game/Screens/Play/HUD/HitErrorMeters/LegacyBarHitErrorMeter.cs
+index e448a0760d..75b4e55868 100644
+--- a/osu.Game/Screens/Play/HUD/HitErrorMeters/LegacyBarHitErrorMeter.cs
++++ b/osu.Game/Screens/Play/HUD/HitErrorMeters/LegacyBarHitErrorMeter.cs
+@@ -2,16 +2,21 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Collections.Generic;
+ using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
++using osu.Framework.Graphics.Colour;
+ using osu.Framework.Graphics.Containers;
+-using osu.Framework.Graphics.Pooling;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Shaders;
+ using osu.Framework.Graphics.Shapes;
+ using osu.Game.Rulesets.Judgements;
+ using osu.Game.Rulesets.Scoring;
+ using osu.Game.Skinning;
+ using osuTK;
++using osuTK.Graphics;
++using Quad = osu.Framework.Graphics.Primitives.Quad;
+ 
+ namespace osu.Game.Screens.Play.HUD.HitErrorMeters
+ {
+@@ -21,13 +26,14 @@ public partial class LegacyBarHitErrorMeter : HitErrorMeter
+         private const float bar_height = 3;
+ 
+         private (HitResult result, double length)[] hitWindows = null!;
+-        private DrawablePool<JudgementLine> judgementLinePool = null!;
+-        private Container judgementContainer = null!;
++        private JudgementLineBatch judgementsBatch = null!;
+         private Triangle arrow = null!;
+ 
+         private double maxHitWindow = 1;
+         private float floatingError;
+ 
++        internal int ActiveJudgementLineCount => judgementsBatch.ActiveCount;
++
+         [BackgroundDependencyLoader]
+         private void load()
+         {
+@@ -58,8 +64,7 @@ private void load()
+                     Origin = Anchor.Centre,
+                     Size = new Vector2(1.5f, bar_height * 4) * LegacySkin.STABLE_MAGIC_SCALE_FACTOR,
+                 },
+-                judgementLinePool = new DrawablePool<JudgementLine>(50),
+-                judgementContainer = new Container
++                judgementsBatch = new JudgementLineBatch
+                 {
+                     RelativeSizeAxes = Axes.Both,
+                     Anchor = Anchor.Centre,
+@@ -98,15 +103,10 @@ protected override void OnNewJudgement(JudgementResult judgement)
+                 return;
+ 
+             float relativePosition = getRelativeJudgementPosition(judgement.TimeOffset);
++            float scaleX = Math.Abs(Scale.X);
+ 
+-            judgementLinePool.Get(drawableJudgement =>
+-            {
+-                drawableJudgement.X = relativePosition;
+-                drawableJudgement.Width = 3 / Math.Abs(Scale.X);
+-                drawableJudgement.Colour = GetColourForHitResult(judgement.Type);
+-
+-                judgementContainer.Add(drawableJudgement);
+-            });
++            if (scaleX > 0)
++                judgementsBatch.Add(Time.Current, relativePosition, 3 / scaleX, GetColourForHitResult(judgement.Type));
+ 
+             floatingError = floatingError * 0.8f + relativePosition * 0.2f;
+             arrow.MoveToX(floatingError, 800, Easing.Out);
+@@ -114,38 +114,192 @@ protected override void OnNewJudgement(JudgementResult judgement)
+ 
+         private float getRelativeJudgementPosition(double value) => Math.Clamp((float)(value / maxHitWindow) / 2, -0.5f, 0.5f);
+ 
+-        public override void Clear()
++        public override void Clear() => judgementsBatch.Clear();
++
++        private readonly record struct JudgementEntry(double StartTime, float RelativeX, float Width, Color4 Colour);
++
++        private partial class JudgementLineBatch : Drawable
+         {
+-            foreach (var j in judgementContainer)
++            private const double judgement_fade_duration = 10000;
++            private const float judgement_initial_alpha = 0.4f;
++            private const int max_concurrent_judgements = 256;
++
++            private readonly Queue<JudgementEntry> entries = new Queue<JudgementEntry>(max_concurrent_judgements);
++            private int entriesVersion;
++            private IShader textureShader = null!;
++
++            public int ActiveCount => entries.Count;
++
++            public JudgementLineBatch()
+             {
+-                j.ClearTransforms();
+-                j.Expire();
++                Blending = BlendingParameters.Additive;
+             }
+-        }
+ 
+-        internal partial class JudgementLine : PoolableDrawable
+-        {
+             [BackgroundDependencyLoader]
+-            private void load()
++            private void load(ShaderManager shaders)
+             {
+-                RelativeSizeAxes = Axes.Y;
+-                Width = 3;
+-                RelativePositionAxes = Axes.X;
+-                Blending = BlendingParameters.Additive;
+-                Anchor = Anchor.Centre;
+-                Origin = Anchor.Centre;
++                textureShader = shaders.Load(VertexShaderDescriptor.TEXTURE_2, FragmentShaderDescriptor.TEXTURE);
++            }
++
++            public void Add(double startTime, float relativeX, float width, Color4 colour)
++            {
++                if (entries.Count >= max_concurrent_judgements)
++                    entries.Dequeue();
++
++                entries.Enqueue(new JudgementEntry(startTime, relativeX, width, colour));
++                entriesVersion++;
++                Invalidate(Invalidation.DrawNode);
++            }
++
++            public void Clear()
++            {
++                if (entries.Count == 0)
++                    return;
++
++                entries.Clear();
++                entriesVersion++;
++                Invalidate(Invalidation.DrawNode);
++            }
+ 
+-                InternalChild = new Box { RelativeSizeAxes = Axes.Both };
++            protected override void Update()
++            {
++                base.Update();
++
++                int previousCount = entries.Count;
++                if (previousCount == 0)
++                    return;
++
++                double now = Time.Current;
++
++                while (entries.TryPeek(out var oldest) && now - oldest.StartTime >= judgement_fade_duration)
++                    entries.Dequeue();
++
++                if (entries.Count != previousCount)
++                    entriesVersion++;
++
++                Invalidate(Invalidation.DrawNode);
+             }
+ 
+-            protected override void PrepareForUse()
++            protected override DrawNode CreateDrawNode() => new JudgementLineBatchDrawNode(this);
++
++            private class JudgementLineBatchDrawNode : DrawNode
+             {
+-                base.PrepareForUse();
++                protected new JudgementLineBatch Source => (JudgementLineBatch)base.Source;
+ 
+-                this.FadeTo(0.4f)
+-                    .Then()
+-                    .FadeOut(10000)
+-                    .Expire();
++                private JudgementEntry[] entries = Array.Empty<JudgementEntry>();
++                private int entryCount;
++                private int lastSyncedVersion = -1;
++                private double currentTime;
++                private Vector2 drawSize;
++                private IShader textureShader = null!;
++                private TexturedQuad2D[] quads = Array.Empty<TexturedQuad2D>();
++
++                public JudgementLineBatchDrawNode(JudgementLineBatch source)
++                    : base(source)
++                {
++                }
++
++                public override void ApplyState()
++                {
++                    base.ApplyState();
++
++                    textureShader = Source.textureShader;
++                    drawSize = Source.DrawSize;
++                    currentTime = Source.Time.Current;
++
++                    if (lastSyncedVersion != Source.entriesVersion)
++                    {
++                        entryCount = Source.entries.Count;
++
++                        if (entryCount > entries.Length)
++                            entries = new JudgementEntry[Math.Max(entryCount, entries.Length * 2)];
++
++                        if (entryCount > 0)
++                            Source.entries.CopyTo(entries, 0);
++
++                        lastSyncedVersion = Source.entriesVersion;
++                    }
++                }
++
++                protected override void Draw(IRenderer renderer)
++                {
++                    base.Draw(renderer);
++
++                    if (entryCount == 0 || drawSize.X <= 0 || drawSize.Y <= 0)
++                        return;
++
++                    Matrix3 m = DrawInfo.Matrix;
++                    Vector2 origin = new Vector2(m.Row2.X, m.Row2.Y);
++                    Vector2 basisX = new Vector2(m.Row0.X, m.Row0.Y);
++                    Vector2 basisY = new Vector2(m.Row1.X, m.Row1.Y) * drawSize.Y;
++
++                    ColourInfo parentColour = DrawColourInfo.Colour;
++                    bool hasSingleParentColour = parentColour.HasSingleColour;
++
++                    if (hasSingleParentColour && quads.Length < entryCount)
++                        quads = new TexturedQuad2D[Math.Max(entryCount, quads.Length * 2)];
++
++                    float invWidth = 1f / drawSize.X;
++                    int quadCount = 0;
++
++                    if (!hasSingleParentColour)
++                        textureShader.Bind();
++
++                    for (int i = 0; i < entryCount; i++)
++                    {
++                        ref readonly var entry = ref entries[i];
++                        double elapsed = Math.Max(0, currentTime - entry.StartTime);
++                        if (elapsed >= judgement_fade_duration)
++                            continue;
++
++                        float alpha = judgement_initial_alpha * (float)(1.0 - elapsed / judgement_fade_duration);
++                        if (alpha <= 0)
++                            continue;
++
++                        float cx = (0.5f + entry.RelativeX) * drawSize.X;
++                        float hw = entry.Width * 0.5f;
++                        float left = cx - hw;
++                        float right = cx + hw;
++
++                        Vector2 tl = origin + basisX * left;
++                        Vector2 tr = origin + basisX * right;
++                        Vector2 bl = tl + basisY;
++                        Vector2 br = tr + basisY;
++
++                        Color4 childColour = new Color4(entry.Colour.R, entry.Colour.G, entry.Colour.B, entry.Colour.A * alpha);
++                        ColourInfo colour = parentColour;
++
++                        if (hasSingleParentColour)
++                        {
++                            colour.ApplyChild(childColour);
++                            quads[quadCount++] = new TexturedQuad2D(tl, tr, br, bl, colour.TopLeft.SRGB);
++                        }
++                        else
++                        {
++                            float u0 = left * invWidth;
++                            float u1 = right * invWidth;
++                            colour.ApplyChild(
++                                childColour,
++                                new Quad(new Vector2(u0, 0), new Vector2(u1, 0), new Vector2(u0, 1), new Vector2(u1, 1)));
++
++                            renderer.DrawQuad(renderer.WhitePixel, new Quad(tl, tr, bl, br), colour);
++                        }
++                    }
++
++                    if (hasSingleParentColour)
++                    {
++                        if (quadCount > 0)
++                        {
++                            textureShader.Bind();
++                            renderer.DrawTexturedQuads(renderer.WhitePixel, quads.AsSpan(0, quadCount));
++                            textureShader.Unbind();
++                        }
++                    }
++                    else
++                    {
++                        textureShader.Unbind();
++                    }
++                }
+             }
+         }
+     }
+diff --git a/osu.Game/Screens/Play/HUD/SongProgressInfo.cs b/osu.Game/Screens/Play/HUD/SongProgressInfo.cs
+index 5b90c067ec..e4cdd8dde3 100644
+--- a/osu.Game/Screens/Play/HUD/SongProgressInfo.cs
++++ b/osu.Game/Screens/Play/HUD/SongProgressInfo.cs
+@@ -25,6 +25,7 @@ public partial class SongProgressInfo : Container
+         private double endTime;
+ 
+         private int? previousSecond;
++        private int previousPercent = -1;
+ 
+         private double songLength => endTime - startTime;
+ 
+@@ -148,7 +149,16 @@ protected override void Update()
+             double currentPercent = songLength == 0 ? 0 : Math.Clamp(songCurrentTime / songLength, 0, 1);
+             int currentSecond = (int)Math.Floor(songCurrentTime / 1000.0);
+ 
+-            progress.Text = currentPercent.ToLocalisableString(@"P0");
++            if (ShowProgress)
++            {
++                int currentPercentInt = (int)Math.Round(currentPercent * 100, MidpointRounding.AwayFromZero);
++
++                if (currentPercentInt != previousPercent)
++                {
++                    previousPercent = currentPercentInt;
++                    progress.Text = (currentPercentInt / 100.0).ToLocalisableString(@"P0");
++                }
++            }
+ 
+             if (currentSecond != previousSecond && songCurrentTime < songLength)
+             {
+diff --git a/osu.Game/Screens/Play/HUDOverlay.cs b/osu.Game/Screens/Play/HUDOverlay.cs
+index 7da996c208..c5b5bfe56e 100644
+--- a/osu.Game/Screens/Play/HUDOverlay.cs
++++ b/osu.Game/Screens/Play/HUDOverlay.cs
+@@ -11,6 +11,7 @@
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Primitives;
++using osu.Framework.Graphics.Rendering;
+ using osu.Framework.Input.Bindings;
+ using osu.Framework.Input.Events;
+ using osu.Game.Configuration;
+@@ -455,6 +456,46 @@ protected override void LoadComplete()
+                 scoringMode = config.GetBindable<ScoringMode>(OsuSetting.ScoreDisplayMode);
+                 scoringMode.BindValueChanged(_ => Reload());
+             }
++
++            protected override DrawNode CreateDrawNode() => new HUDComponentsDrawNode(this);
++
++            private class HUDComponentsDrawNode : CompositeDrawableDrawNode
++            {
++                private bool hidden;
++
++                public HUDComponentsDrawNode(CompositeDrawable source)
++                    : base(source)
++                {
++                }
++
++                public override void ApplyState()
++                {
++                    base.ApplyState();
++
++                    hidden = DrawColourInfo.Colour.MaxAlpha <= 0;
++
++                    if (hidden)
++                        Children?.Clear();
++                }
++
++                public override bool AddChildDrawNodes => !hidden;
++
++                protected override void Draw(IRenderer renderer)
++                {
++                    if (hidden)
++                        return;
++
++                    base.Draw(renderer);
++                }
++
++                protected override void DrawOpaqueInterior(IRenderer renderer)
++                {
++                    if (hidden)
++                        return;
++
++                    base.DrawOpaqueInterior(renderer);
++                }
++            }
+         }
+     }
+ }
