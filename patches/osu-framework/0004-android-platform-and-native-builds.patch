@@ -1,0 +1,1347 @@
+From c7cfa2c2f8ae941ef1d26b38737d4bfa6de4582e Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:13:00 +0200
+Subject: [PATCH] Android: native FFmpeg/shaderc/audio builds, Vulkan
+ lifecycle, and Choreographer pacing
+
+- Remove the 38 legacy Android FFmpeg 4.x and BASS .so binaries and drop the obsolete Android FFmpeg CI job.
+- Raise Android minSdk to API 24, build minimal LGPL FFmpeg 7.1.1 (with MediaCodec and 16 KB alignment) and google/shaderc v2026.5 on demand via NDK, wire arm64-v8a and x86_64 packaging (including libosu_audio.so) in osu.Framework.Android.csproj, and strip desktop glibc fallbacks.
+- Delete obsolete AndroidTextureLoaderStore and IAndroidGraphicsSurface, unify AndroidVideoDecoder on shared FFmpegFuncs, resume audio in OnStart, enable SustainedLowLatency GC, enable MultiThreaded mode with Choreographer-gated swapchain pacing, and flush/release/reclaim the Vulkan window surface across suspend and resume.
+---
+ .github/workflows/build-ffmpeg.yml            |  43 -----
+ SampleGame.Android/AndroidManifest.xml        |   2 +-
+ osu.Framework.Android.props                   |  13 +-
+ osu.Framework.Android/AndroidGameActivity.cs  |   4 +-
+ osu.Framework.Android/AndroidGameHost.cs      |  47 +++--
+ osu.Framework.Android/AndroidGameSurface.cs   |  76 +++++++-
+ osu.Framework.Android/AndroidGameWindow.cs    |   3 -
+ .../Textures/AndroidTextureLoaderStore.cs     |  92 ----------
+ .../Graphics/Video/AndroidVideoDecoder.cs     | 168 +-----------------
+ osu.Framework.Android/arm64-v8a/libavcodec.so | Bin 16240744 -> 0 bytes
+ .../arm64-v8a/libavdevice.so                  | Bin 67704 -> 0 bytes
+ .../arm64-v8a/libavformat.so                  | Bin 4545360 -> 0 bytes
+ osu.Framework.Android/arm64-v8a/libavutil.so  | Bin 330256 -> 0 bytes
+ osu.Framework.Android/arm64-v8a/libbass.so    | Bin 324744 -> 0 bytes
+ osu.Framework.Android/arm64-v8a/libbass_fx.so | Bin 104344 -> 0 bytes
+ osu.Framework.Android/arm64-v8a/libbassmix.so | Bin 64368 -> 0 bytes
+ .../arm64-v8a/libc++_shared.so                | Bin 936368 -> 0 bytes
+ .../arm64-v8a/libcpufeatures.so               | Bin 10144 -> 0 bytes
+ .../arm64-v8a/libswresample.so                | Bin 199168 -> 0 bytes
+ osu.Framework.Android/arm64-v8a/libswscale.so | Bin 329752 -> 0 bytes
+ .../armeabi-v7a/libavcodec-neon.so            | Bin 17937656 -> 0 bytes
+ .../armeabi-v7a/libavcodec.so                 | Bin 15553704 -> 0 bytes
+ .../armeabi-v7a/libavdevice.so                | Bin 22128 -> 0 bytes
+ .../armeabi-v7a/libavformat.so                | Bin 4582068 -> 0 bytes
+ .../armeabi-v7a/libavutil.so                  | Bin 288572 -> 0 bytes
+ osu.Framework.Android/armeabi-v7a/libbass.so  | Bin 240108 -> 0 bytes
+ .../armeabi-v7a/libbass_fx.so                 | Bin 96708 -> 0 bytes
+ .../armeabi-v7a/libbassmix.so                 | Bin 49284 -> 0 bytes
+ .../armeabi-v7a/libc++_shared.so              | Bin 558988 -> 0 bytes
+ .../armeabi-v7a/libcpufeatures.so             | Bin 22188 -> 0 bytes
+ .../libmobileffmpeg-armv7a-neon.so            | Bin 272292 -> 0 bytes
+ .../armeabi-v7a/libswresample.so              | Bin 223224 -> 0 bytes
+ .../armeabi-v7a/libswscale-neon.so            | Bin 341652 -> 0 bytes
+ .../armeabi-v7a/libswscale.so                 | Bin 341652 -> 0 bytes
+ .../osu.Framework.Android.csproj              |  27 ++-
+ osu.Framework.Android/x86/libavcodec.so       | Bin 20071508 -> 0 bytes
+ osu.Framework.Android/x86/libavdevice.so      | Bin 22112 -> 0 bytes
+ osu.Framework.Android/x86/libavformat.so      | Bin 4487796 -> 0 bytes
+ osu.Framework.Android/x86/libavutil.so        | Bin 288512 -> 0 bytes
+ osu.Framework.Android/x86/libbass.so          | Bin 344924 -> 0 bytes
+ osu.Framework.Android/x86/libbass_fx.so       | Bin 129300 -> 0 bytes
+ osu.Framework.Android/x86/libbassmix.so       | Bin 65368 -> 0 bytes
+ osu.Framework.Android/x86/libc++_shared.so    | Bin 939924 -> 0 bytes
+ osu.Framework.Android/x86/libcpufeatures.so   | Bin 9788 -> 0 bytes
+ .../x86/libmobileffmpeg-abidetect.so          | Bin 9792 -> 0 bytes
+ osu.Framework.Android/x86/libmobileffmpeg.so  | Bin 272220 -> 0 bytes
+ osu.Framework.Android/x86/libswresample.so    | Bin 272408 -> 0 bytes
+ osu.Framework.Android/x86/libswscale.so       | Bin 321112 -> 0 bytes
+ .../scripts/ffmpeg/build-android.sh           | 101 +++++------
+ .../scripts/shaderc/ensure-shaderc-android.sh | 107 +++++++++++
+ .../AndroidManifest.xml                       |   2 +-
+ osu.Framework/Platform/GameHost.cs            |   7 +-
+ .../Platform/IAndroidGraphicsSurface.cs       |  21 ---
+ .../Platform/SDL3/SDL3GraphicsSurface.cs      |  12 +-
+ osu.Framework/Platform/SDL3/SDL3Window.cs     |  12 +-
+ 55 files changed, 315 insertions(+), 422 deletions(-)
+ delete mode 100644 osu.Framework.Android/Graphics/Textures/AndroidTextureLoaderStore.cs
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libavcodec.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libavdevice.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libavformat.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libavutil.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libbass.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libbass_fx.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libbassmix.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libc++_shared.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libcpufeatures.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libswresample.so
+ delete mode 100644 osu.Framework.Android/arm64-v8a/libswscale.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libavcodec-neon.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libavcodec.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libavdevice.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libavformat.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libavutil.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libbass.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libbass_fx.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libbassmix.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libc++_shared.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libcpufeatures.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libmobileffmpeg-armv7a-neon.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libswresample.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libswscale-neon.so
+ delete mode 100644 osu.Framework.Android/armeabi-v7a/libswscale.so
+ delete mode 100644 osu.Framework.Android/x86/libavcodec.so
+ delete mode 100644 osu.Framework.Android/x86/libavdevice.so
+ delete mode 100644 osu.Framework.Android/x86/libavformat.so
+ delete mode 100644 osu.Framework.Android/x86/libavutil.so
+ delete mode 100644 osu.Framework.Android/x86/libbass.so
+ delete mode 100644 osu.Framework.Android/x86/libbass_fx.so
+ delete mode 100644 osu.Framework.Android/x86/libbassmix.so
+ delete mode 100644 osu.Framework.Android/x86/libc++_shared.so
+ delete mode 100644 osu.Framework.Android/x86/libcpufeatures.so
+ delete mode 100644 osu.Framework.Android/x86/libmobileffmpeg-abidetect.so
+ delete mode 100644 osu.Framework.Android/x86/libmobileffmpeg.so
+ delete mode 100644 osu.Framework.Android/x86/libswresample.so
+ delete mode 100644 osu.Framework.Android/x86/libswscale.so
+ create mode 100755 osu.Framework.NativeLibs/scripts/shaderc/ensure-shaderc-android.sh
+ delete mode 100644 osu.Framework/Platform/IAndroidGraphicsSurface.cs
+
+diff --git a/.github/workflows/build-ffmpeg.yml b/.github/workflows/build-ffmpeg.yml
+index a49dbf080947b8030334236b2fcaf43b8edc4d5c..9eb313b950a6de08fa4ecba327e7c66237fb9f32 100644
+--- a/.github/workflows/build-ffmpeg.yml
++++ b/.github/workflows/build-ffmpeg.yml
+@@ -211,32 +211,6 @@ jobs:
+           name: linux-arm64
+           path: linux-arm64
+ 
+-  build-android:
+-    name: Build Android
+-    runs-on: ubuntu-22.04
+-    strategy:
+-      matrix:
+-        arch:
+-          - armeabi-v7a
+-          - arm64-v8a
+-          - x86
+-          - x86_64
+-
+-    steps:
+-      - name: Checkout
+-        uses: actions/checkout@v6
+-
+-      - name: Build
+-        run: osu.Framework.NativeLibs/scripts/ffmpeg/build-android.sh
+-        env:
+-          arch: ${{ matrix.arch }}
+-
+-      - name: Upload
+-        uses: actions/upload-artifact@v7
+-        with:
+-          name: android-${{ matrix.arch }}
+-          path: android-${{ matrix.arch }}
+-
+   make-pr:
+     name: Create pull request
+     runs-on: ubuntu-22.04
+@@ -246,7 +220,6 @@ jobs:
+       - build-win
+       - build-win-arm64
+       - build-linux
+-      - build-android
+     steps:
+       - name: Checkout
+         uses: actions/checkout@v6
+@@ -275,22 +248,6 @@ jobs:
+         with:
+           name: win-x64
+           path: osu.Framework.NativeLibs/runtimes/win-x64/native
+-      - uses: actions/download-artifact@v8
+-        with:
+-          name: android-armeabi-v7a
+-          path: osu.Framework.Android/armeabi-v7a
+-      - uses: actions/download-artifact@v8
+-        with:
+-          name: android-arm64-v8a
+-          path: osu.Framework.Android/arm64-v8a
+-      - uses: actions/download-artifact@v8
+-        with:
+-          name: android-x86
+-          path: osu.Framework.Android/x86
+-      - uses: actions/download-artifact@v8
+-        with:
+-          name: android-x86_64
+-          path: osu.Framework.Android/x86_64
+ 
+       - uses: peter-evans/create-pull-request@v8
+         with:
+diff --git a/SampleGame.Android/AndroidManifest.xml b/SampleGame.Android/AndroidManifest.xml
+index 9fb259b53869972df2e4952f017fd7937e5ad479..dd66723dfa6b303e741fc00c41c882be46d152d6 100644
+--- a/SampleGame.Android/AndroidManifest.xml
++++ b/SampleGame.Android/AndroidManifest.xml
+@@ -1,5 +1,5 @@
+ ﻿<?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="SampleGame.Android" android:installLocation="auto">
+-	<uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
++	<uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
+ 	<application />
+ </manifest>
+diff --git a/osu.Framework.Android.props b/osu.Framework.Android.props
+index 6d13f0e3f1a23fe42867048c6f90df8952255c28..cf315562eac09f608a8f511ec144042bf985797a 100644
+--- a/osu.Framework.Android.props
++++ b/osu.Framework.Android.props
+@@ -1,7 +1,7 @@
+ ﻿<Project>
+   <PropertyGroup>
+-    <SupportedOSPlatformVersion>21.0</SupportedOSPlatformVersion>
+-    <RuntimeIdentifiers>android-x86;android-arm;android-arm64</RuntimeIdentifiers>
++    <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
++    <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
+     <AndroidPackageFormat>apk</AndroidPackageFormat>
+     <AndroidHttpClientHandlerType>Xamarin.Android.Net.AndroidMessageHandler</AndroidHttpClientHandlerType>
+     <!-- NullabilityInfoContextSupport is disabled by default for Android -->
+@@ -9,4 +9,13 @@
+     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
+     <NoWarn>$(NoWarn);XA4218</NoWarn>
+   </PropertyGroup>
++  <!-- Prevent .NET RID fallback (android-* -> linux-*) from packaging desktop glibc .so files. -->
++  <Target Name="_StripLinuxFallbackNativeLibraries"
++          BeforeTargets="_BuildApkEmbed;_BuildApkFastDev">
++    <ItemGroup>
++      <AndroidNativeLibrary Remove="@(AndroidNativeLibrary)" Condition="$([System.String]::Copy('%(FullPath)').Replace('\', '/').Contains('/runtimes/linux-'))" />
++      <FrameworkNativeLibrary Remove="@(FrameworkNativeLibrary)" Condition="$([System.String]::Copy('%(FullPath)').Replace('\', '/').Contains('/runtimes/linux-'))" />
++      <_AdditionalNativeLibraryReferences Remove="@(_AdditionalNativeLibraryReferences)" Condition="$([System.String]::Copy('%(FullPath)').Replace('\', '/').Contains('/runtimes/linux-'))" />
++    </ItemGroup>
++  </Target>
+ </Project>
+diff --git a/osu.Framework.Android/AndroidGameActivity.cs b/osu.Framework.Android/AndroidGameActivity.cs
+index 3aca52a57a97cb0e03d7725a6e897f7b68faf2f5..c61a851b605fee13fc3b4d7f1138d964cce5188e 100644
+--- a/osu.Framework.Android/AndroidGameActivity.cs
++++ b/osu.Framework.Android/AndroidGameActivity.cs
+@@ -68,9 +68,9 @@ protected override void OnStop()
+             AudioEngine.SetDevicesPaused(true);
+         }
+ 
+-        protected override void OnRestart()
++        protected override void OnStart()
+         {
+-            base.OnRestart();
++            base.OnStart();
+             AudioEngine.SetDevicesPaused(false);
+         }
+ 
+diff --git a/osu.Framework.Android/AndroidGameHost.cs b/osu.Framework.Android/AndroidGameHost.cs
+index b6d3106c35252d437235a7d0ea880d73434a0715..a498963d8982ab90f77d45dfb3b14e24a0ffb69e 100644
+--- a/osu.Framework.Android/AndroidGameHost.cs
++++ b/osu.Framework.Android/AndroidGameHost.cs
+@@ -6,15 +6,12 @@
+ using Android.App;
+ using Android.Content;
+ using AndroidX.Core.Content;
+-using osu.Framework.Android.Graphics.Textures;
+ using osu.Framework.Android.Graphics.Video;
+-using osu.Framework.Configuration;
+ using osu.Framework.Extensions;
+ using osu.Framework.Extensions.IEnumerableExtensions;
+ using osu.Framework.Extensions.ObjectExtensions;
+-using osu.Framework.Graphics.Textures;
++using osu.Framework.Graphics.SdlGpu;
+ using osu.Framework.Graphics.Video;
+-using osu.Framework.IO.Stores;
+ using osu.Framework.Logging;
+ using osu.Framework.Platform;
+ using Stream = System.IO.Stream;
+@@ -32,22 +29,49 @@ public AndroidGameHost(AndroidGameActivity activity)
+             this.activity = activity;
+         }
+ 
+-        protected override void SetupConfig(IDictionary<FrameworkSetting, object> defaultOverrides)
++        protected override IWindow CreateWindow(GraphicsSurfaceType preferredSurface) => new AndroidGameWindow(preferredSurface, Options.FriendlyGameName);
++
++        protected override void ChooseAndSetupRenderer()
+         {
+-            if (!defaultOverrides.ContainsKey(FrameworkSetting.ExecutionMode))
+-                defaultOverrides.Add(FrameworkSetting.ExecutionMode, ExecutionMode.SingleThread);
++            base.ChooseAndSetupRenderer();
+ 
+-            base.SetupConfig(defaultOverrides);
++            if (Renderer is SdlGpuRenderer sdlGpu)
++                sdlGpu.SwapchainPresentGate = AndroidGameActivity.Surface.ConsumeSwapchainPresentDue;
+         }
+ 
+-        protected override IWindow CreateWindow(GraphicsSurfaceType preferredSurface) => new AndroidGameWindow(preferredSurface, Options.FriendlyGameName);
+-
+         protected override void DrawFrame()
+         {
+             if (AndroidGameActivity.Surface.IsSurfaceReady)
+                 base.DrawFrame();
+         }
+ 
++        protected override bool TrySwap()
++        {
++            if (!AndroidGameActivity.Surface.IsSurfaceReady)
++            {
++                Renderer.FlushOffscreenWork();
++                return true;
++            }
++
++            return base.TrySwap();
++        }
++
++        public override void Suspend()
++        {
++            base.Suspend();
++
++            if (Renderer is SdlGpuRenderer sdlGpu)
++                sdlGpu.ReleaseWindowSurface();
++        }
++
++        public override void Resume()
++        {
++            if (Renderer is SdlGpuRenderer sdlGpu)
++                sdlGpu.TryReclaimWindowSurface();
++
++            base.Resume();
++        }
++
+         public override bool CanExit => false;
+ 
+         public override bool CanSuspendToBackground => true;
+@@ -163,9 +187,6 @@ public override void OpenUrlExternally(string url)
+             }
+         }
+ 
+-        public override IResourceStore<TextureUpload> CreateTextureLoaderStore(IResourceStore<byte[]> underlyingStore)
+-            => new AndroidTextureLoaderStore(underlyingStore);
+-
+         public override VideoDecoder CreateVideoDecoder(Stream stream)
+             => new AndroidVideoDecoder(Renderer, stream);
+ 
+diff --git a/osu.Framework.Android/AndroidGameSurface.cs b/osu.Framework.Android/AndroidGameSurface.cs
+index d8729531532ab07fec1ff416f825292bac8972fa..ac29ec2dcbc4c446ac878f5d29bb79ac8dd18629 100644
+--- a/osu.Framework.Android/AndroidGameSurface.cs
++++ b/osu.Framework.Android/AndroidGameSurface.cs
+@@ -3,6 +3,7 @@
+ 
+ using System;
+ using System.Linq;
++using System.Threading;
+ using Android.Content;
+ using Android.Runtime;
+ using Org.Libsdl.App;
+@@ -45,20 +46,82 @@ private void init()
+ 
+         private volatile bool isSurfaceReady;
+ 
++        private int swapchainPresentDue = 1;
++        private bool choreographerRunning;
++        private ChoreographerFramePacer? framePacer;
++
+         public bool IsSurfaceReady => isSurfaceReady;
+ 
++        internal bool ConsumeSwapchainPresentDue() => Interlocked.Exchange(ref swapchainPresentDue, 0) != 0;
++
+         protected override void HandlePause()
+         {
++            isSurfaceReady = false;
++            activity?.RunOnUiThread(stopChoreographer);
++            Interlocked.Exchange(ref swapchainPresentDue, 1);
+             setPreferredDisplayMode(false);
+             base.HandlePause();
+-            isSurfaceReady = false;
+         }
+ 
+         protected override void HandleResume()
+         {
+             base.HandleResume();
+             setPreferredDisplayMode(true);
++            Interlocked.Exchange(ref swapchainPresentDue, 1);
+             isSurfaceReady = true;
++            activity?.RunOnUiThread(startChoreographer);
++        }
++
++        private void startChoreographer()
++        {
++            if (!isSurfaceReady || choreographerRunning)
++                return;
++
++            framePacer ??= new ChoreographerFramePacer(this);
++            choreographerRunning = true;
++            Choreographer.Instance?.PostFrameCallback(framePacer);
++        }
++
++        private void stopChoreographer()
++        {
++            choreographerRunning = false;
++
++            if (framePacer != null)
++                Choreographer.Instance?.RemoveFrameCallback(framePacer);
++        }
++
++        protected override void Dispose(bool disposing)
++        {
++            if (disposing)
++            {
++                isSurfaceReady = false;
++                activity?.RunOnUiThread(() =>
++                {
++                    stopChoreographer();
++                    framePacer?.Dispose();
++                    framePacer = null;
++                });
++            }
++
++            base.Dispose(disposing);
++        }
++
++        private sealed class ChoreographerFramePacer : Java.Lang.Object, Choreographer.IFrameCallback
++        {
++            private readonly AndroidGameSurface surface;
++
++            public ChoreographerFramePacer(AndroidGameSurface surface)
++            {
++                this.surface = surface;
++            }
++
++            public void DoFrame(long frameTimeNanos)
++            {
++                Interlocked.Exchange(ref surface.swapchainPresentDue, 1);
++
++                if (surface.isSurfaceReady && surface.choreographerRunning)
++                    Choreographer.Instance?.PostFrameCallback(this);
++            }
+         }
+ 
+         public override WindowInsets? OnApplyWindowInsets(View? view, WindowInsets? insets)
+@@ -69,9 +132,6 @@ protected override void HandleResume()
+ 
+         private void setPreferredDisplayMode(bool enable)
+         {
+-            if (!OperatingSystem.IsAndroidVersionAtLeast(23))
+-                return;
+-
+             var window = activity.Window;
+             var display = window?.DecorView.Display;
+ 
+@@ -83,7 +143,11 @@ private void setPreferredDisplayMode(bool enable)
+             if (enable)
+                 targetRefreshRate = display.GetSupportedRefreshRates().DefaultIfEmpty(0).Max();
+ 
+-            window.Attributes?.PreferredRefreshRate = targetRefreshRate;
++            if (window.Attributes is { } attributes)
++            {
++                attributes.PreferredRefreshRate = targetRefreshRate;
++                window.Attributes = attributes;
++            }
+ 
+             if (OperatingSystem.IsAndroidVersionAtLeast(30))
+                 window.SetPreferMinimalPostProcessing(enable);
+@@ -125,7 +189,7 @@ private void updateSafeArea(WindowInsets? windowInsets)
+                 usableWindowArea = usableWindowArea.Intersect(radiusInsetArea);
+             }
+ 
+-            if (OperatingSystem.IsAndroidVersionAtLeast(24) && activity.IsInMultiWindowMode && windowInsets != null)
++            if (activity.IsInMultiWindowMode && windowInsets != null)
+             {
+                 // if we are in multi-window mode, the status bar is always visible (even if we request to hide it) and could be obstructing our view.
+                 // if multi-window mode is not active, we can assume the status bar is hidden so we shouldn't consider it for safe area calculations.
+diff --git a/osu.Framework.Android/AndroidGameWindow.cs b/osu.Framework.Android/AndroidGameWindow.cs
+index 64f4c4e02ed3967a28d1a21b58d41e57cc75e86f..b862b0f0fa0bde035009be2ee5aa5e5472cdb327 100644
+--- a/osu.Framework.Android/AndroidGameWindow.cs
++++ b/osu.Framework.Android/AndroidGameWindow.cs
+@@ -1,7 +1,6 @@
+ ﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
+-using System;
+ using osu.Framework.Platform;
+ using osu.Framework.Platform.SDL3;
+ 
+@@ -9,8 +8,6 @@ namespace osu.Framework.Android
+ {
+     internal class AndroidGameWindow : SDL3MobileWindow
+     {
+-        public override IntPtr SurfaceHandle => AndroidGameActivity.Surface.Holder?.Surface?.Handle ?? IntPtr.Zero;
+-
+         public AndroidGameWindow(GraphicsSurfaceType surfaceType, string appName)
+             : base(surfaceType, appName)
+         {
+diff --git a/osu.Framework.Android/Graphics/Textures/AndroidTextureLoaderStore.cs b/osu.Framework.Android/Graphics/Textures/AndroidTextureLoaderStore.cs
+deleted file mode 100644
+index e8c8e045cc6e845df49abb9bce76ad8fa5e32635..0000000000000000000000000000000000000000
+--- a/osu.Framework.Android/Graphics/Textures/AndroidTextureLoaderStore.cs
++++ /dev/null
+@@ -1,92 +0,0 @@
+-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+-// See the LICENCE file in the repository root for full licence text.
+-
+-using System;
+-using System.Diagnostics.CodeAnalysis;
+-using System.IO;
+-using System.Runtime.InteropServices;
+-using Android.Graphics;
+-using osu.Framework.Graphics.Textures;
+-using osu.Framework.IO.Stores;
+-using osu.Framework.Logging;
+-using SixLabors.ImageSharp;
+-using SixLabors.ImageSharp.PixelFormats;
+-using StbiSharp;
+-
+-namespace osu.Framework.Android.Graphics.Textures
+-{
+-    internal class AndroidTextureLoaderStore : TextureLoaderStore
+-    {
+-        public AndroidTextureLoaderStore(IResourceStore<byte[]> store)
+-            : base(store)
+-        {
+-        }
+-
+-        private static bool stbiNotFound;
+-
+-        protected override Image<TPixel> ImageFromStream<TPixel>(Stream stream)
+-        {
+-            if (loadUsingStbi(stream, out Image<TPixel>? loadPixelData))
+-                return loadPixelData;
+-
+-            return decodeStream<TPixel>(stream);
+-        }
+-
+-        private static bool loadUsingStbi<TPixel>(Stream stream, [NotNullWhen(true)] out Image<TPixel>? image) where TPixel : unmanaged, IPixel<TPixel>
+-        {
+-            image = null;
+-            if (stbiNotFound)
+-                return false;
+-
+-            long initialPos = stream.Position;
+-
+-            try
+-            {
+-                using (var buffer = SixLabors.ImageSharp.Configuration.Default.MemoryAllocator.Allocate<byte>((int)stream.Length))
+-                {
+-                    stream.ReadExactly(buffer.Memory.Span);
+-
+-                    using (var stbiImage = Stbi.LoadFromMemory(buffer.Memory.Span, 4))
+-                    {
+-                        image = Image.LoadPixelData(MemoryMarshal.Cast<byte, TPixel>(stbiImage.Data), stbiImage.Width, stbiImage.Height);
+-                        return true;
+-                    }
+-                }
+-            }
+-            catch (Exception e)
+-            {
+-                if (e is DllNotFoundException)
+-                    stbiNotFound = true;
+-
+-                Logger.Log($"Texture could not be loaded via STB; falling back to BitmapFactory: {e.Message}");
+-                stream.Position = initialPos;
+-            }
+-
+-            return false;
+-        }
+-
+-        private Image<TPixel> decodeStream<TPixel>(Stream stream) where TPixel : unmanaged, IPixel<TPixel>
+-        {
+-            using (var bitmap = BitmapFactory.DecodeStream(stream))
+-            {
+-                if (bitmap == null) throw new ArgumentException($"{nameof(Image)} could not be created from {nameof(stream)}.");
+-
+-                int width = bitmap.Width;
+-                int height = bitmap.Height;
+-
+-                int[] pixels = new int[width * height];
+-                bitmap.GetPixels(pixels, 0, width, 0, 0, width, height);
+-                byte[] result = new byte[pixels.Length * sizeof(int)];
+-                Buffer.BlockCopy(pixels, 0, result, 0, result.Length);
+-
+-                for (int i = 0; i < pixels.Length; i++)
+-                {
+-                    (result[i * 4], result[i * 4 + 2]) = (result[i * 4 + 2], result[i * 4]);
+-                }
+-
+-                bitmap.Recycle();
+-                return Image.LoadPixelData<TPixel>(result, width, height);
+-            }
+-        }
+-    }
+-}
+diff --git a/osu.Framework.Android/Graphics/Video/AndroidVideoDecoder.cs b/osu.Framework.Android/Graphics/Video/AndroidVideoDecoder.cs
+index 1c26d7cc8d021be43120ff1f6d8628caf37b75f9..86cfed286d3d99c5819d20feaf82d772184c2189 100644
+--- a/osu.Framework.Android/Graphics/Video/AndroidVideoDecoder.cs
++++ b/osu.Framework.Android/Graphics/Video/AndroidVideoDecoder.cs
+@@ -14,139 +14,29 @@
+ 
+ namespace osu.Framework.Android.Graphics.Video
+ {
+-    // ReSharper disable InconsistentNaming
+     public unsafe class AndroidVideoDecoder : VideoDecoder
+     {
+-        private const string lib_avutil = "libavutil.so";
+-        private const string lib_avcodec = "libavcodec.so";
+-        private const string lib_avformat = "libavformat.so";
+-        private const string lib_swscale = "libswscale.so";
+-
+-        [DllImport(lib_avutil)]
+-        private static extern AVFrame* av_frame_alloc();
+-
+-        [DllImport(lib_avutil)]
+-        private static extern void av_frame_free(AVFrame** frame);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern void av_frame_unref(AVFrame* frame);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern int av_frame_get_buffer(AVFrame* frame, int align);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern byte* av_strdup(string s);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern int av_strerror(int errnum, byte* buffer, ulong bufSize);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern void* av_malloc(ulong size);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern void av_freep(void* ptr);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern AVPacket* av_packet_alloc();
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern void av_packet_unref(AVPacket* pkt);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern void av_frame_move_ref(AVFrame* dst, AVFrame* src);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern void av_packet_free(AVPacket** pkt);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern int av_read_frame(AVFormatContext* s, AVPacket* pkt);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern int av_seek_frame(AVFormatContext* s, int stream_index, long timestamp, int flags);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern int av_hwdevice_ctx_create(AVBufferRef** device_ctx, AVHWDeviceType type, [MarshalAs(UnmanagedType.LPUTF8Str)] string device, AVDictionary* opts, int flags);
+-
+-        [DllImport(lib_avutil)]
+-        private static extern int av_hwframe_transfer_data(AVFrame* dst, AVFrame* src, int flags);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern AVCodec* av_codec_iterate(void** opaque);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern int av_codec_is_decoder(AVCodec* codec);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern AVCodecHWConfig* avcodec_get_hw_config(AVCodec* codec, int index);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern AVCodecContext* avcodec_alloc_context3(AVCodec* codec);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern void avcodec_free_context(AVCodecContext** avctx);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern int avcodec_parameters_to_context(AVCodecContext* codec, AVCodecParameters* par);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern int avcodec_open2(AVCodecContext* avctx, AVCodec* codec, AVDictionary** options);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern int avcodec_receive_frame(AVCodecContext* avctx, AVFrame* frame);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern int avcodec_send_packet(AVCodecContext* avctx, AVPacket* avpkt);
+-
+-        [DllImport(lib_avcodec)]
+-        private static extern void avcodec_flush_buffers(AVCodecContext* avctx);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern AVFormatContext* avformat_alloc_context();
+-
+-        [DllImport(lib_avformat)]
+-        private static extern void avformat_close_input(AVFormatContext** s);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern int avformat_find_stream_info(AVFormatContext* ic, AVDictionary** options);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern int avformat_open_input(AVFormatContext** ps, [MarshalAs(UnmanagedType.LPUTF8Str)] string url, AVInputFormat* fmt, AVDictionary** options);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern int av_find_best_stream(AVFormatContext* ic, AVMediaType type, int wanted_stream_nb, int related_stream, AVCodec** decoder_ret, int flags);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern AVIOContext* avio_alloc_context(byte* buffer, int buffer_size, int write_flag, void* opaque, avio_alloc_context_read_packet_func read_packet, avio_alloc_context_write_packet_func write_packet, avio_alloc_context_seek_func seek);
+-
+-        [DllImport(lib_avformat)]
+-        private static extern void avio_context_free(AVIOContext** s);
+-
+-        [DllImport(lib_swscale)]
+-        private static extern void sws_freeContext(SwsContext* swsContext);
+-
+-        [DllImport(lib_swscale)]
+-        private static extern SwsContext* sws_getCachedContext(SwsContext* context, int srcW, int srcH, AVPixelFormat srcFormat, int dstW, int dstH, AVPixelFormat dstFormat, int flags, SwsFilter* srcFilter, SwsFilter* dstFilter, double* param);
+-
+-        [DllImport(lib_swscale)]
+-        private static extern int sws_scale(SwsContext* c, byte*[] srcSlice, int[] srcStride, int srcSliceY, int srcSliceH, byte*[] dst, int[] dstStride);
+-
+-        [DllImport(lib_avcodec)]
++        [DllImport("libavcodec.so")]
+         private static extern int av_jni_set_java_vm(void* vm, void* logCtx);
+ 
+         public AndroidVideoDecoder(IRenderer renderer, string filename)
+             : base(renderer, filename)
+         {
++            registerJavaVm();
+         }
+ 
+         public AndroidVideoDecoder(IRenderer renderer, Stream videoStream)
+             : base(renderer, videoStream)
+         {
+-            // Hardware decoding with MediaCodec requires that we pass a Java VM pointer
+-            // to FFmpeg so that it can call the MediaCodec APIs through JNI (as they're Java only).
++            registerJavaVm();
++        }
+ 
++        private static void registerJavaVm()
++        {
++            // FFmpeg needs the Java VM to call MediaCodec through JNI.
+             int result = av_jni_set_java_vm(JniEnvironment.Runtime.InvocationPointer.ToPointer(), null);
+             if (result < 0)
+-                throw new InvalidOperationException($"Couldn't pass Java VM handle to FFmpeg: ${result}");
++                throw new InvalidOperationException($"Couldn't pass Java VM handle to FFmpeg: {result}");
+         }
+ 
+         protected override IEnumerable<(FFmpegCodec codec, AVHWDeviceType hwDeviceType)> GetAvailableDecoders(
+@@ -165,7 +55,7 @@ HardwareVideoDecoder targetHwDecoders
+                     // which results in the video running at ~30% less FPS than it's supposed to.
+                     case "avi":
+                     {
+-                        Logger.Log($"Disabling HW decoding for this video because of unsupported input format: ${formatName}");
++                        Logger.Log($"Disabling HW decoding for this video because of unsupported input format: {formatName}");
+                         targetHwDecoders &= ~HardwareVideoDecoder.MediaCodec;
+                         break;
+                     }
+@@ -174,45 +64,5 @@ HardwareVideoDecoder targetHwDecoders
+ 
+             return base.GetAvailableDecoders(inputFormat, codecId, targetHwDecoders);
+         }
+-
+-        protected override FFmpegFuncs CreateFuncs() => new FFmpegFuncs
+-        {
+-            av_frame_alloc = av_frame_alloc,
+-            av_frame_free = av_frame_free,
+-            av_frame_unref = av_frame_unref,
+-            av_frame_move_ref = av_frame_move_ref,
+-            av_frame_get_buffer = av_frame_get_buffer,
+-            av_strdup = av_strdup,
+-            av_strerror = av_strerror,
+-            av_malloc = av_malloc,
+-            av_freep = av_freep,
+-            av_packet_alloc = av_packet_alloc,
+-            av_packet_unref = av_packet_unref,
+-            av_packet_free = av_packet_free,
+-            av_read_frame = av_read_frame,
+-            av_seek_frame = av_seek_frame,
+-            av_hwdevice_ctx_create = av_hwdevice_ctx_create,
+-            av_hwframe_transfer_data = av_hwframe_transfer_data,
+-            av_codec_iterate = av_codec_iterate,
+-            av_codec_is_decoder = av_codec_is_decoder,
+-            avcodec_get_hw_config = avcodec_get_hw_config,
+-            avcodec_alloc_context3 = avcodec_alloc_context3,
+-            avcodec_free_context = avcodec_free_context,
+-            avcodec_parameters_to_context = avcodec_parameters_to_context,
+-            avcodec_open2 = avcodec_open2,
+-            avcodec_receive_frame = avcodec_receive_frame,
+-            avcodec_send_packet = avcodec_send_packet,
+-            avcodec_flush_buffers = avcodec_flush_buffers,
+-            avformat_alloc_context = avformat_alloc_context,
+-            avformat_close_input = avformat_close_input,
+-            avformat_find_stream_info = avformat_find_stream_info,
+-            avformat_open_input = avformat_open_input,
+-            av_find_best_stream = av_find_best_stream,
+-            avio_alloc_context = avio_alloc_context,
+-            avio_context_free = avio_context_free,
+-            sws_freeContext = sws_freeContext,
+-            sws_getCachedContext = sws_getCachedContext,
+-            sws_scale = sws_scale
+-        };
+     }
+ }
+diff --git a/osu.Framework.Android/arm64-v8a/libavcodec.so b/osu.Framework.Android/arm64-v8a/libavcodec.so
+deleted file mode 100644
+index 9569a3ee4d3e46efd35c44e13bb7924ab901f6e5..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libavcodec.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libavdevice.so b/osu.Framework.Android/arm64-v8a/libavdevice.so
+deleted file mode 100644
+index 4e613bace96c6357105026b5406b217812fc8adc..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libavdevice.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libavformat.so b/osu.Framework.Android/arm64-v8a/libavformat.so
+deleted file mode 100644
+index ca3e64c2a5613affa550d6dfcb6224405d9f0875..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libavformat.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libavutil.so b/osu.Framework.Android/arm64-v8a/libavutil.so
+deleted file mode 100644
+index aa4b9a6bd422d54274b07e5aa9a62f3a077f51ea..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libavutil.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libbass.so b/osu.Framework.Android/arm64-v8a/libbass.so
+deleted file mode 100644
+index 180fde2b0d407c1eca5f002c4d812721b1971b47..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libbass.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libbass_fx.so b/osu.Framework.Android/arm64-v8a/libbass_fx.so
+deleted file mode 100644
+index 861da0232d40a52ddd058a9a1f06dc9c880487ba..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libbass_fx.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libbassmix.so b/osu.Framework.Android/arm64-v8a/libbassmix.so
+deleted file mode 100644
+index b670410f838ddafbbcd91c7167d33a49b9ad8f21..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libbassmix.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libc++_shared.so b/osu.Framework.Android/arm64-v8a/libc++_shared.so
+deleted file mode 100644
+index 878631c74c53b8b201dd9aca0495a7c231e83638..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libc++_shared.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libcpufeatures.so b/osu.Framework.Android/arm64-v8a/libcpufeatures.so
+deleted file mode 100644
+index 819c0003359e0d64cd1622224236ad2bb1887e71..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libcpufeatures.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libswresample.so b/osu.Framework.Android/arm64-v8a/libswresample.so
+deleted file mode 100644
+index 16f1bc3314d8ff794c4a50058e4ed8703565951f..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libswresample.so and /dev/null differ
+diff --git a/osu.Framework.Android/arm64-v8a/libswscale.so b/osu.Framework.Android/arm64-v8a/libswscale.so
+deleted file mode 100644
+index 473ad01c99c5a938c83b5733269b41d7d71630f6..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/arm64-v8a/libswscale.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libavcodec-neon.so b/osu.Framework.Android/armeabi-v7a/libavcodec-neon.so
+deleted file mode 100644
+index 7b24c5d85e7c9db2439b60c8f62aeb597261e096..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libavcodec-neon.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libavcodec.so b/osu.Framework.Android/armeabi-v7a/libavcodec.so
+deleted file mode 100644
+index 55deea9c1bd7bf02898aa0de043b0743aa02197b..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libavcodec.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libavdevice.so b/osu.Framework.Android/armeabi-v7a/libavdevice.so
+deleted file mode 100644
+index b0770386299b49d754a71a975e740b2e868bc8ec..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libavdevice.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libavformat.so b/osu.Framework.Android/armeabi-v7a/libavformat.so
+deleted file mode 100644
+index db051aba384f86709238dad462a419a860209398..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libavformat.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libavutil.so b/osu.Framework.Android/armeabi-v7a/libavutil.so
+deleted file mode 100644
+index c9e9ebaa3be0ea5884609afa76d548f90867d025..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libavutil.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libbass.so b/osu.Framework.Android/armeabi-v7a/libbass.so
+deleted file mode 100644
+index 870d340a150c4432a10f4c52631f235e26ba819a..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libbass.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libbass_fx.so b/osu.Framework.Android/armeabi-v7a/libbass_fx.so
+deleted file mode 100644
+index aad0e9e07424dd9b6358f698cefce4178d2737cf..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libbass_fx.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libbassmix.so b/osu.Framework.Android/armeabi-v7a/libbassmix.so
+deleted file mode 100644
+index d049898e1df27dbe5996f3c7527b840354a16b6b..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libbassmix.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libc++_shared.so b/osu.Framework.Android/armeabi-v7a/libc++_shared.so
+deleted file mode 100644
+index fb45ef905246caafa2a8b56dc4fd8964842af6e8..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libc++_shared.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libcpufeatures.so b/osu.Framework.Android/armeabi-v7a/libcpufeatures.so
+deleted file mode 100644
+index 0e1b14c2d5dbd70513b32298548dc5061c17ed97..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libcpufeatures.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libmobileffmpeg-armv7a-neon.so b/osu.Framework.Android/armeabi-v7a/libmobileffmpeg-armv7a-neon.so
+deleted file mode 100644
+index 75431771e962ad3d4b78a524133ec875c9ae8b12..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libmobileffmpeg-armv7a-neon.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libswresample.so b/osu.Framework.Android/armeabi-v7a/libswresample.so
+deleted file mode 100644
+index f1e14ecf5e9733ce7675ccdec6e1bdd557f53e91..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libswresample.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libswscale-neon.so b/osu.Framework.Android/armeabi-v7a/libswscale-neon.so
+deleted file mode 100644
+index 3e8323422fbc8483123d510d89aa043d08f00c90..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libswscale-neon.so and /dev/null differ
+diff --git a/osu.Framework.Android/armeabi-v7a/libswscale.so b/osu.Framework.Android/armeabi-v7a/libswscale.so
+deleted file mode 100644
+index bc1109fd08e2edbb883b40ed9973d1b50c3ed8c3..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/armeabi-v7a/libswscale.so and /dev/null differ
+diff --git a/osu.Framework.Android/osu.Framework.Android.csproj b/osu.Framework.Android/osu.Framework.Android.csproj
+index 6e68d89d614053c63677e24e28bc13daf5b09d76..6f2b22c49aaae2925c98995b46d2713fd384e24c 100644
+--- a/osu.Framework.Android/osu.Framework.Android.csproj
++++ b/osu.Framework.Android/osu.Framework.Android.csproj
+@@ -1,7 +1,7 @@
+ ﻿<Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup Label="Project">
+     <TargetFramework>net10.0-android</TargetFramework>
+-    <SupportedOSPlatformVersion>21.0</SupportedOSPlatformVersion>
++    <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
+     <OutputType>Library</OutputType>
+     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+     <AssemblyTitle>osu!framework Android</AssemblyTitle>
+@@ -14,10 +14,35 @@
+     <PackageId>ppy.osu.Framework.Android</PackageId>
+     <PackageTags>osu game framework</PackageTags>
+   </PropertyGroup>
++  <PropertyGroup>
++    <_AndroidNativeLibsRoot>$(MSBuildThisFileDirectory)../osu.Framework.NativeLibs</_AndroidNativeLibsRoot>
++    <_FFmpegRoot>$(_AndroidNativeLibsRoot)/obj/ffmpeg-native</_FFmpegRoot>
++    <_ShadercRoot>$(_AndroidNativeLibsRoot)/obj/shaderc-native</_ShadercRoot>
++    <_OsuAudioRoot>$(_AndroidNativeLibsRoot)/obj/osu-audio-native</_OsuAudioRoot>
++  </PropertyGroup>
+   <ItemGroup>
+     <ProjectReference Include="..\osu.Framework\osu.Framework.csproj" />
+   </ItemGroup>
+   <ItemGroup>
+     <PackageReference Include="Xamarin.AndroidX.Window" Version="1.2.0.1" PrivateAssets="compile" />
++    <!-- The Android build supplies its own libshaderc_shared.so. -->
++    <PackageReference Include="Silk.NET.Shaderc.Native" Version="2.23.0" ExcludeAssets="all" />
++  </ItemGroup>
++  <ItemGroup>
++    <_AndroidRuntime Include="android-arm64" Abi="arm64-v8a" Condition="'$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'android-arm64'" />
++    <_AndroidRuntime Include="android-x64" Abi="x86_64" Condition="'$(RuntimeIdentifier)' == '' or '$(RuntimeIdentifier)' == 'android-x64'" />
++    <AndroidNativeLibrary Include="@(_AndroidRuntime->'$(_FFmpegRoot)/%(Identity)/libavcodec.so')" />
++    <AndroidNativeLibrary Include="@(_AndroidRuntime->'$(_FFmpegRoot)/%(Identity)/libavformat.so')" />
++    <AndroidNativeLibrary Include="@(_AndroidRuntime->'$(_FFmpegRoot)/%(Identity)/libavutil.so')" />
++    <AndroidNativeLibrary Include="@(_AndroidRuntime->'$(_FFmpegRoot)/%(Identity)/libswscale.so')" />
++    <AndroidNativeLibrary Include="@(_AndroidRuntime->'$(_ShadercRoot)/%(Identity)/libshaderc_shared.so')" />
++    <AndroidNativeLibrary Include="@(_AndroidRuntime->'$(_OsuAudioRoot)/%(Identity)/libosu_audio.so')" />
+   </ItemGroup>
++  <Target Name="_EnsureAndroidNativeLibs"
++          BeforeTargets="PrepareForBuild;_CategorizeAndroidLibraries;_CreateAarCache"
++          Condition="'$(DesignTimeBuild)' != 'true' and '@(_AndroidRuntime)' != ''">
++    <Exec Command="bash &quot;$(_AndroidNativeLibsRoot)/scripts/ffmpeg/ensure-ffmpeg.sh&quot; %(_AndroidRuntime.Identity) &quot;$(_FFmpegRoot)/%(_AndroidRuntime.Identity)&quot;" />
++    <Exec Command="bash &quot;$(_AndroidNativeLibsRoot)/scripts/shaderc/ensure-shaderc-android.sh&quot; %(_AndroidRuntime.Identity) &quot;$(_ShadercRoot)/%(_AndroidRuntime.Identity)&quot;" />
++    <Exec Command="bash &quot;$(_AndroidNativeLibsRoot)/scripts/audio/ensure-osu-audio.sh&quot; %(_AndroidRuntime.Identity) &quot;$(_OsuAudioRoot)/%(_AndroidRuntime.Identity)&quot;" />
++  </Target>
+ </Project>
+diff --git a/osu.Framework.Android/x86/libavcodec.so b/osu.Framework.Android/x86/libavcodec.so
+deleted file mode 100644
+index 48f7841a1b7082fca3762d13f8b15e2fde6b7777..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libavcodec.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libavdevice.so b/osu.Framework.Android/x86/libavdevice.so
+deleted file mode 100644
+index 9c6376ba8abdd738e9aa6884184b0e385e7ce6b7..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libavdevice.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libavformat.so b/osu.Framework.Android/x86/libavformat.so
+deleted file mode 100644
+index f5f10fda888e18fd6d25e90c07eefe20ce16d085..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libavformat.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libavutil.so b/osu.Framework.Android/x86/libavutil.so
+deleted file mode 100644
+index ac5704ea223f27ca86d43979a4abc2f0b2f34fb1..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libavutil.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libbass.so b/osu.Framework.Android/x86/libbass.so
+deleted file mode 100644
+index 01a819918c9002159f4ab7f4cfd06dc50e4e166a..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libbass.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libbass_fx.so b/osu.Framework.Android/x86/libbass_fx.so
+deleted file mode 100644
+index c3ebe492c99f038fef0dffde087caeed9209f549..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libbass_fx.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libbassmix.so b/osu.Framework.Android/x86/libbassmix.so
+deleted file mode 100644
+index e1899878ba7ede89e75928482a1046a18f9eb3d4..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libbassmix.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libc++_shared.so b/osu.Framework.Android/x86/libc++_shared.so
+deleted file mode 100644
+index 077953c092c1b7d9a7f23325fa1824a489bdee34..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libc++_shared.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libcpufeatures.so b/osu.Framework.Android/x86/libcpufeatures.so
+deleted file mode 100644
+index d9d413a9a216f08724453bc942dbf85f3c825e2e..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libcpufeatures.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libmobileffmpeg-abidetect.so b/osu.Framework.Android/x86/libmobileffmpeg-abidetect.so
+deleted file mode 100644
+index dae8a91442c0faaeba0242eed8270834df8e2e92..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libmobileffmpeg-abidetect.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libmobileffmpeg.so b/osu.Framework.Android/x86/libmobileffmpeg.so
+deleted file mode 100644
+index 3a9fc38e4836127845077e1b9e4fff4c582059f2..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libmobileffmpeg.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libswresample.so b/osu.Framework.Android/x86/libswresample.so
+deleted file mode 100644
+index d5684039eb59043234d564c70337bc0d1b4ad0c1..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libswresample.so and /dev/null differ
+diff --git a/osu.Framework.Android/x86/libswscale.so b/osu.Framework.Android/x86/libswscale.so
+deleted file mode 100644
+index 3549819c5eab8c55ab11b6f811556598d8f0e5a2..0000000000000000000000000000000000000000
+Binary files a/osu.Framework.Android/x86/libswscale.so and /dev/null differ
+diff --git a/osu.Framework.NativeLibs/scripts/ffmpeg/build-android.sh b/osu.Framework.NativeLibs/scripts/ffmpeg/build-android.sh
+index 73431886e648890d8dcfb7c4a6c2ca2854a2c7b3..dd5b14bf9b28a99e139f9d6cea593eada93593a2 100755
+--- a/osu.Framework.NativeLibs/scripts/ffmpeg/build-android.sh
++++ b/osu.Framework.NativeLibs/scripts/ffmpeg/build-android.sh
+@@ -1,96 +1,77 @@
+ #!/bin/bash
+ set -eu
+ 
+-# Android ABI level to target. 21 is the minimum supported by the NDK
+-# See https://apilevels.com for info on what the API level means
+-API_LEVEL="21"
++API_LEVEL="24"
+ 
+ if [ -z "${ANDROID_NDK_ROOT:-}" ]; then
+-  echo "ANDROID_NDK_ROOT must be set"
++  echo "ANDROID_NDK_ROOT must be set" >&2
+   exit 1
+ fi
+ 
+-pushd "$(dirname "$0")" > /dev/null
+-SCRIPT_PATH=$(pwd)
+-popd > /dev/null
++SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)"
++source "$SCRIPT_PATH/../build-common.sh"
+ source "$SCRIPT_PATH/common.sh"
+ 
+-if [ -z "${arch-}" ]; then
+-    PS3='Build for which arch? '
+-    select arch in "armeabi-v7a" "arm64-v8a" "x86" "x86_64"; do
+-        if [ -z "$arch" ]; then
+-            echo "invalid option"
+-        else
+-            break
+-        fi
+-    done
+-fi
+-
+-cpu=''
+-cross_arch=''
+-cc=''
+-cflags=''
+-asm_options=''
+-
+-case $arch in
+-    armeabi-v7a)
+-        cpu='armv7-a'
+-        cross_arch='armv7-a'
+-        cc="armv7a-linux-androideabi${API_LEVEL}-clang"
+-        cflags='-mfpu=neon -mfloat-abi=softfp'
+-        asm_options='--enable-neon --enable-asm --enable-inline-asm'
+-        ;;
+-
++case "${arch:-}" in
+     arm64-v8a)
+         cpu='armv8-a'
+         cross_arch='aarch64'
+-        cc="aarch64-linux-android${API_LEVEL}-clang"
+-        asm_options='--enable-neon --enable-asm --enable-inline-asm'
+-        ;;
+-
+-    x86)
+-        cpu='i686'
+-        cross_arch='i686'
+-        cc="i686-linux-android${API_LEVEL}-clang"
+-        # ASM has text relocations
+-        asm_options='--disable-asm'
++        asm_options=(--enable-neon --enable-asm --enable-inline-asm)
+         ;;
+ 
+     x86_64)
+         cpu='x86-64'
+         cross_arch='x86_64'
+-        cc="x86_64-linux-android${API_LEVEL}-clang"
+-        asm_options='--enable-asm --enable-inline-asm'
++        if command -v nasm >/dev/null 2>&1; then
++            asm_options=("--x86asmexe=$(command -v nasm)" --enable-asm --enable-inline-asm)
++        else
++            asm_options=(--disable-x86asm)
++        fi
++        ;;
++
++    *)
++        echo "Unsupported Android arch: ${arch:-} (expected arm64-v8a or x86_64)" >&2
++        exit 1
+         ;;
+ esac
+ 
+-toolchain_path="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
++host_tag="$(resolve_android_host_tag)"
++bin_ext=""
++cc_ext=""
++if [ "$host_tag" = "windows-x86_64" ]; then
++    bin_ext=".exe"
++    cc_ext=".cmd"
++fi
++
++toolchain_path="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/$host_tag"
+ bin_path="$toolchain_path/bin"
++cc="$bin_path/${cross_arch}-linux-android${API_LEVEL}-clang"
+ 
+ FFMPEG_FLAGS+=(
++    --enable-pic
+     --enable-jni
++    --enable-mediacodec
++    --enable-decoder='h264_mediacodec,hevc_mediacodec,vp8_mediacodec,vp9_mediacodec,mpeg4_mediacodec'
++    --enable-bsf='h264_mp4toannexb,hevc_mp4toannexb'
+ 
+     --enable-cross-compile
+     --target-os=android
+     --cpu=$cpu
+     --arch=$cross_arch
+     --sysroot="$toolchain_path/sysroot"
+-    --cc="$bin_path/$cc"
+-    --cxx="$bin_path/$cc++"
+-    --ld="$bin_path/$cc"
+-    --ar="$bin_path/llvm-ar"
+-    --as="$bin_path/$cc"
+-    --nm="$bin_path/llvm-nm"
+-    --ranlib="$bin_path/llvm-ranlib"
+-    --strip="$bin_path/llvm-strip"
+-    --x86asmexe="$bin_path/yasm"
+-    --extra-cflags="-fstrict-aliasing -fPIC -DANDROID -D__ANDROID__ $cflags"
++    --cc="${cc}${cc_ext}"
++    --cxx="${cc}++${cc_ext}"
++    --ld="${cc}${cc_ext}"
++    --ar="$bin_path/llvm-ar${bin_ext}"
++    --as="${cc}${cc_ext}"
++    --nm="$bin_path/llvm-nm${bin_ext}"
++    --ranlib="$bin_path/llvm-ranlib${bin_ext}"
++    --strip="$bin_path/llvm-strip${bin_ext}"
++    --extra-cflags="-fstrict-aliasing -fPIC -DANDROID -D__ANDROID__"
++    --extra-ldflags="-fuse-ld=lld -Wl,-z,max-page-size=16384"
+ 
+-    $asm_options
++    "${asm_options[@]}"
+ )
+ 
+-pushd . > /dev/null
+ prep_ffmpeg "android-$arch"
+ build_ffmpeg
+-popd > /dev/null
+-
+diff --git a/osu.Framework.NativeLibs/scripts/shaderc/ensure-shaderc-android.sh b/osu.Framework.NativeLibs/scripts/shaderc/ensure-shaderc-android.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..292a2dc3445520f9ac9b67d33805e743c5bb3f85
+--- /dev/null
++++ b/osu.Framework.NativeLibs/scripts/shaderc/ensure-shaderc-android.sh
+@@ -0,0 +1,107 @@
++#!/bin/bash
++set -eu
++
++if [ $# -lt 2 ]; then
++    echo "Usage: $0 <android-arm64|android-x64> <output-dir>" >&2
++    exit 1
++fi
++
++RID="$1"
++OUT_DIR="$2"
++
++SHADERC_TAG="v2026.5"
++SHADERC_COMMIT="a990be083b48bd2357fe0c2db553ca92ac125494"
++API_LEVEL="24"
++
++SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)"
++source "$SCRIPT_PATH/../build-common.sh"
++ABI="$(android_abi "$RID")"
++resolve_android_ndk_root
++
++NATIVELIBS_DIR="$(cd "$SCRIPT_PATH/../.." && pwd)"
++BUILD_ROOT="$NATIVELIBS_DIR/obj/shaderc-build"
++SRC_DIR="$BUILD_ROOT/src-$SHADERC_TAG"
++STAMP_FILE="$OUT_DIR/.shaderc-$SHADERC_TAG"
++
++LIBS=(libshaderc_shared.so)
++CONFIG_SIG="$(build_signature "$SCRIPT_PATH/../build-common.sh" "$0")"
++
++if have_cached_libs; then
++    exit 0
++fi
++
++for tool in git python3 cmake; do
++    if ! command -v "$tool" >/dev/null 2>&1; then
++        echo "Missing required tool '$tool' to build Android libshaderc_shared.so." >&2
++        exit 1
++    fi
++done
++
++mkdir -p "$BUILD_ROOT" "$OUT_DIR"
++
++acquire_build_lock "$BUILD_ROOT"
++
++if have_cached_libs; then
++    exit 0
++fi
++
++BUILD_LOG="$BUILD_ROOT/build-$RID.log"
++echo "Building libshaderc_shared.so ($SHADERC_TAG) for $RID (log: $BUILD_LOG)..."
++
++: > "$BUILD_LOG"
++
++if [ ! -f "$SRC_DIR/.deps-synced" ]; then
++    rm -rf "$SRC_DIR"
++    run_build git clone --depth 1 --branch "$SHADERC_TAG" https://github.com/google/shaderc.git "$SRC_DIR"
++    actual_commit="$(git -C "$SRC_DIR" rev-parse HEAD)"
++    if [ "$actual_commit" != "$SHADERC_COMMIT" ]; then
++        echo "shaderc $SHADERC_TAG commit mismatch: expected $SHADERC_COMMIT, got $actual_commit" >&2
++        exit 1
++    fi
++    (cd "$SRC_DIR" && run_build python3 utils/git-sync-deps)
++    touch "$SRC_DIR/.deps-synced"
++fi
++
++CMAKE_GEN=()
++if command -v ninja >/dev/null 2>&1; then
++    CMAKE_GEN=(-G Ninja)
++fi
++
++CORES="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
++BUILD_DIR="$BUILD_ROOT/build-$ABI"
++rm -rf "$BUILD_DIR"
++
++run_build cmake -S "$SRC_DIR" -B "$BUILD_DIR" ${CMAKE_GEN[@]+"${CMAKE_GEN[@]}"} \
++    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
++    -DANDROID_ABI="$ABI" \
++    -DANDROID_PLATFORM="android-$API_LEVEL" \
++    -DANDROID_STL=c++_static \
++    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
++    -DCMAKE_BUILD_TYPE=Release \
++    -DSHADERC_SKIP_TESTS=ON \
++    -DSHADERC_SKIP_EXAMPLES=ON \
++    -DSHADERC_SKIP_EXECUTABLES=ON \
++    -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
++
++run_build cmake --build "$BUILD_DIR" --target shaderc_shared --parallel "$CORES"
++
++BUILT_SO="$BUILD_DIR/libshaderc/libshaderc_shared.so"
++if [ ! -s "$BUILT_SO" ]; then
++    echo "Expected libshaderc_shared.so missing: $BUILT_SO" >&2
++    exit 1
++fi
++
++host_tag="$(resolve_android_host_tag)"
++strip_ext=""
++if [ "$host_tag" = "windows-x86_64" ]; then
++    strip_ext=".exe"
++fi
++STRIP_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/$host_tag/bin/llvm-strip${strip_ext}"
++
++cp -fL "$BUILT_SO" "$OUT_DIR/libshaderc_shared.so"
++if [ -x "$STRIP_BIN" ]; then
++    "$STRIP_BIN" --strip-unneeded "$OUT_DIR/libshaderc_shared.so"
++fi
++
++printf '%s\n' "$CONFIG_SIG" > "$STAMP_FILE"
++rm -rf "$BUILD_DIR"
+diff --git a/osu.Framework.Tests.Android/AndroidManifest.xml b/osu.Framework.Tests.Android/AndroidManifest.xml
+index 03aece5e7188c5606d2f345926aa51da68c695d5..41eb70d71e1b440b241694c6718f3626e747e1a9 100644
+--- a/osu.Framework.Tests.Android/AndroidManifest.xml
++++ b/osu.Framework.Tests.Android/AndroidManifest.xml
+@@ -1,6 +1,6 @@
+ ﻿<?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="osu.Framework.Tests.Android" android:installLocation="auto">
+-	<uses-sdk android:minSdkVersion="21" android:targetSdkVersion="36" />
++	<uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
+ 	<application android:label="osu!framework test">
+         <!-- https://developer.android.com/reference/androidx/core/content/FileProvider -->
+         <provider android:name="androidx.core.content.FileProvider"
+diff --git a/osu.Framework/Platform/GameHost.cs b/osu.Framework/Platform/GameHost.cs
+index 8efc7d2243caa4cfa0ef414080ce5947b4166101..8f8232403a7d393a866f5d52c8234a4822878f0b 100644
+--- a/osu.Framework/Platform/GameHost.cs
++++ b/osu.Framework/Platform/GameHost.cs
+@@ -934,11 +934,14 @@ public void Run(Game game)
+                 Environment.FailFast($"{nameof(GameHost)}s should not be run on a TPL thread (use TaskCreationOptions.LongRunning).");
+             }
+ 
+-            if (RuntimeInfo.IsDesktop)
++            try
+             {
+-                // Mono (netcore) throws for this property
+                 GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+             }
++            catch (NotSupportedException)
++            {
++                // Mono on some platforms does not support SustainedLowLatency.
++            }
+ 
+             if (ExecutionState != ExecutionState.Idle)
+                 throw new InvalidOperationException("A game that has already been run cannot be restarted.");
+diff --git a/osu.Framework/Platform/IAndroidGraphicsSurface.cs b/osu.Framework/Platform/IAndroidGraphicsSurface.cs
+deleted file mode 100644
+index 66ceb4358e1668a39be74cedba7917074270b82b..0000000000000000000000000000000000000000
+--- a/osu.Framework/Platform/IAndroidGraphicsSurface.cs
++++ /dev/null
+@@ -1,21 +0,0 @@
+-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+-// See the LICENCE file in the repository root for full licence text.
+-
+-using System;
+-
+-namespace osu.Framework.Platform
+-{
+-    public interface IAndroidGraphicsSurface
+-    {
+-        /// <summary>
+-        /// Returns JNI environment handle.
+-        /// </summary>
+-        IntPtr JniEnvHandle { get; }
+-
+-        /// <summary>
+-        /// Android Surface handle.
+-        /// </summary>
+-        /// <remarks>https://developer.android.com/reference/android/view/Surface.html</remarks>
+-        IntPtr SurfaceHandle { get; }
+-    }
+-}
+diff --git a/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs b/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs
+index ca1db5814f7e37a8db6daf77d8e47edc71efe2c7..4e2eee86d7f8e3b368bd21571174e04fc2b11dbe 100644
+--- a/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs
++++ b/osu.Framework/Platform/SDL3/SDL3GraphicsSurface.cs
+@@ -14,7 +14,7 @@ internal unsafe interface ISdlGpuGraphicsSurface : IGraphicsSurface
+         SDL_Window* SDLWindowHandle { get; }
+     }
+ 
+-    internal unsafe class SDL3GraphicsSurface : ISdlGpuGraphicsSurface, ILinuxGraphicsSurface, IAndroidGraphicsSurface
++    internal unsafe class SDL3GraphicsSurface : ISdlGpuGraphicsSurface, ILinuxGraphicsSurface
+     {
+         private readonly SDL3Window window;
+ 
+@@ -49,15 +49,5 @@ public Size GetDrawableSize()
+         IntPtr ILinuxGraphicsSurface.DisplayHandle => window.DisplayHandle;
+ 
+         #endregion
+-
+-        #region Android-specific implementation
+-
+-        [SupportedOSPlatform("android")]
+-        IntPtr IAndroidGraphicsSurface.JniEnvHandle => SDL_GetAndroidJNIEnv().ThrowIfFailed();
+-
+-        [SupportedOSPlatform("android")]
+-        IntPtr IAndroidGraphicsSurface.SurfaceHandle => window.SurfaceHandle;
+-
+-        #endregion
+     }
+ }
+diff --git a/osu.Framework/Platform/SDL3/SDL3Window.cs b/osu.Framework/Platform/SDL3/SDL3Window.cs
+index 5a669ce8a9b7c429278dd9772331c00d93e91dcc..f6dacf11e3c74f5a04a906c709bf8eb891469711 100644
+--- a/osu.Framework/Platform/SDL3/SDL3Window.cs
++++ b/osu.Framework/Platform/SDL3/SDL3Window.cs
+@@ -149,9 +149,6 @@ public IntPtr DisplayHandle
+             }
+         }
+ 
+-        [SupportedOSPlatform("android")]
+-        public virtual IntPtr SurfaceHandle => throw new PlatformNotSupportedException();
+-
+         public bool CapsLockPressed => SDL_GetModState().HasFlagFast(SDL_Keymod.SDL_KMOD_CAPS);
+ 
+         public bool KeyboardAttached => SDL_HasKeyboard();
+@@ -222,8 +219,13 @@ public void SetupWindow(FrameworkConfigManager config)
+         public virtual void Create()
+         {
+             SDL_WindowFlags flags = SDL_WindowFlags.SDL_WINDOW_RESIZABLE |
+-                                    SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY |
+-                                    SDL_WindowFlags.SDL_WINDOW_HIDDEN; // shown after first swap to avoid white flash on startup (windows)
++                                    SDL_WindowFlags.SDL_WINDOW_HIGH_PIXEL_DENSITY;
++
++            if (RuntimeInfo.IsDesktop)
++                flags |= SDL_WindowFlags.SDL_WINDOW_HIDDEN; // shown after first swap to avoid white flash on startup (windows)
++
++            if (OperatingSystem.IsAndroid() && graphicsSurface.Type == GraphicsSurfaceType.Vulkan)
++                flags |= SDL_WindowFlags.SDL_WINDOW_VULKAN;
+ 
+             flags |= WindowState.ToFlags();
+ 
