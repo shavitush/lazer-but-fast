@@ -1,0 +1,1526 @@
+From 8abe53d5e646d75afe277dadec71301179f17d07 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:03 +0200
+Subject: [PATCH] Beatmaps, Replays, and Scoring: span-based decoding,
+ SliderPath caching, and zero-alloc scoring
+
+- Replace string-splitting allocations in LegacyBeatmapDecoder, Parsing, and ConvertHitObjectParser with span-based parsing, cache SliderPath calculations, and trim HitObject start-time subscriptions.
+- Add allocation-free action sequence comparisons across ReplayInputHandler and ruleset framed replay handlers, and remove LINQ allocations in ScoreProcessor and ScoreInfoExtensions.
+---
+ .../Replays/CatchFramedReplayInputHandler.cs  |  21 +-
+ .../Replays/ManiaFramedReplayInputHandler.cs  |  13 +-
+ .../Replays/OsuFramedReplayInputHandler.cs    |  14 +-
+ .../Replays/TaikoFramedReplayInputHandler.cs  |  13 +-
+ .../Beatmaps/Formats/LegacyBeatmapDecoder.cs  |  96 ++++--
+ osu.Game/Beatmaps/Formats/Parsing.cs          |   9 +
+ osu.Game/Input/Handlers/ReplayInputHandler.cs |  34 +-
+ osu.Game/Rulesets/Objects/HitObject.cs        |  74 ++--
+ .../Objects/Legacy/ConvertHitObjectParser.cs  | 325 ++++++++----------
+ osu.Game/Rulesets/Objects/SliderPath.cs       | 178 +++++++---
+ osu.Game/Rulesets/Scoring/ScoreProcessor.cs   |  11 +
+ .../Scoring/Legacy/ScoreInfoExtensions.cs     |  39 ++-
+ 12 files changed, 510 insertions(+), 317 deletions(-)
+
+diff --git a/osu.Game.Rulesets.Catch/Replays/CatchFramedReplayInputHandler.cs b/osu.Game.Rulesets.Catch/Replays/CatchFramedReplayInputHandler.cs
+index b6af88a771..98d3da9031 100644
+--- a/osu.Game.Rulesets.Catch/Replays/CatchFramedReplayInputHandler.cs
++++ b/osu.Game.Rulesets.Catch/Replays/CatchFramedReplayInputHandler.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Input.StateChanges;
+ using osu.Framework.Utils;
+ using osu.Game.Replays;
+@@ -12,22 +11,32 @@ namespace osu.Game.Rulesets.Catch.Replays
+ {
+     public class CatchFramedReplayInputHandler : FramedReplayInputHandler<CatchReplayFrame>
+     {
++        private static readonly List<CatchAction> empty_actions = new List<CatchAction>();
++
++        private CatchReplayState? cachedReplayState;
++
+         public CatchFramedReplayInputHandler(Replay replay)
+             : base(replay)
+         {
+         }
+ 
+-        protected override bool IsImportant(CatchReplayFrame frame) => frame.Actions.Any();
++        protected override bool IsImportant(CatchReplayFrame frame) => frame.Actions.Count > 0;
+ 
+         protected override void CollectReplayInputs(List<IInput> inputs)
+         {
+             float position = Interpolation.ValueAt(CurrentTime, StartFrame.Position, EndFrame.Position, StartFrame.Time, EndFrame.Time);
++            var actions = CurrentFrame?.Actions ?? empty_actions;
+ 
+-            inputs.Add(new CatchReplayState
++            if (cachedReplayState == null || !ReferenceEquals(actions, cachedReplayState.PressedActions) || position != cachedReplayState.CatcherX)
+             {
+-                PressedActions = CurrentFrame?.Actions ?? new List<CatchAction>(),
+-                CatcherX = position
+-            });
++                cachedReplayState = new CatchReplayState
++                {
++                    PressedActions = actions,
++                    CatcherX = position
++                };
++            }
++
++            inputs.Add(cachedReplayState);
+         }
+ 
+         public class CatchReplayState : ReplayState<CatchAction>
+diff --git a/osu.Game.Rulesets.Mania/Replays/ManiaFramedReplayInputHandler.cs b/osu.Game.Rulesets.Mania/Replays/ManiaFramedReplayInputHandler.cs
+index aa164f95da..9bdcda4e03 100644
+--- a/osu.Game.Rulesets.Mania/Replays/ManiaFramedReplayInputHandler.cs
++++ b/osu.Game.Rulesets.Mania/Replays/ManiaFramedReplayInputHandler.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Input.StateChanges;
+ using osu.Game.Replays;
+ using osu.Game.Rulesets.Replays;
+@@ -11,16 +10,24 @@ namespace osu.Game.Rulesets.Mania.Replays
+ {
+     internal class ManiaFramedReplayInputHandler : FramedReplayInputHandler<ManiaReplayFrame>
+     {
++        private static readonly List<ManiaAction> empty_actions = new List<ManiaAction>();
++
++        private ReplayState<ManiaAction> cachedReplayState = new ReplayState<ManiaAction> { PressedActions = empty_actions };
++
+         public ManiaFramedReplayInputHandler(Replay replay)
+             : base(replay)
+         {
+         }
+ 
+-        protected override bool IsImportant(ManiaReplayFrame frame) => frame.Actions.Any();
++        protected override bool IsImportant(ManiaReplayFrame frame) => frame.Actions.Count > 0;
+ 
+         protected override void CollectReplayInputs(List<IInput> inputs)
+         {
+-            inputs.Add(new ReplayState<ManiaAction> { PressedActions = CurrentFrame?.Actions ?? new List<ManiaAction>() });
++            var actions = CurrentFrame?.Actions ?? empty_actions;
++            if (!ReferenceEquals(actions, cachedReplayState.PressedActions))
++                cachedReplayState = new ReplayState<ManiaAction> { PressedActions = actions };
++
++            inputs.Add(cachedReplayState);
+         }
+     }
+ }
+diff --git a/osu.Game.Rulesets.Osu/Replays/OsuFramedReplayInputHandler.cs b/osu.Game.Rulesets.Osu/Replays/OsuFramedReplayInputHandler.cs
+index ea36ecc399..1b40f025a6 100644
+--- a/osu.Game.Rulesets.Osu/Replays/OsuFramedReplayInputHandler.cs
++++ b/osu.Game.Rulesets.Osu/Replays/OsuFramedReplayInputHandler.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Input.StateChanges;
+ using osu.Framework.Utils;
+ using osu.Game.Replays;
+@@ -12,19 +11,28 @@ namespace osu.Game.Rulesets.Osu.Replays
+ {
+     public class OsuFramedReplayInputHandler : FramedReplayInputHandler<OsuReplayFrame>
+     {
++        private static readonly List<OsuAction> empty_actions = new List<OsuAction>();
++
++        private ReplayState<OsuAction> cachedReplayState = new ReplayState<OsuAction> { PressedActions = empty_actions };
++
+         public OsuFramedReplayInputHandler(Replay replay)
+             : base(replay)
+         {
+         }
+ 
+-        protected override bool IsImportant(OsuReplayFrame frame) => frame.Actions.Any();
++        protected override bool IsImportant(OsuReplayFrame frame) => frame.Actions.Count > 0;
+ 
+         protected override void CollectReplayInputs(List<IInput> inputs)
+         {
+             var position = Interpolation.ValueAt(CurrentTime, StartFrame.Position, EndFrame.Position, StartFrame.Time, EndFrame.Time);
+ 
+             inputs.Add(new MousePositionAbsoluteInput { Position = GamefieldToScreenSpace(position) });
+-            inputs.Add(new ReplayState<OsuAction> { PressedActions = CurrentFrame?.Actions ?? new List<OsuAction>() });
++
++            var actions = CurrentFrame?.Actions ?? empty_actions;
++            if (!ReferenceEquals(actions, cachedReplayState.PressedActions))
++                cachedReplayState = new ReplayState<OsuAction> { PressedActions = actions };
++
++            inputs.Add(cachedReplayState);
+         }
+     }
+ }
+diff --git a/osu.Game.Rulesets.Taiko/Replays/TaikoFramedReplayInputHandler.cs b/osu.Game.Rulesets.Taiko/Replays/TaikoFramedReplayInputHandler.cs
+index 2f9b6c7f60..29a30433e7 100644
+--- a/osu.Game.Rulesets.Taiko/Replays/TaikoFramedReplayInputHandler.cs
++++ b/osu.Game.Rulesets.Taiko/Replays/TaikoFramedReplayInputHandler.cs
+@@ -3,7 +3,6 @@
+ 
+ using osu.Game.Rulesets.Replays;
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Input.StateChanges;
+ using osu.Game.Replays;
+ 
+@@ -11,16 +10,24 @@ namespace osu.Game.Rulesets.Taiko.Replays
+ {
+     internal class TaikoFramedReplayInputHandler : FramedReplayInputHandler<TaikoReplayFrame>
+     {
++        private static readonly List<TaikoAction> empty_actions = new List<TaikoAction>();
++
++        private ReplayState<TaikoAction> cachedReplayState = new ReplayState<TaikoAction> { PressedActions = empty_actions };
++
+         public TaikoFramedReplayInputHandler(Replay replay)
+             : base(replay)
+         {
+         }
+ 
+-        protected override bool IsImportant(TaikoReplayFrame frame) => frame.Actions.Any();
++        protected override bool IsImportant(TaikoReplayFrame frame) => frame.Actions.Count > 0;
+ 
+         protected override void CollectReplayInputs(List<IInput> inputs)
+         {
+-            inputs.Add(new ReplayState<TaikoAction> { PressedActions = CurrentFrame?.Actions ?? new List<TaikoAction>() });
++            var actions = CurrentFrame?.Actions ?? empty_actions;
++            if (!ReferenceEquals(actions, cachedReplayState.PressedActions))
++                cachedReplayState = new ReplayState<TaikoAction> { PressedActions = actions };
++
++            inputs.Add(cachedReplayState);
+         }
+     }
+ }
+diff --git a/osu.Game/Beatmaps/Formats/LegacyBeatmapDecoder.cs b/osu.Game/Beatmaps/Formats/LegacyBeatmapDecoder.cs
+index c851a83412..369797b546 100644
+--- a/osu.Game/Beatmaps/Formats/LegacyBeatmapDecoder.cs
++++ b/osu.Game/Beatmaps/Formats/LegacyBeatmapDecoder.cs
+@@ -100,7 +100,20 @@ protected override void ParseStreamInto(LineBufferedReader stream, bool isPrimar
+             // Unfortunately there are ranked maps in this state (example: https://osu.ppy.sh/s/594828).
+             // OrderBy is used to guarantee that the parsing order of hitobjects with equal start times is maintained (stably-sorted)
+             // The parsing order of hitobjects matters in mania difficulty calculation
+-            this.beatmap.HitObjects = this.beatmap.HitObjects.OrderBy(h => h.StartTime).ToList();
++            bool needsSort = false;
++            var hitObjects = this.beatmap.HitObjects;
++
++            for (int i = 1; i < hitObjects.Count; i++)
++            {
++                if (hitObjects[i].StartTime < hitObjects[i - 1].StartTime)
++                {
++                    needsSort = true;
++                    break;
++                }
++            }
++
++            if (needsSort)
++                this.beatmap.HitObjects = hitObjects.OrderBy(h => h.StartTime).ToList();
+ 
+             postProcessBreaks(this.beatmap);
+ 
+@@ -138,10 +151,15 @@ private static void postProcessBreaks(Beatmap beatmap)
+         {
+             int currentBreak = 0;
+             bool forceNewCombo = false;
++            var hitObjects = beatmap.HitObjects;
++            var breaks = beatmap.Breaks;
+ 
+-            foreach (var h in beatmap.HitObjects.OfType<ConvertHitObject>())
++            for (int i = 0; i < hitObjects.Count; i++)
+             {
+-                while (currentBreak < beatmap.Breaks.Count && beatmap.Breaks[currentBreak].EndTime < h.StartTime)
++                if (hitObjects[i] is not ConvertHitObject h)
++                    continue;
++
++                while (currentBreak < breaks.Count && breaks[currentBreak].EndTime < h.StartTime)
+                 {
+                     forceNewCombo = true;
+                     currentBreak++;
+@@ -167,28 +185,39 @@ private void applyDefaults(HitObject hitObject)
+ 
+         private void applySamples(HitObject hitObject)
+         {
++            var legacyControlPointInfo = beatmap.ControlPointInfo as LegacyControlPointInfo;
++
+             if (hitObject is IHasRepeats hasRepeats)
+             {
+-                SampleControlPoint sampleControlPoint = (beatmap.ControlPointInfo as LegacyControlPointInfo)?.SamplePointAt(hitObject.StartTime + CONTROL_POINT_LENIENCY + 1)
++                SampleControlPoint sampleControlPoint = legacyControlPointInfo?.SamplePointAt(hitObject.StartTime + CONTROL_POINT_LENIENCY + 1)
+                                                         ?? SampleControlPoint.DEFAULT;
+-                hitObject.Samples = hitObject.Samples.Select(sampleControlPoint.ApplyTo).ToList();
++                applySampleControlPointInPlace(hitObject.Samples, sampleControlPoint);
++
++                int spanCount = hasRepeats.SpanCount();
++                double duration = hasRepeats.Duration;
+ 
+                 for (int i = 0; i < hasRepeats.NodeSamples.Count; i++)
+                 {
+-                    double time = hitObject.StartTime + i * hasRepeats.Duration / hasRepeats.SpanCount() + CONTROL_POINT_LENIENCY;
+-                    var nodeSamplePoint = (beatmap.ControlPointInfo as LegacyControlPointInfo)?.SamplePointAt(time) ?? SampleControlPoint.DEFAULT;
++                    double time = hitObject.StartTime + i * duration / spanCount + CONTROL_POINT_LENIENCY;
++                    var nodeSamplePoint = legacyControlPointInfo?.SamplePointAt(time) ?? SampleControlPoint.DEFAULT;
+ 
+-                    hasRepeats.NodeSamples[i] = hasRepeats.NodeSamples[i].Select(nodeSamplePoint.ApplyTo).ToList();
++                    applySampleControlPointInPlace(hasRepeats.NodeSamples[i], nodeSamplePoint);
+                 }
+             }
+             else
+             {
+-                SampleControlPoint sampleControlPoint = (beatmap.ControlPointInfo as LegacyControlPointInfo)?.SamplePointAt(hitObject.GetEndTime() + CONTROL_POINT_LENIENCY)
++                SampleControlPoint sampleControlPoint = legacyControlPointInfo?.SamplePointAt(hitObject.GetEndTime() + CONTROL_POINT_LENIENCY)
+                                                         ?? SampleControlPoint.DEFAULT;
+-                hitObject.Samples = hitObject.Samples.Select(sampleControlPoint.ApplyTo).ToList();
++                applySampleControlPointInPlace(hitObject.Samples, sampleControlPoint);
+             }
+         }
+ 
++        private static void applySampleControlPointInPlace(IList<HitSampleInfo> samples, SampleControlPoint controlPoint)
++        {
++            for (int i = 0; i < samples.Count; i++)
++                samples[i] = controlPoint.ApplyTo(samples[i]);
++        }
++
+         /// <summary>
+         /// Some `BeatmapInfo` members have default values that differ from the default values used by stable.
+         /// In addition, legacy beatmaps will sometimes not contain some configuration keys, in which case
+@@ -483,49 +512,59 @@ private void handleEvent(string line)
+ 
+         private void handleTimingPoint(string line)
+         {
+-            string[] split = line.Split(',');
++            ReadOnlySpan<char> span = line.AsSpan();
++            Span<Range> ranges = stackalloc Range[9];
++            int count = span.Split(ranges, ',');
+ 
+-            double time = getOffsetTime(Parsing.ParseDouble(split[0].Trim()));
++            double time = getOffsetTime(Parsing.ParseDouble(span[ranges[0]].Trim()));
+ 
+             // beatLength is allowed to be NaN to handle an edge case in which some beatmaps use NaN slider velocity to disable slider tick generation (see LegacyDifficultyControlPoint).
+-            double beatLength = Parsing.ParseDouble(split[1].Trim(), allowNaN: true);
++            double beatLength = Parsing.ParseDouble(span[ranges[1]].Trim(), allowNaN: true);
+ 
+             // If beatLength is NaN, speedMultiplier should still be 1 because all comparisons against NaN are false.
+             double speedMultiplier = beatLength < 0 ? 100.0 / -beatLength : 1;
+ 
+             TimeSignature timeSignature = TimeSignature.SimpleQuadruple;
+-            if (split.Length >= 3)
+-                timeSignature = split[2][0] == '0' ? TimeSignature.SimpleQuadruple : new TimeSignature(Parsing.ParseInt(split[2]));
++            if (count >= 3)
++            {
++                ReadOnlySpan<char> f2 = span[ranges[2]];
++                timeSignature = f2[0] == '0' ? TimeSignature.SimpleQuadruple : new TimeSignature(Parsing.ParseInt(f2));
++            }
+ 
+             LegacySampleBank sampleSet = defaultSampleBank;
+-            if (split.Length >= 4)
+-                sampleSet = (LegacySampleBank)Parsing.ParseInt(split[3]);
++            if (count >= 4)
++                sampleSet = (LegacySampleBank)Parsing.ParseInt(span[ranges[3]]);
+ 
+             int customSampleBank = 0;
+-            if (split.Length >= 5)
+-                customSampleBank = Parsing.ParseInt(split[4]);
++            if (count >= 5)
++                customSampleBank = Parsing.ParseInt(span[ranges[4]]);
+ 
+             int sampleVolume = defaultSampleVolume;
+-            if (split.Length >= 6)
+-                sampleVolume = Parsing.ParseInt(split[5]);
++            if (count >= 6)
++                sampleVolume = Parsing.ParseInt(span[ranges[5]]);
+ 
+             bool timingChange = true;
+-            if (split.Length >= 7)
+-                timingChange = split[6][0] == '1';
++            if (count >= 7)
++                timingChange = span[ranges[6]][0] == '1';
+ 
+             bool kiaiMode = false;
+             bool omitFirstBarSignature = false;
+ 
+-            if (split.Length >= 8)
++            if (count >= 8)
+             {
+-                LegacyEffectFlags effectFlags = (LegacyEffectFlags)Parsing.ParseInt(split[7]);
++                LegacyEffectFlags effectFlags = (LegacyEffectFlags)Parsing.ParseInt(span[ranges[7]]);
+                 kiaiMode = effectFlags.HasFlag(LegacyEffectFlags.Kiai);
+                 omitFirstBarSignature = effectFlags.HasFlag(LegacyEffectFlags.OmitFirstBarLine);
+             }
+ 
+-            string stringSampleSet = sampleSet.ToString().ToLowerInvariant();
+-            if (stringSampleSet == @"none")
+-                stringSampleSet = HitSampleInfo.BANK_NORMAL;
++            string stringSampleSet = sampleSet switch
++            {
++                LegacySampleBank.None => HitSampleInfo.BANK_NORMAL,
++                LegacySampleBank.Normal => HitSampleInfo.BANK_NORMAL,
++                LegacySampleBank.Soft => HitSampleInfo.BANK_SOFT,
++                LegacySampleBank.Drum => HitSampleInfo.BANK_DRUM,
++                _ => sampleSet.ToString().ToLowerInvariant(),
++            };
+ 
+             if (timingChange)
+             {
+@@ -605,7 +644,6 @@ private void flushPendingPoints()
+         private void handleHitObject(string line)
+         {
+             var obj = parser.Parse(line);
+-            obj.ApplyDefaults(beatmap.ControlPointInfo, beatmap.Difficulty);
+ 
+             beatmap.HitObjects.Add(obj);
+         }
+diff --git a/osu.Game/Beatmaps/Formats/Parsing.cs b/osu.Game/Beatmaps/Formats/Parsing.cs
+index a1683ced0d..7907c962ad 100644
+--- a/osu.Game/Beatmaps/Formats/Parsing.cs
++++ b/osu.Game/Beatmaps/Formats/Parsing.cs
+@@ -16,6 +16,9 @@ public static class Parsing
+         public const double MAX_PARSE_VALUE = int.MaxValue;
+ 
+         public static float ParseFloat(string input, float parseLimit = (float)MAX_PARSE_VALUE, bool allowNaN = false)
++            => ParseFloat(input.AsSpan(), parseLimit, allowNaN);
++
++        public static float ParseFloat(ReadOnlySpan<char> input, float parseLimit = (float)MAX_PARSE_VALUE, bool allowNaN = false)
+         {
+             float output = float.Parse(input, CultureInfo.InvariantCulture);
+ 
+@@ -28,6 +31,9 @@ public static float ParseFloat(string input, float parseLimit = (float)MAX_PARSE
+         }
+ 
+         public static double ParseDouble(string input, double parseLimit = MAX_PARSE_VALUE, bool allowNaN = false)
++            => ParseDouble(input.AsSpan(), parseLimit, allowNaN);
++
++        public static double ParseDouble(ReadOnlySpan<char> input, double parseLimit = MAX_PARSE_VALUE, bool allowNaN = false)
+         {
+             double output = double.Parse(input, CultureInfo.InvariantCulture);
+ 
+@@ -40,6 +46,9 @@ public static double ParseDouble(string input, double parseLimit = MAX_PARSE_VAL
+         }
+ 
+         public static int ParseInt(string input, int parseLimit = (int)MAX_PARSE_VALUE)
++            => ParseInt(input.AsSpan(), parseLimit);
++
++        public static int ParseInt(ReadOnlySpan<char> input, int parseLimit = (int)MAX_PARSE_VALUE)
+         {
+             int output = int.Parse(input, CultureInfo.InvariantCulture);
+ 
+diff --git a/osu.Game/Input/Handlers/ReplayInputHandler.cs b/osu.Game/Input/Handlers/ReplayInputHandler.cs
+index 4eec7cefcf..eefb3560bd 100644
+--- a/osu.Game/Input/Handlers/ReplayInputHandler.cs
++++ b/osu.Game/Input/Handlers/ReplayInputHandler.cs
+@@ -6,6 +6,7 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Linq;
++using System.Runtime.InteropServices;
+ using osu.Framework.Input.Handlers;
+ using osu.Framework.Input.StateChanges;
+ using osu.Framework.Input.StateChanges.Events;
+@@ -45,28 +46,37 @@ public void Apply(InputState state, IInputStateChangeHandler handler)
+                 if (!(state is RulesetInputManagerInputState<T> inputState))
+                     throw new InvalidOperationException($"{nameof(ReplayState<>)} should only be applied to a {nameof(RulesetInputManagerInputState<>)}");
+ 
++                if (ReferenceEquals(inputState.LastReplayState, this))
++                    return;
++
+                 T[] released = Array.Empty<T>();
+                 T[] pressed = Array.Empty<T>();
+ 
+                 var lastPressed = inputState.LastReplayState?.PressedActions;
++                var currentPressed = PressedActions;
+ 
+-                if (lastPressed == null || lastPressed.Count == 0)
+-                {
+-                    pressed = PressedActions.ToArray();
+-                }
+-                else if (PressedActions.Count == 0)
+-                {
+-                    released = lastPressed.ToArray();
+-                }
+-                else if (!lastPressed.SequenceEqual(PressedActions))
++                if (!ReferenceEquals(lastPressed, currentPressed))
+                 {
+-                    released = lastPressed.Except(PressedActions).ToArray();
+-                    pressed = PressedActions.Except(lastPressed).ToArray();
++                    if (lastPressed == null || lastPressed.Count == 0)
++                    {
++                        if (currentPressed.Count > 0)
++                            pressed = currentPressed.ToArray();
++                    }
++                    else if (currentPressed.Count == 0)
++                    {
++                        released = lastPressed.ToArray();
++                    }
++                    else if (!CollectionsMarshal.AsSpan(lastPressed).SequenceEqual(CollectionsMarshal.AsSpan(currentPressed), EqualityComparer<T>.Default))
++                    {
++                        released = lastPressed.Except(currentPressed).ToArray();
++                        pressed = currentPressed.Except(lastPressed).ToArray();
++                    }
+                 }
+ 
+                 inputState.LastReplayState = this;
+ 
+-                handler.HandleInputStateChange(new ReplayStateChangeEvent<T>(state, this, released, pressed));
++                if (released.Length > 0 || pressed.Length > 0)
++                    handler.HandleInputStateChange(new ReplayStateChangeEvent<T>(state, this, released, pressed));
+             }
+         }
+ 
+diff --git a/osu.Game/Rulesets/Objects/HitObject.cs b/osu.Game/Rulesets/Objects/HitObject.cs
+index 61c6c9f46f..bae0e11582 100644
+--- a/osu.Game/Rulesets/Objects/HitObject.cs
++++ b/osu.Game/Rulesets/Objects/HitObject.cs
+@@ -91,10 +91,13 @@ public IList<HitSampleInfo> Samples
+         [JsonIgnore]
+         public HitWindows HitWindows { get; set; }
+ 
+-        private readonly List<HitObject> nestedHitObjects = new List<HitObject>();
++        private static readonly List<HitObject> empty_nested_hit_objects = new List<HitObject>(0);
++
++        private List<HitObject> nestedHitObjects;
++        private bool startTimeChangedSubscribed;
+ 
+         [JsonIgnore]
+-        public SlimReadOnlyListWrapper<HitObject> NestedHitObjects => nestedHitObjects.AsSlimReadOnly();
++        public SlimReadOnlyListWrapper<HitObject> NestedHitObjects => (nestedHitObjects ?? empty_nested_hit_objects).AsSlimReadOnly();
+ 
+         /// <summary>
+         /// Applies default values to this HitObject.
+@@ -108,49 +111,58 @@ public void ApplyDefaults(ControlPointInfo controlPointInfo, IBeatmapDifficultyI
+ 
+             ApplyDefaultsToSelf(controlPointInfo, difficulty);
+ 
+-            nestedHitObjects.Clear();
++            nestedHitObjects?.Clear();
+ 
+             CreateNestedHitObjects(cancellationToken);
+ 
+-            if (this is IHasComboInformation hasCombo)
++            if (nestedHitObjects != null && nestedHitObjects.Count > 0)
+             {
+-                foreach (HitObject hitObject in nestedHitObjects)
++                if (this is IHasComboInformation hasCombo)
+                 {
+-                    cancellationToken.ThrowIfCancellationRequested();
+-
+-                    if (hitObject is IHasComboInformation n)
++                    for (int i = 0; i < nestedHitObjects.Count; i++)
+                     {
+-                        n.ComboIndexBindable.BindTo(hasCombo.ComboIndexBindable);
+-                        n.ComboIndexWithOffsetsBindable.BindTo(hasCombo.ComboIndexWithOffsetsBindable);
+-                        n.IndexInCurrentComboBindable.BindTo(hasCombo.IndexInCurrentComboBindable);
++                        cancellationToken.ThrowIfCancellationRequested();
++
++                        if (nestedHitObjects[i] is IHasComboInformation n)
++                        {
++                            n.ComboIndexBindable.BindTo(hasCombo.ComboIndexBindable);
++                            n.ComboIndexWithOffsetsBindable.BindTo(hasCombo.ComboIndexWithOffsetsBindable);
++                            n.IndexInCurrentComboBindable.BindTo(hasCombo.IndexInCurrentComboBindable);
++                        }
+                     }
+                 }
+-            }
+-
+-            nestedHitObjects.Sort((h1, h2) => h1.StartTime.CompareTo(h2.StartTime));
+ 
+-            foreach (var h in nestedHitObjects)
+-                h.ApplyDefaults(controlPointInfo, difficulty, cancellationToken);
++                if (nestedHitObjects.Count > 1)
++                    nestedHitObjects.Sort((h1, h2) => h1.StartTime.CompareTo(h2.StartTime));
+ 
+-            // `ApplyDefaults()` may be called multiple times on a single hitobject.
+-            // to prevent subscribing to `StartTimeBindable.ValueChanged` multiple times with the same callback,
+-            // remove the previous subscription (if present) before (re-)registering.
+-            StartTimeBindable.ValueChanged -= onStartTimeChanged;
++                for (int i = 0; i < nestedHitObjects.Count; i++)
++                    nestedHitObjects[i].ApplyDefaults(controlPointInfo, difficulty, cancellationToken);
+ 
+-            // this callback must be (re-)registered after default application
+-            // to ensure that the read of `this.GetEndTime()` within `onStartTimeChanged` doesn't return an invalid value
+-            // if `StartTimeBindable` is changed prior to default application.
+-            StartTimeBindable.ValueChanged += onStartTimeChanged;
++                // Register after default application so nested start times are only shifted once initialised.
++                if (!startTimeChangedSubscribed)
++                {
++                    StartTimeBindable.ValueChanged += onStartTimeChanged;
++                    startTimeChangedSubscribed = true;
++                }
++            }
++            else if (startTimeChangedSubscribed)
++            {
++                StartTimeBindable.ValueChanged -= onStartTimeChanged;
++                startTimeChangedSubscribed = false;
++            }
+ 
+             DefaultsApplied?.Invoke(this);
++        }
+ 
+-            void onStartTimeChanged(ValueChangedEvent<double> time)
+-            {
+-                double offset = time.NewValue - time.OldValue;
++        private void onStartTimeChanged(ValueChangedEvent<double> time)
++        {
++            if (nestedHitObjects == null || nestedHitObjects.Count == 0)
++                return;
+ 
+-                foreach (var nested in nestedHitObjects)
+-                    nested.StartTime += offset;
+-            }
++            double offset = time.NewValue - time.OldValue;
++
++            for (int i = 0; i < nestedHitObjects.Count; i++)
++                nestedHitObjects[i].StartTime += offset;
+         }
+ 
+         protected virtual void ApplyDefaultsToSelf(ControlPointInfo controlPointInfo, IBeatmapDifficultyInfo difficulty)
+@@ -165,7 +177,7 @@ protected virtual void CreateNestedHitObjects(CancellationToken cancellationToke
+         {
+         }
+ 
+-        protected void AddNested(HitObject hitObject) => nestedHitObjects.Add(hitObject);
++        protected void AddNested(HitObject hitObject) => (nestedHitObjects ??= new List<HitObject>()).Add(hitObject);
+ 
+         /// <summary>
+         /// The <see cref="Judgement"/> that represents the scoring information for this <see cref="HitObject"/>.
+diff --git a/osu.Game/Rulesets/Objects/Legacy/ConvertHitObjectParser.cs b/osu.Game/Rulesets/Objects/Legacy/ConvertHitObjectParser.cs
+index 4f827e744c..c9c7d95ca2 100644
+--- a/osu.Game/Rulesets/Objects/Legacy/ConvertHitObjectParser.cs
++++ b/osu.Game/Rulesets/Objects/Legacy/ConvertHitObjectParser.cs
+@@ -43,6 +43,8 @@ public class ConvertHitObjectParser : HitObjectParser
+         /// </summary>
+         private ConvertHitObject? lastObject;
+ 
++        private readonly List<PathControlPoint> scratchControlPoints = new List<PathControlPoint>();
++
+         internal ConvertHitObjectParser(double offset, int formatVersion)
+         {
+             this.offset = offset;
+@@ -51,19 +53,24 @@ internal ConvertHitObjectParser(double offset, int formatVersion)
+ 
+         public override HitObject Parse(string text)
+         {
+-            string[] split = text.Split(',');
++            ReadOnlySpan<char> span = text.AsSpan();
++            Span<Range> fields = stackalloc Range[12];
++            int fieldCount = span.Split(fields, ',');
++
++            if (fieldCount < 5)
++                throw new InvalidDataException("Hit object line has fewer than 5 fields.");
+ 
+             // compare: https://github.com/peppy/osu-stable-reference/blob/baa8705f782c0de2b10a7387d78014c61c8b17fb/osu!/GameplayElements/HitObjectManager_LoadSave.cs#L837-L838
+-            float x = Math.Clamp(Parsing.ParseFloat(split[0], Parsing.MAX_COORDINATE_VALUE), 0, 512);
+-            float y = Math.Clamp(Parsing.ParseFloat(split[1], Parsing.MAX_COORDINATE_VALUE), 0, 512);
++            float x = Math.Clamp(Parsing.ParseFloat(span[fields[0]], Parsing.MAX_COORDINATE_VALUE), 0, 512);
++            float y = Math.Clamp(Parsing.ParseFloat(span[fields[1]], Parsing.MAX_COORDINATE_VALUE), 0, 512);
+ 
+             Vector2 pos = formatVersion >= LegacyBeatmapEncoder.FIRST_LAZER_VERSION
+                 ? new Vector2(x, y)
+                 : new Vector2((int)x, (int)y);
+ 
+-            double startTime = Parsing.ParseDouble(split[2]) + offset;
++            double startTime = Parsing.ParseDouble(span[fields[2]]) + offset;
+ 
+-            LegacyHitObjectType type = (LegacyHitObjectType)Parsing.ParseInt(split[3]);
++            LegacyHitObjectType type = (LegacyHitObjectType)Parsing.ParseInt(span[fields[3]]);
+ 
+             int comboOffset = (int)(type & LegacyHitObjectType.ComboOffset) >> 4;
+             type &= ~LegacyHitObjectType.ComboOffset;
+@@ -71,8 +78,8 @@ public override HitObject Parse(string text)
+             bool combo = type.HasFlag(LegacyHitObjectType.NewCombo);
+             type &= ~LegacyHitObjectType.NewCombo;
+ 
+-            var soundType = (LegacyHitSoundType)Parsing.ParseInt(split[4]);
+-            var bankInfo = new SampleBankInfo();
++            var soundType = (LegacyHitSoundType)Parsing.ParseInt(span[fields[4]]);
++            var bankInfo = new SampleBankInfo { EditorAutoBank = true };
+ 
+             ConvertHitObject? result = null;
+ 
+@@ -80,14 +87,17 @@ public override HitObject Parse(string text)
+             {
+                 result = createHitCircle(pos, combo, comboOffset);
+ 
+-                if (split.Length > 5)
+-                    readCustomSampleBanks(split[5], bankInfo);
++                if (fieldCount > 5)
++                    readCustomSampleBanks(span[fields[5]], ref bankInfo);
+             }
+             else if (type.HasFlag(LegacyHitObjectType.Slider))
+             {
++                if (fieldCount < 7)
++                    throw new InvalidDataException("Slider hit object line has fewer than 7 fields.");
++
+                 double? length = null;
+ 
+-                int repeatCount = Parsing.ParseInt(split[6]);
++                int repeatCount = Parsing.ParseInt(span[fields[6]]);
+ 
+                 if (repeatCount > 9000)
+                     throw new FormatException(@"Repeat count is way too high");
+@@ -95,149 +105,140 @@ public override HitObject Parse(string text)
+                 // osu-stable treated the first span of the slider as a repeat, but no repeats are happening
+                 repeatCount = Math.Max(0, repeatCount - 1);
+ 
+-                if (split.Length > 7)
++                if (fieldCount > 7)
+                 {
+-                    length = Math.Max(0, Parsing.ParseDouble(split[7], Parsing.MAX_COORDINATE_VALUE));
++                    length = Math.Max(0, Parsing.ParseDouble(span[fields[7]], Parsing.MAX_COORDINATE_VALUE));
+                     if (length == 0)
+                         length = null;
+                 }
+ 
+-                if (split.Length > 10)
+-                    readCustomSampleBanks(split[10], bankInfo, true);
++                if (fieldCount > 10)
++                    readCustomSampleBanks(span[fields[10]], ref bankInfo, true);
+ 
+                 // One node for each repeat + the start and end nodes
+                 int nodes = repeatCount + 2;
+ 
+-                // Populate node sample bank infos with the default hit object sample bank
+-                var nodeBankInfos = new List<SampleBankInfo>();
+-                for (int i = 0; i < nodes; i++)
+-                    nodeBankInfos.Add(bankInfo.Clone());
+-
+-                // Read any per-node sample banks
+-                if (split.Length > 9 && split[9].Length > 0)
+-                {
+-                    string[] sets = split[9].Split('|');
+-
+-                    for (int i = 0; i < nodes; i++)
+-                    {
+-                        if (i >= sets.Length)
+-                            break;
+-
+-                        SampleBankInfo info = nodeBankInfos[i];
+-                        readCustomSampleBanks(sets[i], info);
+-                    }
+-                }
++                ReadOnlySpan<char> sounds = fieldCount > 8 ? span[fields[8]] : default;
++                ReadOnlySpan<char> banks = fieldCount > 9 ? span[fields[9]] : default;
++                var soundRanges = sounds.Split('|');
++                var bankRanges = banks.Split('|');
++                var nodeSamples = new List<IList<HitSampleInfo>>(nodes);
+ 
+-                // Populate node sound types with the default hit object sound type
+-                var nodeSoundTypes = new List<LegacyHitSoundType>();
+                 for (int i = 0; i < nodes; i++)
+-                    nodeSoundTypes.Add(soundType);
+-
+-                // Read any per-node sound types
+-                if (split.Length > 8 && split[8].Length > 0)
+                 {
+-                    string[] adds = split[8].Split('|');
++                    var nodeBank = bankInfo;
++                    if (bankRanges.MoveNext())
++                        readCustomSampleBanks(banks[bankRanges.Current], ref nodeBank);
+ 
+-                    for (int i = 0; i < nodes; i++)
++                    var nodeSound = soundType;
++                    if (!sounds.IsEmpty && soundRanges.MoveNext())
+                     {
+-                        if (i >= adds.Length)
+-                            break;
+-
+-                        int.TryParse(adds[i], out int sound);
+-                        nodeSoundTypes[i] = (LegacyHitSoundType)sound;
++                        int.TryParse(sounds[soundRanges.Current], out int sound);
++                        nodeSound = (LegacyHitSoundType)sound;
+                     }
+-                }
+ 
+-                // Generate the final per-node samples
+-                var nodeSamples = new List<IList<HitSampleInfo>>(nodes);
+-                for (int i = 0; i < nodes; i++)
+-                    nodeSamples.Add(convertSoundType(nodeSoundTypes[i], nodeBankInfos[i]));
++                    nodeSamples.Add(convertSoundType(nodeSound, in nodeBank));
++                }
+ 
+-                result = createSlider(pos, combo, comboOffset, convertPathString(split[5], pos), length, repeatCount, nodeSamples);
++                result = createSlider(pos, combo, comboOffset, convertPathString(span[fields[5]], pos), length, repeatCount, nodeSamples);
+             }
+             else if (type.HasFlag(LegacyHitObjectType.Spinner))
+             {
+-                double duration = Math.Max(0, Parsing.ParseDouble(split[5]) + offset - startTime);
++                if (fieldCount < 6)
++                    throw new InvalidDataException("Spinner hit object line has fewer than 6 fields.");
++
++                double duration = Math.Max(0, Parsing.ParseDouble(span[fields[5]]) + offset - startTime);
+ 
+                 result = createSpinner(new Vector2(512, 384) / 2, combo, duration);
+ 
+-                if (split.Length > 6)
+-                    readCustomSampleBanks(split[6], bankInfo);
++                if (fieldCount > 6)
++                    readCustomSampleBanks(span[fields[6]], ref bankInfo);
+             }
+             else if (type.HasFlag(LegacyHitObjectType.Hold))
+             {
+                 // Note: Hold is generated by BMS converts
+ 
+-                double endTime = Math.Max(startTime, Parsing.ParseDouble(split[2]));
++                double endTime = Math.Max(startTime, Parsing.ParseDouble(span[fields[2]]));
+ 
+-                if (split.Length > 5 && !string.IsNullOrEmpty(split[5]))
++                if (fieldCount > 5)
+                 {
+-                    string[] ss = split[5].Split(':');
+-                    endTime = Math.Max(startTime, Parsing.ParseDouble(ss[0]));
+-                    readCustomSampleBanks(string.Join(':', ss.Skip(1)), bankInfo);
++                    ReadOnlySpan<char> holdField = span[fields[5]];
++
++                    if (!holdField.IsEmpty)
++                    {
++                        int colonIndex = holdField.IndexOf(':');
++                        ReadOnlySpan<char> endTimeSpan = colonIndex >= 0 ? holdField[..colonIndex] : holdField;
++                        endTime = Math.Max(startTime, Parsing.ParseDouble(endTimeSpan));
++
++                        if (colonIndex >= 0)
++                            readCustomSampleBanks(holdField[(colonIndex + 1)..], ref bankInfo);
++                    }
+                 }
+ 
+                 result = createHold(pos, endTime + offset - startTime);
+             }
+ 
+             if (result == null)
+-                throw new InvalidDataException($"Unknown hit object type: {split[3]}");
++                throw new InvalidDataException($"Unknown hit object type: {span[fields[3]].ToString()}");
+ 
+             result.StartTime = startTime;
+             result.LegacyType = type;
+ 
+             if (result.Samples.Count == 0)
+-                result.Samples = convertSoundType(soundType, bankInfo);
++                result.Samples = convertSoundType(soundType, in bankInfo);
+ 
+             firstObject = false;
+ 
+             return result;
+         }
+ 
+-        private void readCustomSampleBanks(string str, SampleBankInfo bankInfo, bool banksOnly = false)
++        private void readCustomSampleBanks(ReadOnlySpan<char> str, ref SampleBankInfo bankInfo, bool banksOnly = false)
+         {
+-            if (string.IsNullOrEmpty(str))
++            if (str.IsEmpty)
+                 return;
+ 
+-            string[] split = str.Split(':');
++            Span<Range> parts = stackalloc Range[6];
++            int partCount = str.Split(parts, ':');
++
++            if (partCount < 2)
++                throw new InvalidDataException("Custom sample bank specification has fewer than 2 fields.");
+ 
+-            var bank = (LegacySampleBank)Parsing.ParseInt(split[0]);
++            var bank = (LegacySampleBank)Parsing.ParseInt(str[parts[0]]);
+             if (!Enum.IsDefined(bank))
+                 bank = LegacySampleBank.Normal;
+ 
+-            var addBank = (LegacySampleBank)Parsing.ParseInt(split[1]);
++            var addBank = (LegacySampleBank)Parsing.ParseInt(str[parts[1]]);
+             if (!Enum.IsDefined(addBank))
+                 addBank = LegacySampleBank.Normal;
+ 
+-            string? stringBank = bank.ToString().ToLowerInvariant();
+-            string? stringAddBank = addBank.ToString().ToLowerInvariant();
+-
+-            if (stringBank == @"none")
+-                stringBank = null;
+-
+-            if (stringAddBank == @"none")
+-            {
+-                bankInfo.EditorAutoBank = true;
+-                stringAddBank = null;
+-            }
+-            else
+-                bankInfo.EditorAutoBank = false;
++            string? stringBank = sampleBankToString(bank);
++            string? stringAddBank = sampleBankToString(addBank);
+ 
++            bankInfo.EditorAutoBank = stringAddBank == null;
+             bankInfo.BankForNormal = stringBank;
+-            bankInfo.BankForAdditions = string.IsNullOrEmpty(stringAddBank) ? stringBank : stringAddBank;
++            bankInfo.BankForAdditions = stringAddBank ?? stringBank;
+ 
+             if (banksOnly) return;
+ 
+-            if (split.Length > 2)
+-                bankInfo.CustomSampleBank = Parsing.ParseInt(split[2]);
++            if (partCount > 2)
++                bankInfo.CustomSampleBank = Parsing.ParseInt(str[parts[2]]);
+ 
+-            if (split.Length > 3)
+-                bankInfo.Volume = Math.Max(0, Parsing.ParseInt(split[3]));
++            if (partCount > 3)
++                bankInfo.Volume = Math.Max(0, Parsing.ParseInt(str[parts[3]]));
+ 
+-            bankInfo.Filename = split.Length > 4 ? split[4] : null;
++            bankInfo.Filename = partCount > 4 ? str[parts[4]].ToString() : null;
+         }
+ 
+-        private PathType convertPathType(string input)
++        private static string? sampleBankToString(LegacySampleBank bank) => bank switch
++        {
++            LegacySampleBank.None => null,
++            LegacySampleBank.Normal => HitSampleInfo.BANK_NORMAL,
++            LegacySampleBank.Soft => HitSampleInfo.BANK_SOFT,
++            LegacySampleBank.Drum => HitSampleInfo.BANK_DRUM,
++            _ => bank.ToString().ToLowerInvariant(),
++        };
++
++        private PathType convertPathType(ReadOnlySpan<char> input)
+         {
+             switch (input[0])
+             {
+@@ -246,7 +247,7 @@ private PathType convertPathType(string input)
+                     return PathType.CATMULL;
+ 
+                 case 'B':
+-                    if (input.Length > 1 && int.TryParse(input.AsSpan(1), out int degree) && degree > 0)
++                    if (input.Length > 1 && int.TryParse(input[1..], out int degree) && degree > 0)
+                         return PathType.BSpline(degree);
+ 
+                     return PathType.BEZIER;
+@@ -280,40 +281,37 @@ private PathType convertPathType(string input)
+         /// <param name="pointString">The point string.</param>
+         /// <param name="offset">The positional offset to apply to the control points.</param>
+         /// <returns>All control points in the resultant path.</returns>
+-        private PathControlPoint[] convertPathString(string pointString, Vector2 offset)
++        private PathControlPoint[] convertPathString(ReadOnlySpan<char> pointString, Vector2 offset)
+         {
+-            // This code takes on the responsibility of handling explicit segments of the path ("X" & "Y" from above). Implicit segments are handled by calls to convertPoints().
+-            string[] pointStringSplit = pointString.Split('|');
+-
+-            var pointsBuffer = ArrayPool<Vector2>.Shared.Rent(pointStringSplit.Length);
+-            var segmentsBuffer = ArrayPool<(PathType Type, int StartIndex)>.Shared.Rent(pointStringSplit.Length);
+-            int currentPointsIndex = 0;
+-            int currentSegmentsIndex = 0;
++            int tokenCount = pointString.Count('|') + 1;
++            var pointsBuffer = ArrayPool<Vector2>.Shared.Rent(tokenCount);
++            var segmentsBuffer = ArrayPool<(PathType Type, int StartIndex)>.Shared.Rent(tokenCount);
++            int pointsCount = 0;
++            int segmentsCount = 0;
+ 
+             try
+             {
+-                foreach (string s in pointStringSplit)
++                foreach (var range in pointString.Split('|'))
+                 {
+-                    if (char.IsLetter(s[0]))
++                    ReadOnlySpan<char> token = pointString[range];
++
++                    if (char.IsLetter(token[0]))
+                     {
+-                        // The start of a new segment(indicated by having an alpha character at position 0).
+-                        var pathType = convertPathType(s);
+-                        segmentsBuffer[currentSegmentsIndex++] = (pathType, currentPointsIndex);
++                        var pathType = convertPathType(token);
++                        segmentsBuffer[segmentsCount++] = (pathType, pointsCount);
+ 
+                         // First segment is prepended by an extra zero point
+-                        if (currentPointsIndex == 0)
+-                            pointsBuffer[currentPointsIndex++] = Vector2.Zero;
++                        if (pointsCount == 0)
++                            pointsBuffer[pointsCount++] = Vector2.Zero;
+                     }
+                     else
+                     {
+-                        pointsBuffer[currentPointsIndex++] = readPoint(s, offset);
++                        pointsBuffer[pointsCount++] = readPoint(token, offset);
+                     }
+                 }
+ 
+-                int pointsCount = currentPointsIndex;
+-                int segmentsCount = currentSegmentsIndex;
+-                var controlPoints = new List<ArraySegment<PathControlPoint>>(pointsCount);
+-                var allPoints = new ArraySegment<Vector2>(pointsBuffer, 0, pointsCount);
++                scratchControlPoints.Clear();
++                scratchControlPoints.EnsureCapacity(pointsCount);
+ 
+                 for (int i = 0; i < segmentsCount; i++)
+                 {
+@@ -321,16 +319,16 @@ private PathControlPoint[] convertPathString(string pointString, Vector2 offset)
+                     {
+                         int startIndex = segmentsBuffer[i].StartIndex;
+                         int endIndex = segmentsBuffer[i + 1].StartIndex;
+-                        controlPoints.AddRange(convertPoints(segmentsBuffer[i].Type, allPoints.Slice(startIndex, endIndex - startIndex), pointsBuffer[endIndex]));
++                        appendConvertedPoints(segmentsBuffer[i].Type, pointsBuffer.AsSpan(startIndex, endIndex - startIndex), pointsBuffer[endIndex], scratchControlPoints);
+                     }
+                     else
+                     {
+                         int startIndex = segmentsBuffer[i].StartIndex;
+-                        controlPoints.AddRange(convertPoints(segmentsBuffer[i].Type, allPoints.Slice(startIndex), null));
++                        appendConvertedPoints(segmentsBuffer[i].Type, pointsBuffer.AsSpan(startIndex, pointsCount - startIndex), null, scratchControlPoints);
+                     }
+                 }
+ 
+-                return mergeControlPointsLists(controlPoints);
++                return scratchControlPoints.ToArray();
+             }
+             finally
+             {
+@@ -338,32 +336,28 @@ private PathControlPoint[] convertPathString(string pointString, Vector2 offset)
+                 ArrayPool<(PathType, int)>.Shared.Return(segmentsBuffer);
+             }
+ 
+-            Vector2 readPoint(string value, Vector2 startPos)
++            Vector2 readPoint(ReadOnlySpan<char> value, Vector2 startPos)
+             {
+-                string[] vertexSplit = value.Split(':');
++                int colon = value.IndexOf(':');
++                if (colon < 0)
++                    throw new InvalidDataException("Slider control point is missing ':' separator.");
++
++                ReadOnlySpan<char> xSpan = value[..colon];
++                ReadOnlySpan<char> rest = value[(colon + 1)..];
++                int nextColon = rest.IndexOf(':');
++                ReadOnlySpan<char> ySpan = nextColon >= 0 ? rest[..nextColon] : rest;
+ 
+                 Vector2 pos = formatVersion >= LegacyBeatmapEncoder.FIRST_LAZER_VERSION
+-                    ? new Vector2(Parsing.ParseFloat(vertexSplit[0], Parsing.MAX_COORDINATE_VALUE), Parsing.ParseFloat(vertexSplit[1], Parsing.MAX_COORDINATE_VALUE))
+-                    : new Vector2((int)Parsing.ParseFloat(vertexSplit[0], Parsing.MAX_COORDINATE_VALUE), (int)Parsing.ParseFloat(vertexSplit[1], Parsing.MAX_COORDINATE_VALUE));
++                    ? new Vector2(Parsing.ParseFloat(xSpan, Parsing.MAX_COORDINATE_VALUE), Parsing.ParseFloat(ySpan, Parsing.MAX_COORDINATE_VALUE))
++                    : new Vector2((int)Parsing.ParseFloat(xSpan, Parsing.MAX_COORDINATE_VALUE), (int)Parsing.ParseFloat(ySpan, Parsing.MAX_COORDINATE_VALUE));
+                 pos -= startPos;
+                 return pos;
+             }
+         }
+ 
+-        /// <summary>
+-        /// Converts a given point list into a set of path segments.
+-        /// </summary>
+-        /// <param name="type">The path type of the point list.</param>
+-        /// <param name="points">The point list.</param>
+-        /// <param name="endPoint">Any extra endpoint to consider as part of the points. This will NOT be returned.</param>
+-        /// <returns>The set of points contained by <paramref name="points"/> as one or more segments of the path.</returns>
+-        private IEnumerable<ArraySegment<PathControlPoint>> convertPoints(PathType type, ArraySegment<Vector2> points, Vector2? endPoint)
++        private void appendConvertedPoints(PathType type, ReadOnlySpan<Vector2> points, Vector2? endPoint, List<PathControlPoint> output)
+         {
+-            var vertices = new PathControlPoint[points.Count];
+-
+-            // Parse into control points.
+-            for (int i = 0; i < points.Count; i++)
+-                vertices[i] = new PathControlPoint { Position = points[i] };
++            int count = points.Length;
+ 
+             // Edge-case rules (to match stable).
+             if (type == PathType.PERFECT_CURVE)
+@@ -372,7 +366,7 @@ private IEnumerable<ArraySegment<PathControlPoint>> convertPoints(PathType type,
+ 
+                 if (formatVersion < LegacyBeatmapEncoder.FIRST_LAZER_VERSION)
+                 {
+-                    if (vertices.Length + endPointLength != 3)
++                    if (count + endPointLength != 3)
+                         type = PathType.BEZIER;
+                     else if (isLinear(points[0], points[1], endPoint ?? points[2]))
+                     {
+@@ -380,74 +374,52 @@ private IEnumerable<ArraySegment<PathControlPoint>> convertPoints(PathType type,
+                         type = PathType.LINEAR;
+                     }
+                 }
+-                else if (vertices.Length + endPointLength > 3)
++                else if (count + endPointLength > 3)
+                     // Lazer supports perfect curves with less than 3 points and colinear points
+                     type = PathType.BEZIER;
+             }
+ 
+-            // The first control point must have a definite type.
+-            vertices[0].Type = type;
+-
+-            // A path can have multiple implicit segments of the same type if there are two sequential control points with the same position.
+-            // To handle such cases, this code may return multiple path segments with the final control point in each segment having a non-null type.
+-            // For the point string X|1:1|2:2|2:2|3:3, this code returns the segments:
+-            // X: { (1,1), (2, 2) }
+-            // X: { (3, 3) }
+-            // Note: (2, 2) is not returned in the second segments, as it is implicit in the path.
+             int startIndex = 0;
+             int endIndex = 0;
+ 
+-            while (++endIndex < vertices.Length)
++            while (++endIndex < count)
+             {
+                 // Keep incrementing while an implicit segment doesn't need to be started.
+-                if (vertices[endIndex].Position != vertices[endIndex - 1].Position)
++                if (points[endIndex] != points[endIndex - 1])
+                     continue;
+ 
+                 // Legacy CATMULL sliders don't support multiple segments, so adjacent CATMULL segments should be treated as a single one.
+-                // Importantly, this is not applied to the first control point, which may duplicate the slider path's position
+-                // resulting in a duplicate (0,0) control point in the resultant list.
+                 if (type == PathType.CATMULL && endIndex > 1 && formatVersion < LegacyBeatmapEncoder.FIRST_LAZER_VERSION)
+                     continue;
+ 
+                 // The last control point of each segment is not allowed to start a new implicit segment.
+-                if (endIndex == vertices.Length - 1)
++                if (endIndex == count - 1)
+                     continue;
+ 
+-                // Force a type on the last point, and return the current control point set as a segment.
+-                vertices[endIndex - 1].Type = type;
+-                yield return new ArraySegment<PathControlPoint>(vertices, startIndex, endIndex - startIndex);
++                for (int i = startIndex; i < endIndex; i++)
++                {
++                    PathType? pt = (i == 0 || i == endIndex - 1) ? type : null;
++                    output.Add(new PathControlPoint(points[i], pt));
++                }
+ 
+-                // Skip the current control point - as it's the same as the one that's just been returned.
++                // Skip the current control point - as it's the same as the one that's just been added.
+                 startIndex = endIndex + 1;
+             }
+ 
+             if (startIndex < endIndex)
+-                yield return new ArraySegment<PathControlPoint>(vertices, startIndex, endIndex - startIndex);
++            {
++                for (int i = startIndex; i < endIndex; i++)
++                {
++                    PathType? pt = i == 0 ? type : null;
++                    output.Add(new PathControlPoint(points[i], pt));
++                }
++            }
+ 
+             static bool isLinear(Vector2 p0, Vector2 p1, Vector2 p2)
+                 => Precision.AlmostEquals(0, (p1.Y - p0.Y) * (p2.X - p0.X)
+                                              - (p1.X - p0.X) * (p2.Y - p0.Y));
+         }
+ 
+-        private PathControlPoint[] mergeControlPointsLists(List<ArraySegment<PathControlPoint>> controlPointList)
+-        {
+-            int totalCount = 0;
+-
+-            foreach (var arr in controlPointList)
+-                totalCount += arr.Count;
+-
+-            var mergedArray = new PathControlPoint[totalCount];
+-            int copyIndex = 0;
+-
+-            foreach (var arr in controlPointList)
+-            {
+-                arr.AsSpan().CopyTo(mergedArray.AsSpan(copyIndex));
+-                copyIndex += arr.Count;
+-            }
+-
+-            return mergedArray;
+-        }
+-
+         /// <summary>
+         /// Creates a legacy Hit-type hit object.
+         /// </summary>
+@@ -491,7 +463,7 @@ private ConvertHitObject createSlider(Vector2 position, bool newCombo, int combo
+             // and *will* fail conversion mapping tests, but again, this is supposed to be a least-worst measure to prevent exploits.
+             // it is also applied centrally to all rulesets rather than in specific ruleset converters because this failure scenario
+             // translates across rulesets (osu! and catch are both affected).
+-            if (Precision.AlmostEquals(path.Distance, 0))
++            if (repeatCount > 0 && Precision.AlmostEquals(path.Distance, 0))
+             {
+                 repeatCount = 0;
+                 nodeSamples = [nodeSamples[0], nodeSamples[^1]];
+@@ -540,9 +512,14 @@ private ConvertHitObject createHold(Vector2 position, double duration)
+             };
+         }
+ 
+-        private List<HitSampleInfo> convertSoundType(LegacyHitSoundType type, SampleBankInfo bankInfo)
++        private List<HitSampleInfo> convertSoundType(LegacyHitSoundType type, in SampleBankInfo bankInfo)
+         {
+-            var soundTypes = new List<HitSampleInfo>();
++            int capacity = 1
++                           + (type.HasFlag(LegacyHitSoundType.Finish) ? 1 : 0)
++                           + (type.HasFlag(LegacyHitSoundType.Whistle) ? 1 : 0)
++                           + (type.HasFlag(LegacyHitSoundType.Clap) ? 1 : 0);
++
++            var soundTypes = new List<HitSampleInfo>(capacity);
+ 
+             if (string.IsNullOrEmpty(bankInfo.Filename))
+             {
+@@ -568,7 +545,7 @@ private List<HitSampleInfo> convertSoundType(LegacyHitSoundType type, SampleBank
+             return soundTypes;
+         }
+ 
+-        private class SampleBankInfo
++        private struct SampleBankInfo
+         {
+             /// <summary>
+             /// An optional overriding filename which causes all bank/sample specifications to be ignored.
+@@ -603,9 +580,7 @@ private class SampleBankInfo
+             /// <summary>
+             /// Whether the bank for additions should be inherited from the normal sample in edit.
+             /// </summary>
+-            public bool EditorAutoBank = true;
+-
+-            public SampleBankInfo Clone() => (SampleBankInfo)MemberwiseClone();
++            public bool EditorAutoBank;
+         }
+ 
+         public class LegacyHitSampleInfo : HitSampleInfo, IEquatable<LegacyHitSampleInfo>
+diff --git a/osu.Game/Rulesets/Objects/SliderPath.cs b/osu.Game/Rulesets/Objects/SliderPath.cs
+index ab6a37d502..7c6f37f200 100644
+--- a/osu.Game/Rulesets/Objects/SliderPath.cs
++++ b/osu.Game/Rulesets/Objects/SliderPath.cs
+@@ -2,6 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Buffers;
+ using System.Collections.Generic;
+ using System.Collections.Specialized;
+ using System.Diagnostics;
+@@ -60,6 +61,10 @@ public class SliderPath
+ 
+         private readonly List<int> segmentEnds = new List<int>();
+         private double[] segmentEndDistances = Array.Empty<double>();
++        private bool hasCatmull;
++
++        [ThreadStatic]
++        private static List<Vector2>? subPathScratch;
+ 
+         /// <summary>
+         /// Creates a new <see cref="SliderPath"/>.
+@@ -267,6 +272,52 @@ public IEnumerable<double> GetSegmentEnds()
+             return segmentEndDistances.Select(d => d / Distance);
+         }
+ 
++        /// <summary>
++        /// Copies control points and expected distance from <paramref name="other"/>, reusing its tessellated path cache when compatible.
++        /// </summary>
++        public void CopyFrom(SliderPath other)
++        {
++            ControlPoints.Clear();
++
++            int count = other.ControlPoints.Count;
++
++            if (count > 0)
++            {
++                var cloned = new PathControlPoint[count];
++                for (int i = 0; i < count; i++)
++                {
++                    var c = other.ControlPoints[i];
++                    cloned[i] = new PathControlPoint(c.Position, c.Type);
++                }
++
++                ControlPoints.AddRange(cloned);
++            }
++
++            ExpectedDistance.Value = other.ExpectedDistance.Value;
++
++            if (other.pathCache.IsValid && (optimiseCatmull == other.optimiseCatmull || !other.hasCatmull))
++            {
++                calculatedPath.Clear();
++                calculatedPath.AddRange(other.calculatedPath);
++
++                cumulativeLength.Clear();
++                cumulativeLength.AddRange(other.cumulativeLength);
++
++                segmentEnds.Clear();
++                segmentEnds.AddRange(other.segmentEnds);
++
++                segmentEndDistances = other.segmentEndDistances.Length == 0
++                    ? Array.Empty<double>()
++                    : (double[])other.segmentEndDistances.Clone();
++
++                optimisedLength = other.optimisedLength;
++                calculatedLength = other.calculatedLength;
++                hasCatmull = other.hasCatmull;
++
++                pathCache.Validate();
++            }
++        }
++
+         private void invalidate()
+         {
+             pathCache.Invalidate();
+@@ -289,56 +340,67 @@ private void calculatePath()
+             calculatedPath.Clear();
+             segmentEnds.Clear();
+             optimisedLength = 0;
++            hasCatmull = false;
+ 
+-            if (ControlPoints.Count == 0)
++            int controlPointCount = ControlPoints.Count;
++            if (controlPointCount == 0)
+                 return;
+ 
+-            Vector2[] vertices = new Vector2[ControlPoints.Count];
+-            for (int i = 0; i < ControlPoints.Count; i++)
+-                vertices[i] = ControlPoints[i].Position;
+-
+-            int start = 0;
++            Vector2[]? rentedVertices = controlPointCount > 64 ? ArrayPool<Vector2>.Shared.Rent(controlPointCount) : null;
++            Span<Vector2> vertices = rentedVertices != null ? rentedVertices.AsSpan(0, controlPointCount) : stackalloc Vector2[controlPointCount];
+ 
+-            for (int i = 0; i < ControlPoints.Count; i++)
++            try
+             {
+-                if (ControlPoints[i].Type == null && i < ControlPoints.Count - 1)
+-                    continue;
++                for (int i = 0; i < controlPointCount; i++)
++                    vertices[i] = ControlPoints[i].Position;
+ 
+-                // The current vertex ends the segment
+-                var segmentVertices = vertices.AsSpan().Slice(start, i - start + 1);
+-                var segmentType = ControlPoints[start].Type ?? PathType.LINEAR;
++                int start = 0;
+ 
+-                // No need to calculate path when there is only 1 vertex
+-                if (segmentVertices.Length == 1)
+-                    calculatedPath.Add(segmentVertices[0]);
+-                else if (segmentVertices.Length > 1)
++                for (int i = 0; i < controlPointCount; i++)
+                 {
+-                    List<Vector2> subPath = calculateSubPath(segmentVertices, segmentType);
++                    if (ControlPoints[i].Type == null && i < controlPointCount - 1)
++                        continue;
+ 
+-                    // Skip the first vertex if it is the same as the last vertex from the previous segment
+-                    bool skipFirst = calculatedPath.Count > 0 && subPath.Count > 0 && calculatedPath.Last() == subPath[0];
++                    // The current vertex ends the segment
++                    var segmentVertices = vertices.Slice(start, i - start + 1);
++                    var segmentType = ControlPoints[start].Type ?? PathType.LINEAR;
+ 
+-                    for (int j = skipFirst ? 1 : 0; j < subPath.Count; j++)
+-                        calculatedPath.Add(subPath[j]);
+-                }
++                    // No need to calculate path when there is only 1 vertex
++                    if (segmentVertices.Length == 1)
++                        calculatedPath.Add(segmentVertices[0]);
++                    else if (segmentVertices.Length > 1)
++                        appendSubPath(segmentVertices, segmentType);
+ 
+-                if (i > 0)
+-                {
+-                    // Remember the index of the segment end
+-                    segmentEnds.Add(calculatedPath.Count - 1);
+-                }
++                    if (i > 0)
++                    {
++                        // Remember the index of the segment end
++                        segmentEnds.Add(calculatedPath.Count - 1);
++                    }
+ 
+-                // Start the new segment at the current vertex
+-                start = i;
++                    // Start the new segment at the current vertex
++                    start = i;
++                }
++            }
++            finally
++            {
++                if (rentedVertices != null)
++                    ArrayPool<Vector2>.Shared.Return(rentedVertices);
+             }
+         }
+ 
+-        private List<Vector2> calculateSubPath(ReadOnlySpan<Vector2> subControlPoints, PathType type)
++        private void appendSubPath(ReadOnlySpan<Vector2> subControlPoints, PathType type)
+         {
+             switch (type.Type)
+             {
+                 case SplineType.Linear:
+-                    return PathApproximator.LinearToPiecewiseLinear(subControlPoints);
++                {
++                    bool skipFirst = calculatedPath.Count > 0 && calculatedPath[^1] == subControlPoints[0];
++
++                    for (int i = skipFirst ? 1 : 0; i < subControlPoints.Length; i++)
++                        calculatedPath.Add(subControlPoints[i]);
++
++                    return;
++                }
+ 
+                 case SplineType.PerfectCurve:
+                 {
+@@ -359,21 +421,33 @@ private List<Vector2> calculateSubPath(ReadOnlySpan<Vector2> subControlPoints, P
+                     if (subPoints >= 1000)
+                         break;
+ 
+-                    List<Vector2> subPath = PathApproximator.CircularArcToPiecewiseLinear(subControlPoints);
++                    calculatedPath.EnsureCapacity(calculatedPath.Count + subPoints);
+ 
+-                    // If for some reason a circular arc could not be fit to the 3 given points, fall back to a numerically stable bezier approximation.
+-                    if (subPath.Count == 0)
+-                        break;
++                    for (int i = 0; i < subPoints; ++i)
++                    {
++                        double fract = (double)i / (subPoints - 1);
++                        double theta = circularArcProperties.ThetaStart + circularArcProperties.Direction * fract * circularArcProperties.ThetaRange;
++                        Vector2 pt = circularArcProperties.Centre + new Vector2((float)Math.Cos(theta), (float)Math.Sin(theta)) * circularArcProperties.Radius;
++
++                        if (i == 0 && calculatedPath.Count > 0 && calculatedPath[^1] == pt)
++                            continue;
++
++                        calculatedPath.Add(pt);
++                    }
+ 
+-                    return subPath;
++                    return;
+                 }
+ 
+                 case SplineType.Catmull:
+                 {
++                    hasCatmull = true;
+                     List<Vector2> subPath = PathApproximator.CatmullToPiecewiseLinear(subControlPoints);
+ 
+                     if (!OptimiseCatmull)
+-                        return subPath;
++                    {
++                        appendListDeduplicated(subPath);
++                        return;
++                    }
+ 
+                     // At draw time, osu!stable optimises paths by only keeping piecewise segments that are 6px apart.
+                     // For the most part we don't care about this optimisation, and its additional heuristics are hard to reproduce in every implementation.
+@@ -382,7 +456,8 @@ private List<Vector2> calculateSubPath(ReadOnlySpan<Vector2> subControlPoints, P
+                     // so we'll apply a very basic form of the optimisation here and return a length representing the optimised portion.
+                     // The returned length is important so that the optimisation doesn't cause the path to get extended to match the value of ExpectedDistance.
+ 
+-                    List<Vector2> optimisedPath = new List<Vector2>(subPath.Count);
++                    List<Vector2> scratch = subPathScratch ??= new List<Vector2>();
++                    scratch.Clear();
+ 
+                     Vector2? lastStart = null;
+                     double lengthRemovedSinceStart = 0;
+@@ -391,7 +466,7 @@ private List<Vector2> calculateSubPath(ReadOnlySpan<Vector2> subControlPoints, P
+                     {
+                         if (lastStart == null)
+                         {
+-                            optimisedPath.Add(subPath[i]);
++                            scratch.Add(subPath[i]);
+                             lastStart = subPath[i];
+                             continue;
+                         }
+@@ -408,7 +483,7 @@ private List<Vector2> calculateSubPath(ReadOnlySpan<Vector2> subControlPoints, P
+                         // Either 6px from the start, the last vertex at every knot, or the end of the path.
+                         if (distFromStart > 6 || (i + 1) % catmull_segment_length == 0 || i == subPath.Count - 1)
+                         {
+-                            optimisedPath.Add(subPath[i]);
++                            scratch.Add(subPath[i]);
+                             optimisedLength += lengthRemovedSinceStart - distFromStart;
+ 
+                             lastStart = null;
+@@ -416,11 +491,28 @@ private List<Vector2> calculateSubPath(ReadOnlySpan<Vector2> subControlPoints, P
+                         }
+                     }
+ 
+-                    return optimisedPath;
++                    appendListDeduplicated(scratch);
++                    scratch.Clear();
++                    return;
+                 }
+             }
+ 
+-            return PathApproximator.BSplineToPiecewiseLinear(subControlPoints, type.Degree ?? subControlPoints.Length);
++            List<Vector2> bSplineScratch = subPathScratch ??= new List<Vector2>();
++            bSplineScratch.Clear();
++            PathApproximator.BSplineToPiecewiseLinear(subControlPoints, type.Degree ?? subControlPoints.Length, bSplineScratch);
++            appendListDeduplicated(bSplineScratch);
++            bSplineScratch.Clear();
++        }
++
++        private void appendListDeduplicated(List<Vector2> subPath)
++        {
++            if (subPath.Count == 0)
++                return;
++
++            bool skipFirst = calculatedPath.Count > 0 && calculatedPath[^1] == subPath[0];
++
++            for (int j = skipFirst ? 1 : 0; j < subPath.Count; j++)
++                calculatedPath.Add(subPath[j]);
+         }
+ 
+         private void calculateLength()
+@@ -437,7 +529,7 @@ private void calculateLength()
+             }
+ 
+             // Store the distances of the segment ends now, because after shortening the indices may be out of range
+-            segmentEndDistances = new double[segmentEnds.Count];
++            segmentEndDistances = segmentEnds.Count == 0 ? Array.Empty<double>() : new double[segmentEnds.Count];
+ 
+             for (int i = 0; i < segmentEnds.Count; i++)
+             {
+diff --git a/osu.Game/Rulesets/Scoring/ScoreProcessor.cs b/osu.Game/Rulesets/Scoring/ScoreProcessor.cs
+index 0dbb5b2000..9641e30e85 100644
+--- a/osu.Game/Rulesets/Scoring/ScoreProcessor.cs
++++ b/osu.Game/Rulesets/Scoring/ScoreProcessor.cs
+@@ -191,6 +191,17 @@ public Dictionary<HitResult, int> MaximumStatistics
+             }
+         }
+ 
++        internal IReadOnlyDictionary<HitResult, int> MaximumStatisticsReadOnly
++        {
++            get
++            {
++                if (!beatmapApplied)
++                    throw new InvalidOperationException($"Cannot access maximum statistics before calling {nameof(ApplyBeatmap)}.");
++
++                return MaximumResultCounts;
++            }
++        }
++
+         public IReadOnlyDictionary<HitResult, int> Statistics => ScoreResultCounts;
+ 
+         private bool beatmapApplied;
+diff --git a/osu.Game/Scoring/Legacy/ScoreInfoExtensions.cs b/osu.Game/Scoring/Legacy/ScoreInfoExtensions.cs
+index bdc9964828..7028fb37cd 100644
+--- a/osu.Game/Scoring/Legacy/ScoreInfoExtensions.cs
++++ b/osu.Game/Scoring/Legacy/ScoreInfoExtensions.cs
+@@ -3,7 +3,6 @@
+ 
+ using System;
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Game.Online.Rooms;
+ using osu.Game.Rulesets.Scoring;
+ 
+@@ -12,25 +11,41 @@ namespace osu.Game.Scoring.Legacy
+     public static class ScoreInfoExtensions
+     {
+         public static long GetDisplayScore(this ScoreProcessor scoreProcessor, ScoringMode mode)
+-            => getDisplayScore(scoreProcessor.Ruleset.RulesetInfo.OnlineID, scoreProcessor.TotalScore.Value, mode, scoreProcessor.MaximumStatistics);
++        {
++            long totalScore = scoreProcessor.TotalScore.Value;
++
++            if (mode == ScoringMode.Standardised)
++                return totalScore;
++
++            return getClassicScore(scoreProcessor.Ruleset.RulesetInfo.OnlineID, totalScore, scoreProcessor.MaximumStatisticsReadOnly);
++        }
+ 
+         public static long GetDisplayScore(this IScoreInfo scoreInfo, ScoringMode mode)
+-            => getDisplayScore(scoreInfo.Ruleset.OnlineID, scoreInfo.TotalScore, mode, scoreInfo.MaximumStatistics);
++        {
++            if (mode == ScoringMode.Standardised)
++                return scoreInfo.TotalScore;
++
++            return getClassicScore(scoreInfo.Ruleset.OnlineID, scoreInfo.TotalScore, scoreInfo.MaximumStatistics);
++        }
+ 
+         // TODO: implement `IScoreInfo` on `MultiplayerScore` and remove this overload
+         public static long GetDisplayScore(this MultiplayerScore multiplayerScore, ScoringMode mode)
+-            => getDisplayScore(multiplayerScore.RulesetId, multiplayerScore.TotalScore, mode, multiplayerScore.MaximumStatistics);
+-
+-        private static long getDisplayScore(int rulesetId, long score, ScoringMode mode, IReadOnlyDictionary<HitResult, int> maximumStatistics)
+         {
+             if (mode == ScoringMode.Standardised)
+-                return score;
++                return multiplayerScore.TotalScore;
++
++            return getClassicScore(multiplayerScore.RulesetId, multiplayerScore.TotalScore, multiplayerScore.MaximumStatistics);
++        }
+ 
+-            int maxBasicJudgements = maximumStatistics
+-                                     .Where(k => k.Key.IsBasic())
+-                                     .Select(k => k.Value)
+-                                     .DefaultIfEmpty(0)
+-                                     .Sum();
++        private static long getClassicScore(int rulesetId, long score, IReadOnlyDictionary<HitResult, int> maximumStatistics)
++        {
++            int maxBasicJudgements = 0;
++
++            foreach (var kvp in maximumStatistics)
++            {
++                if (kvp.Key.IsBasic())
++                    maxBasicJudgements += kvp.Value;
++            }
+ 
+             return convertStandardisedToClassic(rulesetId, score, maxBasicJudgements);
+         }
