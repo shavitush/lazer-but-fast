@@ -1,0 +1,2304 @@
+From 09b6c503bcc5e0b096442a4575e34b3d2dc06c73 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:08:06 +0200
+Subject: [PATCH] GPU Metal: shadow state, reduce ARC/autorelease overhead, and
+ acquired drawable size fix
+
+---
+ src/gpu/metal/SDL_gpu_metal.m | 1507 +++++++++++++++++++++------------
+ 1 file changed, 985 insertions(+), 522 deletions(-)
+
+diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
+index 0932934..07f9fb1 100644
+--- a/src/gpu/metal/SDL_gpu_metal.m
++++ b/src/gpu/metal/SDL_gpu_metal.m
+@@ -42,25 +42,94 @@
+ #define WINDOW_PROPERTY_DATA           "SDL.internal.gpu.metal.data"
+ #define SDL_GPU_SHADERSTAGE_COMPUTE    2
+ 
+-#define TRACK_RESOURCE(resource, type, array, count, capacity)   \
+-    do {                                                         \
+-        Uint32 i;                                                \
+-                                                                 \
+-        for (i = 0; i < commandBuffer->count; i += 1) {          \
+-            if (commandBuffer->array[i] == (resource)) {         \
+-                return;                                          \
+-            }                                                    \
+-        }                                                        \
+-                                                                 \
+-        if (commandBuffer->count == commandBuffer->capacity) {   \
+-            commandBuffer->capacity += 1;                        \
+-            commandBuffer->array = SDL_realloc(                  \
+-                commandBuffer->array,                            \
+-                commandBuffer->capacity * sizeof(type));         \
+-        }                                                        \
+-        commandBuffer->array[commandBuffer->count] = (resource); \
+-        commandBuffer->count += 1;                               \
+-        SDL_AtomicIncRef(&(resource)->referenceCount);           \
++typedef struct MetalPointerSet
++{
++    void **entries;
++    Uint32 capacity;
++    Uint32 count;
++} MetalPointerSet;
++
++static inline Uint32 METAL_INTERNAL_HashPointer(const void *ptr)
++{
++    Uint64 x = (Uint64)(uintptr_t)ptr;
++    x ^= x >> 33;
++    x *= 0xff51afd7ed558ccdULL;
++    x ^= x >> 33;
++    x *= 0xc4ceb9fe1a85ec53ULL;
++    x ^= x >> 33;
++    return (Uint32)x;
++}
++
++static int METAL_INTERNAL_PointerSetInsert(MetalPointerSet *set, void *ptr)
++{
++    if (set->capacity == 0 || (set->count + 1) * 2 > set->capacity) {
++        Uint32 newCapacity = set->capacity ? set->capacity * 2 : 16;
++        void **newEntries = (void **)SDL_calloc(newCapacity, sizeof(void *));
++        if (newEntries == NULL) {
++            return -1;
++        }
++        if (set->entries != NULL) {
++            Uint32 newMask = newCapacity - 1;
++            for (Uint32 i = 0; i < set->capacity; i += 1) {
++                void *existing = set->entries[i];
++                if (existing != NULL) {
++                    Uint32 idx = METAL_INTERNAL_HashPointer(existing) & newMask;
++                    while (newEntries[idx] != NULL) {
++                        idx = (idx + 1) & newMask;
++                    }
++                    newEntries[idx] = existing;
++                }
++            }
++            SDL_free(set->entries);
++        }
++        set->entries = newEntries;
++        set->capacity = newCapacity;
++    }
++
++    Uint32 mask = set->capacity - 1;
++    Uint32 idx = METAL_INTERNAL_HashPointer(ptr) & mask;
++    while (set->entries[idx] != NULL) {
++        if (set->entries[idx] == ptr) {
++            return 0;
++        }
++        idx = (idx + 1) & mask;
++    }
++    set->entries[idx] = ptr;
++    set->count += 1;
++    return 1;
++}
++
++static void METAL_INTERNAL_PointerSetReset(MetalPointerSet *set)
++{
++    if (set->count > 0 && set->entries != NULL) {
++        SDL_memset(set->entries, 0, set->capacity * sizeof(void *));
++        set->count = 0;
++    }
++}
++
++#define TRACK_RESOURCE(resource, type, array, set, count, cap)                  \
++    do {                                                                        \
++        int insertResult = METAL_INTERNAL_PointerSetInsert(&commandBuffer->set, (resource)); \
++        if (insertResult == 0) {                                                \
++            return;                                                             \
++        }                                                                       \
++        if (insertResult < 0) {                                                 \
++            for (Uint32 i = 0; i < commandBuffer->count; i += 1) {              \
++                if (commandBuffer->array[i] == (resource)) {                    \
++                    return;                                                     \
++                }                                                               \
++            }                                                                   \
++        }                                                                       \
++                                                                                \
++        if (commandBuffer->count == commandBuffer->cap) {                       \
++            commandBuffer->cap = commandBuffer->cap ? commandBuffer->cap * 2 : 16; \
++            commandBuffer->array = SDL_realloc(                                 \
++                commandBuffer->array,                                           \
++                commandBuffer->cap * sizeof(type));                             \
++        }                                                                       \
++        commandBuffer->array[commandBuffer->count] = (resource);                \
++        commandBuffer->count += 1;                                              \
++        SDL_AtomicIncRef(&(resource)->referenceCount);                          \
+     } while (0)
+ 
+ #define SET_ERROR_AND_RETURN(fmt, msg, ret)               \
+@@ -494,6 +563,7 @@ typedef struct MetalGraphicsPipeline
+ {
+     GraphicsPipelineCommonHeader header;
+ 
++    Uint64 pipelineId;
+     id<MTLRenderPipelineState> handle;
+ 
+     SDL_GPURasterizerState rasterizerState;
+@@ -506,6 +576,7 @@ typedef struct MetalComputePipeline
+ {
+     ComputePipelineCommonHeader header;
+ 
++    Uint64 pipelineId;
+     id<MTLComputePipelineState> handle;
+     Uint32 threadcountX;
+     Uint32 threadcountY;
+@@ -515,6 +586,8 @@ typedef struct MetalComputePipeline
+ typedef struct MetalBuffer
+ {
+     id<MTLBuffer> handle;
++    void *mappedPtr;
++    bool isManaged;
+     SDL_AtomicInt referenceCount;
+ } MetalBuffer;
+ 
+@@ -535,6 +608,7 @@ typedef struct MetalBufferContainer
+ typedef struct MetalUniformBuffer
+ {
+     id<MTLBuffer> handle;
++    Uint8 *mappedPtr;
+     Uint32 writeOffset;
+     Uint32 drawOffset;
+ } MetalUniformBuffer;
+@@ -555,60 +629,96 @@ typedef struct MetalCommandBuffer
+     // Render Pass
+     id<MTLRenderCommandEncoder> renderEncoder;
+     MetalGraphicsPipeline *graphics_pipeline;
++    Uint64 boundGraphicsPipelineId;
++    GraphicsPipelineCommonHeader prevGraphicsHeader;
+     MetalBuffer *indexBuffer;
+     Uint32 indexBufferOffset;
+     SDL_GPUIndexElementSize index_element_size;
+ 
++    // Shadowed dynamic and pipeline state
++    bool hasViewport;
++    SDL_GPUViewport currentViewport;
++    bool hasScissor;
++    SDL_Rect currentScissor;
++    bool hasBlendConstants;
++    SDL_FColor currentBlendConstants;
++    bool hasStencilReference;
++    Uint8 currentStencilReference;
++    bool hasRasterizerState;
++    SDL_GPURasterizerState currentRasterizerState;
++    id<MTLDepthStencilState> currentDepthStencilState;
++
+     // Copy Pass
+     id<MTLBlitCommandEncoder> blitEncoder;
++    bool inCopyPass;
+ 
+     // Compute Pass
+     id<MTLComputeCommandEncoder> computeEncoder;
+     MetalComputePipeline *compute_pipeline;
++    Uint64 boundComputePipelineId;
++    ComputePipelineCommonHeader prevComputeHeader;
+ 
+     // Resource slot state
+     bool needVertexBufferBind;
+-    bool needVertexSamplerBind;
++    bool needVertexSamplerStateBind;
++    bool needVertexTextureBind;
+     bool needVertexReadOnlyStorageTextureBind;
+     bool needVertexReadOnlyStorageBufferBind;
+     bool needVertexUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
+ 
+-    bool needFragmentSamplerBind;
++    bool needFragmentSamplerStateBind;
++    bool needFragmentTextureBind;
+     bool needFragmentReadOnlyStorageTextureBind;
+     bool needFragmentReadOnlyStorageBufferBind;
+     bool needFragmentUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
+ 
+-    bool needComputeSamplerBind;
++    bool needComputeSamplerStateBind;
++    bool needComputeTextureBind;
+     bool needComputeReadOnlyStorageTextureBind;
+     bool needComputeReadOnlyStorageBufferBind;
+     bool needComputeUniformBufferBind[MAX_UNIFORM_BUFFERS_PER_STAGE];
+ 
+-    id<MTLBuffer> vertexBuffers[MAX_VERTEX_BUFFERS];
+-    Uint32 vertexBufferOffsets[MAX_VERTEX_BUFFERS];
++    Uint32 boundVertexSamplerCount;
++    Uint32 boundVertexTextureCount;
++    Uint32 boundFragmentSamplerCount;
++    Uint32 boundFragmentTextureCount;
++    Uint32 boundComputeSamplerCount;
++    Uint32 boundComputeTextureCount;
++
++    __unsafe_unretained id<MTLBuffer> boundVertexBuffers[MAX_VERTEX_BUFFERS];
++    MetalUniformBuffer *boundVertexUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
++    Uint32 boundVertexUniformOffsets[MAX_UNIFORM_BUFFERS_PER_STAGE];
++    MetalUniformBuffer *boundFragmentUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
++    Uint32 boundFragmentUniformOffsets[MAX_UNIFORM_BUFFERS_PER_STAGE];
++    MetalUniformBuffer *boundComputeUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
++    Uint32 boundComputeUniformOffsets[MAX_UNIFORM_BUFFERS_PER_STAGE];
++
++    __unsafe_unretained id<MTLBuffer> vertexBuffers[MAX_VERTEX_BUFFERS];
++    NSUInteger vertexBufferOffsets[MAX_VERTEX_BUFFERS];
+     Uint32 vertexBufferCount;
+ 
+     id<MTLSamplerState> vertexSamplers[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+-    id<MTLTexture> vertexTextures[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+-    id<MTLTexture> vertexReadOnlyStorageTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
+-    id<MTLBuffer> vertexReadOnlyStorageBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
++    __unsafe_unretained id<MTLTexture> vertexTextures[MAX_TEXTURE_SAMPLERS_PER_STAGE];
++    __unsafe_unretained id<MTLTexture> vertexReadOnlyStorageTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
++    __unsafe_unretained id<MTLBuffer> vertexReadOnlyStorageBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
+     id<MTLTexture> vertexReadWriteStorageTextures[MAX_STORAGE_WRITE_TEXTURES];
+-    id<MTLBuffer> vertexReadWriteStorageBuffers[MAX_STORAGE_WRITE_BUFFERS];
++    __unsafe_unretained id<MTLBuffer> vertexReadWriteStorageBuffers[MAX_STORAGE_WRITE_BUFFERS];
+     MetalUniformBuffer *vertexUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
+ 
+     id<MTLSamplerState> fragmentSamplers[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+-    id<MTLTexture> fragmentTextures[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+-    id<MTLTexture> fragmentReadOnlyStorageTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
+-    id<MTLBuffer> fragmentReadOnlyStorageBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
++    __unsafe_unretained id<MTLTexture> fragmentTextures[MAX_TEXTURE_SAMPLERS_PER_STAGE];
++    __unsafe_unretained id<MTLTexture> fragmentReadOnlyStorageTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
++    __unsafe_unretained id<MTLBuffer> fragmentReadOnlyStorageBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
+     id<MTLTexture> fragmentReadWriteStorageTextures[MAX_STORAGE_WRITE_TEXTURES];
+-    id<MTLBuffer> fragmentReadWriteStorageBuffers[MAX_STORAGE_WRITE_BUFFERS];
++    __unsafe_unretained id<MTLBuffer> fragmentReadWriteStorageBuffers[MAX_STORAGE_WRITE_BUFFERS];
+     MetalUniformBuffer *fragmentUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
+ 
+-    id<MTLTexture> computeSamplerTextures[MAX_TEXTURE_SAMPLERS_PER_STAGE];
++    __unsafe_unretained id<MTLTexture> computeSamplerTextures[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+     id<MTLSamplerState> computeSamplers[MAX_TEXTURE_SAMPLERS_PER_STAGE];
+-    id<MTLTexture> computeReadOnlyTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
+-    id<MTLBuffer> computeReadOnlyBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
++    __unsafe_unretained id<MTLTexture> computeReadOnlyTextures[MAX_STORAGE_TEXTURES_PER_STAGE];
++    __unsafe_unretained id<MTLBuffer> computeReadOnlyBuffers[MAX_STORAGE_BUFFERS_PER_STAGE];
+     id<MTLTexture> computeReadWriteTextures[MAX_STORAGE_WRITE_TEXTURES];
+-    id<MTLBuffer> computeReadWriteBuffers[MAX_STORAGE_WRITE_BUFFERS];
++    __unsafe_unretained id<MTLBuffer> computeReadWriteBuffers[MAX_STORAGE_WRITE_BUFFERS];
+     MetalUniformBuffer *computeUniformBuffers[MAX_UNIFORM_BUFFERS_PER_STAGE];
+ 
+     MetalUniformBuffer **usedUniformBuffers;
+@@ -622,10 +732,12 @@ typedef struct MetalCommandBuffer
+     MetalBuffer **usedBuffers;
+     Uint32 usedBufferCount;
+     Uint32 usedBufferCapacity;
++    MetalPointerSet usedBufferSet;
+ 
+     MetalTexture **usedTextures;
+     Uint32 usedTextureCount;
+     Uint32 usedTextureCapacity;
++    MetalPointerSet usedTextureSet;
+ 
+     // Timestamps
+ 
+@@ -657,8 +769,10 @@ struct MetalRenderer
+     id<MTLCommandQueue> queue;
+ 
+     bool debugMode;
++    Uint64 nextPipelineId;
+     SDL_PropertiesID props;
+     Uint32 allowedFramesInFlight;
++    SDL_AtomicInt hasPendingDestroys;
+ 
+     MetalWindowData **claimedWindows;
+     Uint32 claimedWindowCount;
+@@ -767,9 +881,12 @@ static void METAL_DestroyDevice(SDL_GPUDevice *device)
+         if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
+             commandBuffer->timestampCounterSampleBuffer = nil;
+         }
++        commandBuffer->currentDepthStencilState = nil;
+ 
+         SDL_free(commandBuffer->usedBuffers);
++        SDL_free(commandBuffer->usedBufferSet.entries);
+         SDL_free(commandBuffer->usedTextures);
++        SDL_free(commandBuffer->usedTextureSet.entries);
+         SDL_free(commandBuffer->usedUniformBuffers);
+         SDL_free(commandBuffer->windowDatas);
+         SDL_free(commandBuffer);
+@@ -818,6 +935,7 @@ static void METAL_INTERNAL_TrackBuffer(
+         buffer,
+         MetalBuffer *,
+         usedBuffers,
++        usedBufferSet,
+         usedBufferCount,
+         usedBufferCapacity);
+ }
+@@ -830,6 +948,7 @@ static void METAL_INTERNAL_TrackTexture(
+         texture,
+         MetalTexture *,
+         usedTextures,
++        usedTextureSet,
+         usedTextureCount,
+         usedTextureCapacity);
+ }
+@@ -846,7 +965,9 @@ static void METAL_INTERNAL_TrackUniformBuffer(
+     }
+ 
+     if (commandBuffer->usedUniformBufferCount == commandBuffer->usedUniformBufferCapacity) {
+-        commandBuffer->usedUniformBufferCapacity += 1;
++        commandBuffer->usedUniformBufferCapacity = commandBuffer->usedUniformBufferCapacity
++            ? commandBuffer->usedUniformBufferCapacity * 2
++            : 4;
+         commandBuffer->usedUniformBuffers = SDL_realloc(
+             commandBuffer->usedUniformBuffers,
+             commandBuffer->usedUniformBufferCapacity * sizeof(MetalUniformBuffer *));
+@@ -976,10 +1097,11 @@ static void METAL_ReleaseTexture(
+         MetalTextureContainer *,
+         renderer->textureContainersToDestroyCount + 1,
+         renderer->textureContainersToDestroyCapacity,
+-        renderer->textureContainersToDestroyCapacity + 1);
++        renderer->textureContainersToDestroyCapacity * 2);
+ 
+     renderer->textureContainersToDestroy[renderer->textureContainersToDestroyCount] = container;
+     renderer->textureContainersToDestroyCount += 1;
++    SDL_SetAtomicInt(&renderer->hasPendingDestroys, 1);
+ 
+     SDL_UnlockMutex(renderer->disposeLock);
+ }
+@@ -1023,10 +1145,11 @@ static void METAL_ReleaseBuffer(
+         MetalBufferContainer *,
+         renderer->bufferContainersToDestroyCount + 1,
+         renderer->bufferContainersToDestroyCapacity,
+-        renderer->bufferContainersToDestroyCapacity + 1);
++        renderer->bufferContainersToDestroyCapacity * 2);
+ 
+     renderer->bufferContainersToDestroy[renderer->bufferContainersToDestroyCount] = container;
+     renderer->bufferContainersToDestroyCount += 1;
++    SDL_SetAtomicInt(&renderer->hasPendingDestroys, 1);
+ 
+     SDL_UnlockMutex(renderer->disposeLock);
+ }
+@@ -1113,6 +1236,7 @@ static SDL_GPUComputePipeline *METAL_CreateComputePipeline(
+         }
+ 
+         pipeline = SDL_calloc(1, sizeof(MetalComputePipeline));
++        pipeline->pipelineId = __atomic_fetch_add(&renderer->nextPipelineId, 1, __ATOMIC_RELAXED) + 1;
+         pipeline->handle = handle;
+         pipeline->header.numSamplers = createinfo->num_samplers;
+         pipeline->header.numReadonlyStorageTextures = createinfo->num_readonly_storage_textures;
+@@ -1266,6 +1390,7 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
+         }
+ 
+         result = SDL_calloc(1, sizeof(MetalGraphicsPipeline));
++        result->pipelineId = __atomic_fetch_add(&renderer->nextPipelineId, 1, __ATOMIC_RELAXED) + 1;
+         result->handle = pipelineState;
+         result->depth_stencil_state = depthStencilState;
+         result->rasterizerState = createinfo->rasterizer_state;
+@@ -1328,6 +1453,15 @@ static void METAL_SetTextureName(
+     }
+ }
+ 
++static void METAL_INTERNAL_EnsureBlitEncoder(MetalCommandBuffer *metalCommandBuffer)
++{
++    if (metalCommandBuffer->blitEncoder == nil) {
++        @autoreleasepool {
++            metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
++        }
++    }
++}
++
+ static void METAL_InsertDebugLabel(
+     SDL_GPUCommandBuffer *commandBuffer,
+     const char *text)
+@@ -1338,7 +1472,8 @@ static void METAL_InsertDebugLabel(
+ 
+         if (metalCommandBuffer->renderEncoder) {
+             [metalCommandBuffer->renderEncoder insertDebugSignpost:label];
+-        } else if (metalCommandBuffer->blitEncoder) {
++        } else if (metalCommandBuffer->inCopyPass) {
++            METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
+             [metalCommandBuffer->blitEncoder insertDebugSignpost:label];
+         } else if (metalCommandBuffer->computeEncoder) {
+             [metalCommandBuffer->computeEncoder insertDebugSignpost:label];
+@@ -1360,7 +1495,8 @@ static void METAL_PushDebugGroup(
+ 
+         if (metalCommandBuffer->renderEncoder) {
+             [metalCommandBuffer->renderEncoder pushDebugGroup:label];
+-        } else if (metalCommandBuffer->blitEncoder) {
++        } else if (metalCommandBuffer->inCopyPass) {
++            METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
+             [metalCommandBuffer->blitEncoder pushDebugGroup:label];
+         } else if (metalCommandBuffer->computeEncoder) {
+             [metalCommandBuffer->computeEncoder pushDebugGroup:label];
+@@ -1378,7 +1514,8 @@ static void METAL_PopDebugGroup(
+ 
+         if (metalCommandBuffer->renderEncoder) {
+             [metalCommandBuffer->renderEncoder popDebugGroup];
+-        } else if (metalCommandBuffer->blitEncoder) {
++        } else if (metalCommandBuffer->inCopyPass) {
++            METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
+             [metalCommandBuffer->blitEncoder popDebugGroup];
+         } else if (metalCommandBuffer->computeEncoder) {
+             [metalCommandBuffer->computeEncoder popDebugGroup];
+@@ -1642,6 +1779,17 @@ static MetalBuffer *METAL_INTERNAL_CreateBuffer(
+ 
+     metalBuffer = SDL_calloc(1, sizeof(MetalBuffer));
+     metalBuffer->handle = bufferHandle;
++    if (resourceOptions != MTLResourceStorageModePrivate) {
++        metalBuffer->mappedPtr = [bufferHandle contents];
++#ifdef SDL_PLATFORM_MACOS
++        metalBuffer->isManaged = (bufferHandle.storageMode == MTLStorageModeManaged);
++#else
++        metalBuffer->isManaged = false;
++#endif
++    } else {
++        metalBuffer->mappedPtr = NULL;
++        metalBuffer->isManaged = false;
++    }
+     SDL_SetAtomicInt(&metalBuffer->referenceCount, 0);
+ 
+     if (debugName != NULL) {
+@@ -1743,13 +1891,13 @@ static MetalUniformBuffer *METAL_INTERNAL_CreateUniformBuffer(
+ 
+     uniformBuffer = SDL_calloc(1, sizeof(MetalUniformBuffer));
+     uniformBuffer->handle = bufferHandle;
++    uniformBuffer->mappedPtr = (Uint8 *)[bufferHandle contents];
+     uniformBuffer->writeOffset = 0;
+     uniformBuffer->drawOffset = 0;
+ 
+     return uniformBuffer;
+ }
+ 
+-// This function assumes that it's called from within an autorelease pool
+ static MetalBuffer *METAL_INTERNAL_PrepareBufferForWrite(
+     MetalRenderer *renderer,
+     MetalBufferContainer *container,
+@@ -1772,7 +1920,7 @@ static MetalBuffer *METAL_INTERNAL_PrepareBufferForWrite(
+             MetalBuffer *,
+             container->bufferCount + 1,
+             container->bufferCapacity,
+-            container->bufferCapacity + 1);
++            container->bufferCapacity * 2);
+ 
+         if (container->isPrivate) {
+             resourceOptions = MTLResourceStorageModePrivate;
+@@ -1784,11 +1932,13 @@ static MetalBuffer *METAL_INTERNAL_PrepareBufferForWrite(
+             }
+         }
+ 
+-        container->buffers[container->bufferCount] = METAL_INTERNAL_CreateBuffer(
+-            renderer,
+-            container->size,
+-            resourceOptions,
+-            container->debugName);
++        @autoreleasepool {
++            container->buffers[container->bufferCount] = METAL_INTERNAL_CreateBuffer(
++                renderer,
++                container->size,
++                resourceOptions,
++                container->debugName);
++        }
+         container->bufferCount += 1;
+ 
+         container->activeBuffer = container->buffers[container->bufferCount - 1];
+@@ -1804,12 +1954,10 @@ static void *METAL_MapTransferBuffer(
+     SDL_GPUTransferBuffer *transferBuffer,
+     bool cycle)
+ {
+-    @autoreleasepool {
+-        MetalRenderer *renderer = (MetalRenderer *)driverData;
+-        MetalBufferContainer *container = (MetalBufferContainer *)transferBuffer;
+-        MetalBuffer *buffer = METAL_INTERNAL_PrepareBufferForWrite(renderer, container, cycle);
+-        return [buffer->handle contents];
+-    }
++    MetalRenderer *renderer = (MetalRenderer *)driverData;
++    MetalBufferContainer *container = (MetalBufferContainer *)transferBuffer;
++    MetalBuffer *buffer = METAL_INTERNAL_PrepareBufferForWrite(renderer, container, cycle);
++    return buffer->mappedPtr;
+ }
+ 
+ static void METAL_UnmapTransferBuffer(
+@@ -1817,13 +1965,10 @@ static void METAL_UnmapTransferBuffer(
+     SDL_GPUTransferBuffer *transferBuffer)
+ {
+ #ifdef SDL_PLATFORM_MACOS
+-    @autoreleasepool {
+-        // FIXME: Is this necessary?
+-        MetalBufferContainer *container = (MetalBufferContainer *)transferBuffer;
+-        MetalBuffer *buffer = container->activeBuffer;
+-        if (buffer->handle.storageMode == MTLStorageModeManaged) {
+-            [buffer->handle didModifyRange:NSMakeRange(0, container->size)];
+-        }
++    MetalBufferContainer *container = (MetalBufferContainer *)transferBuffer;
++    MetalBuffer *buffer = container->activeBuffer;
++    if (buffer->isManaged) {
++        [buffer->handle didModifyRange:NSMakeRange(0, container->size)];
+     }
+ #endif
+ }
+@@ -1844,17 +1989,19 @@ static void METAL_BeginCopyPass(
+     SDL_GPUCommandBuffer *commandBuffer,
+     const SDL_GPUCopyPassInfo *copyPassInfo)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    metalCommandBuffer->inCopyPass = true;
++    metalCommandBuffer->blitEncoder = nil;
+ 
+-        if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
+-            MTLBlitPassDescriptor *passDescriptor = [MTLBlitPassDescriptor blitPassDescriptor];
++    if (copyPassInfo != NULL && copyPassInfo->timestamp_info != NULL) {
++        @autoreleasepool {
++            if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
++                MTLBlitPassDescriptor *passDescriptor = [MTLBlitPassDescriptor blitPassDescriptor];
+ 
+-            if (copyPassInfo->timestamp_info != NULL) {
+                 if (metalCommandBuffer->timestampCounterSampleBuffer != nil) {
+                     MetalBuffer *timestampBuffer = METAL_INTERNAL_PrepareBufferForWrite(
+                         metalCommandBuffer->renderer,
+-                        (MetalBufferContainer*)copyPassInfo->timestamp_info->timestamp_buffer,
++                        (MetalBufferContainer *)copyPassInfo->timestamp_info->timestamp_buffer,
+                         false);
+ 
+                     METAL_INTERNAL_TrackBuffer(metalCommandBuffer, timestampBuffer);
+@@ -1869,14 +2016,10 @@ static void METAL_BeginCopyPass(
+                 } else {
+                     SDL_LogError(SDL_LOG_CATEGORY_GPU, "Timestamp buffer not available!");
+                 }
+-            }
+ 
+-            metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoderWithDescriptor:passDescriptor];
+-        }
+-        else {
+-            metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
+-
+-            if (copyPassInfo->timestamp_info != NULL) {
++                metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoderWithDescriptor:passDescriptor];
++            } else {
++                metalCommandBuffer->blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
+                 SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Timestamps are not supported on older Apple devices!");
+             }
+         }
+@@ -1892,24 +2035,24 @@ static void METAL_INTERNAL_CopyBufferToBuffer(
+     Uint32 destinationSize,
+     bool cycle)
+ {
+-    @autoreleasepool {
+-        MetalRenderer *renderer = metalCommandBuffer->renderer;
++    MetalRenderer *renderer = metalCommandBuffer->renderer;
+ 
+-        MetalBuffer *metalBuffer = METAL_INTERNAL_PrepareBufferForWrite(
+-            renderer,
+-            destinationBufferContainer,
+-            cycle);
++    MetalBuffer *metalBuffer = METAL_INTERNAL_PrepareBufferForWrite(
++        renderer,
++        destinationBufferContainer,
++        cycle);
+ 
+-        [metalCommandBuffer->blitEncoder
+-               copyFromBuffer:sourceBufferContainer->activeBuffer->handle
+-                 sourceOffset:sourceOffset
+-                     toBuffer:metalBuffer->handle
+-            destinationOffset:destinationOffset
+-                         size:destinationSize];
++    METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
+ 
+-        METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
+-        METAL_INTERNAL_TrackBuffer(metalCommandBuffer, sourceBufferContainer->activeBuffer);
+-    }
++    [metalCommandBuffer->blitEncoder
++           copyFromBuffer:sourceBufferContainer->activeBuffer->handle
++             sourceOffset:sourceOffset
++                 toBuffer:metalBuffer->handle
++        destinationOffset:destinationOffset
++                     size:destinationSize];
++
++    METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
++    METAL_INTERNAL_TrackBuffer(metalCommandBuffer, sourceBufferContainer->activeBuffer);
+ }
+ 
+ static void METAL_INTERNAL_CopyTextureToBuffer(
+@@ -1945,6 +2088,8 @@ static void METAL_INTERNAL_CopyTextureToBuffer(
+         bytesPerRow = BytesPerRow(bufferStride, textureContainer->header.info.format);
+         bytesPerDepthSlice = bytesPerRow * bufferImageHeight;
+ 
++        METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
++
+         [metalCommandBuffer->blitEncoder
+                      copyFromTexture:metalTexture->handle
+                          sourceSlice:layer
+@@ -1990,6 +2135,8 @@ static void METAL_INTERNAL_CopyBufferToTexture(
+             rowsPerLayer = size.height;
+         }
+ 
++        METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
++
+         [metalCommandBuffer->blitEncoder
+                  copyFromBuffer:bufferContainer->activeBuffer->handle
+                    sourceOffset:offset
+@@ -2033,11 +2180,15 @@ static void METAL_UploadToBuffer(
+     const SDL_GPUBufferRegion *destination,
+     bool cycle)
+ {
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalBufferContainer *sourceBufferContainer = (MetalBufferContainer *)source->transfer_buffer;
++    MetalBufferContainer *destinationBufferContainer = (MetalBufferContainer *)destination->buffer;
++
+     METAL_INTERNAL_CopyBufferToBuffer(
+-        (MetalCommandBuffer*)commandBuffer,
+-        (MetalBufferContainer*)source->transfer_buffer,
++        metalCommandBuffer,
++        sourceBufferContainer,
+         source->offset,
+-        (MetalBufferContainer*)destination->buffer,
++        destinationBufferContainer,
+         destination->offset,
+         destination->size,
+         cycle);
+@@ -2064,6 +2215,8 @@ static void METAL_CopyTextureToTexture(
+             dstContainer,
+             cycle);
+ 
++        METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
++
+         [metalCommandBuffer->blitEncoder
+               copyFromTexture:srcTexture->handle
+                   sourceSlice:source->layer
+@@ -2174,13 +2327,17 @@ static void METAL_DownloadFromBuffer(
+ static void METAL_EndCopyPass(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    metalCommandBuffer->inCopyPass = false;
++
++    if (metalCommandBuffer->blitEncoder != nil) {
+         [metalCommandBuffer->blitEncoder endEncoding];
+         metalCommandBuffer->blitEncoder = nil;
++    }
+ 
+-        if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
+-            if (metalCommandBuffer->timestampBuffer != NULL) {
++    if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
++        if (metalCommandBuffer->timestampBuffer != NULL) {
++            @autoreleasepool {
+                 METAL_INTERNAL_ResolveTimestampSynchronizationHack(metalCommandBuffer);
+ 
+                 id<MTLBlitCommandEncoder> blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
+@@ -2212,6 +2369,7 @@ static void METAL_GenerateMipmaps(
+         MetalTexture *metalTexture = container->activeTexture;
+ 
+         METAL_BeginCopyPass(commandBuffer, &(SDL_GPUCopyPassInfo){});
++        METAL_INTERNAL_EnsureBlitEncoder(metalCommandBuffer);
+         [metalCommandBuffer->blitEncoder
+             generateMipmapsForTexture:metalTexture->handle];
+         METAL_EndCopyPass(commandBuffer);
+@@ -2269,12 +2427,12 @@ static void METAL_INTERNAL_AllocateCommandBuffers(
+             commandBuffer->windowDataCapacity, sizeof(MetalWindowData *));
+ 
+         // Reference Counting
+-        commandBuffer->usedBufferCapacity = 4;
++        commandBuffer->usedBufferCapacity = 16;
+         commandBuffer->usedBufferCount = 0;
+         commandBuffer->usedBuffers = SDL_calloc(
+             commandBuffer->usedBufferCapacity, sizeof(MetalBuffer *));
+ 
+-        commandBuffer->usedTextureCapacity = 4;
++        commandBuffer->usedTextureCapacity = 16;
+         commandBuffer->usedTextureCount = 0;
+         commandBuffer->usedTextures = SDL_calloc(
+             commandBuffer->usedTextureCapacity, sizeof(MetalTexture *));
+@@ -2405,7 +2563,6 @@ static SDL_GPUCommandBuffer *METAL_AcquireCommandBuffer(
+     }
+ }
+ 
+-// This function assumes that it's called from within an autorelease pool
+ static MetalUniformBuffer *METAL_INTERNAL_AcquireUniformBufferFromPool(
+     MetalCommandBuffer *commandBuffer)
+ {
+@@ -2418,9 +2575,11 @@ static MetalUniformBuffer *METAL_INTERNAL_AcquireUniformBufferFromPool(
+         uniformBuffer = renderer->uniformBufferPool[renderer->uniformBufferPoolCount - 1];
+         renderer->uniformBufferPoolCount -= 1;
+     } else {
+-        uniformBuffer = METAL_INTERNAL_CreateUniformBuffer(
+-            renderer,
+-            UNIFORM_BUFFER_SIZE);
++        @autoreleasepool {
++            uniformBuffer = METAL_INTERNAL_CreateUniformBuffer(
++                renderer,
++                UNIFORM_BUFFER_SIZE);
++        }
+     }
+ 
+     SDL_UnlockMutex(renderer->acquireUniformBufferLock);
+@@ -2452,59 +2611,120 @@ static void METAL_SetViewport(
+     SDL_GPUCommandBuffer *commandBuffer,
+     const SDL_GPUViewport *viewport)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MTLViewport metalViewport;
+-
+-        metalViewport.originX = viewport->x;
+-        metalViewport.originY = viewport->y;
+-        metalViewport.width = viewport->w;
+-        metalViewport.height = viewport->h;
+-        metalViewport.znear = viewport->min_depth;
+-        metalViewport.zfar = viewport->max_depth;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+ 
+-        [metalCommandBuffer->renderEncoder setViewport:metalViewport];
++    if (metalCommandBuffer->hasViewport &&
++        metalCommandBuffer->currentViewport.x == viewport->x &&
++        metalCommandBuffer->currentViewport.y == viewport->y &&
++        metalCommandBuffer->currentViewport.w == viewport->w &&
++        metalCommandBuffer->currentViewport.h == viewport->h &&
++        metalCommandBuffer->currentViewport.min_depth == viewport->min_depth &&
++        metalCommandBuffer->currentViewport.max_depth == viewport->max_depth) {
++        return;
+     }
++
++    metalCommandBuffer->hasViewport = true;
++    metalCommandBuffer->currentViewport = *viewport;
++
++    MTLViewport metalViewport;
++    metalViewport.originX = viewport->x;
++    metalViewport.originY = viewport->y;
++    metalViewport.width = viewport->w;
++    metalViewport.height = viewport->h;
++    metalViewport.znear = viewport->min_depth;
++    metalViewport.zfar = viewport->max_depth;
++
++    [metalCommandBuffer->renderEncoder setViewport:metalViewport];
+ }
+ 
+ static void METAL_SetScissor(
+     SDL_GPUCommandBuffer *commandBuffer,
+     const SDL_Rect *scissor)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MTLScissorRect metalScissor;
+-
+-        metalScissor.x = scissor->x;
+-        metalScissor.y = scissor->y;
+-        metalScissor.width = scissor->w;
+-        metalScissor.height = scissor->h;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+ 
+-        [metalCommandBuffer->renderEncoder setScissorRect:metalScissor];
++    if (metalCommandBuffer->hasScissor &&
++        metalCommandBuffer->currentScissor.x == scissor->x &&
++        metalCommandBuffer->currentScissor.y == scissor->y &&
++        metalCommandBuffer->currentScissor.w == scissor->w &&
++        metalCommandBuffer->currentScissor.h == scissor->h) {
++        return;
+     }
++
++    metalCommandBuffer->hasScissor = true;
++    metalCommandBuffer->currentScissor = *scissor;
++
++    MTLScissorRect metalScissor;
++    metalScissor.x = scissor->x;
++    metalScissor.y = scissor->y;
++    metalScissor.width = scissor->w;
++    metalScissor.height = scissor->h;
++
++    [metalCommandBuffer->renderEncoder setScissorRect:metalScissor];
+ }
+ 
+ static void METAL_SetBlendConstants(
+     SDL_GPUCommandBuffer *commandBuffer,
+     SDL_FColor blendConstants)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        [metalCommandBuffer->renderEncoder setBlendColorRed:blendConstants.r
+-                                                      green:blendConstants.g
+-                                                       blue:blendConstants.b
+-                                                      alpha:blendConstants.a];
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++
++    if (metalCommandBuffer->hasBlendConstants &&
++        metalCommandBuffer->currentBlendConstants.r == blendConstants.r &&
++        metalCommandBuffer->currentBlendConstants.g == blendConstants.g &&
++        metalCommandBuffer->currentBlendConstants.b == blendConstants.b &&
++        metalCommandBuffer->currentBlendConstants.a == blendConstants.a) {
++        return;
+     }
++
++    metalCommandBuffer->hasBlendConstants = true;
++    metalCommandBuffer->currentBlendConstants = blendConstants;
++
++    [metalCommandBuffer->renderEncoder setBlendColorRed:blendConstants.r
++                                                  green:blendConstants.g
++                                                   blue:blendConstants.b
++                                                  alpha:blendConstants.a];
+ }
+ 
+ static void METAL_SetStencilReference(
+     SDL_GPUCommandBuffer *commandBuffer,
+     Uint8 reference)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        [metalCommandBuffer->renderEncoder setStencilReferenceValue:reference];
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++
++    if (metalCommandBuffer->hasStencilReference &&
++        metalCommandBuffer->currentStencilReference == reference) {
++        return;
+     }
++
++    metalCommandBuffer->hasStencilReference = true;
++    metalCommandBuffer->currentStencilReference = reference;
++
++    [metalCommandBuffer->renderEncoder setStencilReferenceValue:reference];
++}
++
++static void METAL_INTERNAL_ResetRenderBindings(MetalCommandBuffer *commandBuffer)
++{
++    commandBuffer->graphics_pipeline = NULL;
++    commandBuffer->boundGraphicsPipelineId = 0;
++    SDL_zero(commandBuffer->prevGraphicsHeader);
++    commandBuffer->hasViewport = false;
++    commandBuffer->hasScissor = false;
++    commandBuffer->hasBlendConstants = false;
++    commandBuffer->hasStencilReference = false;
++    commandBuffer->hasRasterizerState = false;
++    commandBuffer->currentDepthStencilState = nil;
++    commandBuffer->boundVertexSamplerCount = 0;
++    commandBuffer->boundVertexTextureCount = 0;
++    commandBuffer->boundFragmentSamplerCount = 0;
++    commandBuffer->boundFragmentTextureCount = 0;
++    for (Uint32 i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
++        commandBuffer->boundVertexBuffers[i] = nil;
++    }
++    SDL_zeroa(commandBuffer->boundVertexUniformBuffers);
++    SDL_zeroa(commandBuffer->boundVertexUniformOffsets);
++    SDL_zeroa(commandBuffer->boundFragmentUniformBuffers);
++    SDL_zeroa(commandBuffer->boundFragmentUniformOffsets);
+ }
+ 
+ static void METAL_BeginRenderPass(
+@@ -2702,6 +2922,7 @@ static void METAL_BeginRenderPass(
+         }
+ 
+         metalCommandBuffer->renderEncoder = [metalCommandBuffer->handle renderCommandEncoderWithDescriptor:passDescriptor];
++        METAL_INTERNAL_ResetRenderBindings(metalCommandBuffer);
+ 
+         // The viewport cannot be larger than the smallest target.
+         for (Uint32 i = 0; i < numColorTargets; i += 1) {
+@@ -2765,94 +2986,217 @@ static void METAL_BindGraphicsPipeline(
+     SDL_GPUCommandBuffer *commandBuffer,
+     SDL_GPUGraphicsPipeline *graphicsPipeline)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MetalGraphicsPipeline *pipeline = (MetalGraphicsPipeline *)graphicsPipeline;
+-        SDL_GPURasterizerState *rast = &pipeline->rasterizerState;
+-        Uint32 i;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalGraphicsPipeline *pipeline = (MetalGraphicsPipeline *)graphicsPipeline;
++    bool hasPrevPipeline = (metalCommandBuffer->boundGraphicsPipelineId != 0);
++    GraphicsPipelineCommonHeader prevHeader = metalCommandBuffer->prevGraphicsHeader;
++    SDL_GPURasterizerState *rast = &pipeline->rasterizerState;
++    Uint32 i;
+ 
+-        metalCommandBuffer->graphics_pipeline = pipeline;
++    if (metalCommandBuffer->boundGraphicsPipelineId == pipeline->pipelineId) {
++        return;
++    }
++
++    metalCommandBuffer->graphics_pipeline = pipeline;
++    metalCommandBuffer->boundGraphicsPipelineId = pipeline->pipelineId;
++    metalCommandBuffer->prevGraphicsHeader = pipeline->header;
+ 
+-        [metalCommandBuffer->renderEncoder setRenderPipelineState:pipeline->handle];
++    [metalCommandBuffer->renderEncoder setRenderPipelineState:pipeline->handle];
+ 
+-        // Apply rasterizer state
+-        [metalCommandBuffer->renderEncoder setTriangleFillMode:SDLToMetal_PolygonMode[pipeline->rasterizerState.fill_mode]];
+-        [metalCommandBuffer->renderEncoder setCullMode:SDLToMetal_CullMode[pipeline->rasterizerState.cull_mode]];
+-        [metalCommandBuffer->renderEncoder setFrontFacingWinding:SDLToMetal_FrontFace[pipeline->rasterizerState.front_face]];
++    // Apply rasterizer state only when changed
++    if (!metalCommandBuffer->hasRasterizerState) {
++        [metalCommandBuffer->renderEncoder setTriangleFillMode:SDLToMetal_PolygonMode[rast->fill_mode]];
++        [metalCommandBuffer->renderEncoder setCullMode:SDLToMetal_CullMode[rast->cull_mode]];
++        [metalCommandBuffer->renderEncoder setFrontFacingWinding:SDLToMetal_FrontFace[rast->front_face]];
+ #ifndef SDL_PLATFORM_VISIONOS
+-        [metalCommandBuffer->renderEncoder setDepthClipMode:SDLToMetal_DepthClipMode(pipeline->rasterizerState.enable_depth_clip)];
++        [metalCommandBuffer->renderEncoder setDepthClipMode:SDLToMetal_DepthClipMode(rast->enable_depth_clip)];
+ #endif
+         [metalCommandBuffer->renderEncoder
+             setDepthBias:((rast->enable_depth_bias) ? rast->depth_bias_constant_factor : 0)
+               slopeScale:((rast->enable_depth_bias) ? rast->depth_bias_slope_factor : 0)
+-              clamp:((rast->enable_depth_bias) ? rast->depth_bias_clamp : 0)];
+-
+-        // Apply depth-stencil state
+-        if (pipeline->depth_stencil_state != NULL) {
+-            [metalCommandBuffer->renderEncoder
+-                setDepthStencilState:pipeline->depth_stencil_state];
++                   clamp:((rast->enable_depth_bias) ? rast->depth_bias_clamp : 0)];
++        metalCommandBuffer->hasRasterizerState = true;
++        metalCommandBuffer->currentRasterizerState = *rast;
++    } else {
++        SDL_GPURasterizerState *curRast = &metalCommandBuffer->currentRasterizerState;
++        if (curRast->fill_mode != rast->fill_mode) {
++            [metalCommandBuffer->renderEncoder setTriangleFillMode:SDLToMetal_PolygonMode[rast->fill_mode]];
++            curRast->fill_mode = rast->fill_mode;
+         }
+-
+-        if (pipeline->header.num_vertex_readwrite_storage_textures > 0) {
+-            [metalCommandBuffer->renderEncoder setVertexTextures:metalCommandBuffer->vertexReadWriteStorageTextures
+-                                                  withRange:NSMakeRange(
+-                                                        pipeline->header.num_vertex_samplers +
+-                                                            pipeline->header.num_vertex_readonly_storage_textures,
+-                                                        pipeline->header.num_vertex_readwrite_storage_textures)];
++        if (curRast->cull_mode != rast->cull_mode) {
++            [metalCommandBuffer->renderEncoder setCullMode:SDLToMetal_CullMode[rast->cull_mode]];
++            curRast->cull_mode = rast->cull_mode;
+         }
+-
+-        NSUInteger offsets[MAX_STORAGE_WRITE_BUFFERS] = { 0 };
+-        if (pipeline->header.num_vertex_readwrite_storage_buffers > 0) {
+-            [metalCommandBuffer->renderEncoder setVertexBuffers:metalCommandBuffer->vertexReadWriteStorageBuffers
+-                                                   offsets:offsets
+-                                                 withRange:NSMakeRange(
+-                                                        pipeline->header.num_vertex_uniform_buffers +
+-                                                            pipeline->header.num_vertex_readonly_storage_buffers,
+-                                                        pipeline->header.num_vertex_readwrite_storage_buffers)];
++        if (curRast->front_face != rast->front_face) {
++            [metalCommandBuffer->renderEncoder setFrontFacingWinding:SDLToMetal_FrontFace[rast->front_face]];
++            curRast->front_face = rast->front_face;
+         }
+-
+-        if (pipeline->header.num_fragment_readwrite_storage_textures > 0) {
+-            [metalCommandBuffer->renderEncoder setFragmentTextures:metalCommandBuffer->fragmentReadWriteStorageTextures
+-                                                  withRange:NSMakeRange(
+-                                                        pipeline->header.num_fragment_samplers +
+-                                                            pipeline->header.num_fragment_readonly_storage_textures,
+-                                                        pipeline->header.num_fragment_readwrite_storage_textures)];
++#ifndef SDL_PLATFORM_VISIONOS
++        if (curRast->enable_depth_clip != rast->enable_depth_clip) {
++            [metalCommandBuffer->renderEncoder setDepthClipMode:SDLToMetal_DepthClipMode(rast->enable_depth_clip)];
++            curRast->enable_depth_clip = rast->enable_depth_clip;
+         }
+-
+-        if (pipeline->header.num_fragment_readwrite_storage_buffers > 0) {
+-            [metalCommandBuffer->renderEncoder setFragmentBuffers:metalCommandBuffer->fragmentReadWriteStorageBuffers
+-                                                   offsets:offsets
+-                                                 withRange:NSMakeRange(
+-                                                        pipeline->header.num_fragment_uniform_buffers +
+-                                                            pipeline->header.num_fragment_readonly_storage_buffers,
+-                                                        pipeline->header.num_fragment_readwrite_storage_buffers)];
++#endif
++        float curBias = curRast->enable_depth_bias ? curRast->depth_bias_constant_factor : 0.0f;
++        float curSlope = curRast->enable_depth_bias ? curRast->depth_bias_slope_factor : 0.0f;
++        float curClamp = curRast->enable_depth_bias ? curRast->depth_bias_clamp : 0.0f;
++        float newBias = rast->enable_depth_bias ? rast->depth_bias_constant_factor : 0.0f;
++        float newSlope = rast->enable_depth_bias ? rast->depth_bias_slope_factor : 0.0f;
++        float newClamp = rast->enable_depth_bias ? rast->depth_bias_clamp : 0.0f;
++        if (curBias != newBias || curSlope != newSlope || curClamp != newClamp) {
++            [metalCommandBuffer->renderEncoder
++                setDepthBias:newBias
++                  slopeScale:newSlope
++                       clamp:newClamp];
++        }
++        curRast->enable_depth_bias = rast->enable_depth_bias;
++        curRast->depth_bias_constant_factor = rast->depth_bias_constant_factor;
++        curRast->depth_bias_slope_factor = rast->depth_bias_slope_factor;
++        curRast->depth_bias_clamp = rast->depth_bias_clamp;
++    }
++
++    // Apply depth-stencil state only when changed
++    if (pipeline->depth_stencil_state != NULL &&
++        metalCommandBuffer->currentDepthStencilState != pipeline->depth_stencil_state) {
++        [metalCommandBuffer->renderEncoder setDepthStencilState:pipeline->depth_stencil_state];
++        metalCommandBuffer->currentDepthStencilState = pipeline->depth_stencil_state;
++    }
++
++    if (pipeline->header.num_vertex_readwrite_storage_textures > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_vertex_readwrite_storage_textures != pipeline->header.num_vertex_readwrite_storage_textures ||
++         prevHeader.num_vertex_samplers != pipeline->header.num_vertex_samplers ||
++         prevHeader.num_vertex_readonly_storage_textures != pipeline->header.num_vertex_readonly_storage_textures)) {
++        [metalCommandBuffer->renderEncoder setVertexTextures:metalCommandBuffer->vertexReadWriteStorageTextures
++                                              withRange:NSMakeRange(
++                                                    pipeline->header.num_vertex_samplers +
++                                                        pipeline->header.num_vertex_readonly_storage_textures,
++                                                    pipeline->header.num_vertex_readwrite_storage_textures)];
++    }
++
++    NSUInteger offsets[MAX_STORAGE_WRITE_BUFFERS] = { 0 };
++    if (pipeline->header.num_vertex_readwrite_storage_buffers > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_vertex_readwrite_storage_buffers != pipeline->header.num_vertex_readwrite_storage_buffers ||
++         prevHeader.num_vertex_uniform_buffers != pipeline->header.num_vertex_uniform_buffers ||
++         prevHeader.num_vertex_readonly_storage_buffers != pipeline->header.num_vertex_readonly_storage_buffers)) {
++        [metalCommandBuffer->renderEncoder setVertexBuffers:metalCommandBuffer->vertexReadWriteStorageBuffers
++                                               offsets:offsets
++                                             withRange:NSMakeRange(
++                                                    pipeline->header.num_vertex_uniform_buffers +
++                                                        pipeline->header.num_vertex_readonly_storage_buffers,
++                                                    pipeline->header.num_vertex_readwrite_storage_buffers)];
++    }
++
++    if (pipeline->header.num_fragment_readwrite_storage_textures > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_fragment_readwrite_storage_textures != pipeline->header.num_fragment_readwrite_storage_textures ||
++         prevHeader.num_fragment_samplers != pipeline->header.num_fragment_samplers ||
++         prevHeader.num_fragment_readonly_storage_textures != pipeline->header.num_fragment_readonly_storage_textures)) {
++        [metalCommandBuffer->renderEncoder setFragmentTextures:metalCommandBuffer->fragmentReadWriteStorageTextures
++                                              withRange:NSMakeRange(
++                                                    pipeline->header.num_fragment_samplers +
++                                                        pipeline->header.num_fragment_readonly_storage_textures,
++                                                    pipeline->header.num_fragment_readwrite_storage_textures)];
++    }
++
++    if (pipeline->header.num_fragment_readwrite_storage_buffers > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_fragment_readwrite_storage_buffers != pipeline->header.num_fragment_readwrite_storage_buffers ||
++         prevHeader.num_fragment_uniform_buffers != pipeline->header.num_fragment_uniform_buffers ||
++         prevHeader.num_fragment_readonly_storage_buffers != pipeline->header.num_fragment_readonly_storage_buffers)) {
++        [metalCommandBuffer->renderEncoder setFragmentBuffers:metalCommandBuffer->fragmentReadWriteStorageBuffers
++                                               offsets:offsets
++                                             withRange:NSMakeRange(
++                                                    pipeline->header.num_fragment_uniform_buffers +
++                                                        pipeline->header.num_fragment_readonly_storage_buffers,
++                                                    pipeline->header.num_fragment_readwrite_storage_buffers)];
++    }
++
++    // Preserve compatible bindings across pipeline switches, and invalidate any sampler slots
++    // that the previous pipeline's storage textures may have overwritten.
++    if (hasPrevPipeline) {
++        if (prevHeader.num_vertex_readonly_storage_textures > 0 ||
++            prevHeader.num_vertex_readwrite_storage_textures > 0) {
++            metalCommandBuffer->boundVertexTextureCount = SDL_min(
++                metalCommandBuffer->boundVertexTextureCount,
++                prevHeader.num_vertex_samplers);
++        }
++        if (prevHeader.num_fragment_readonly_storage_textures > 0 ||
++            prevHeader.num_fragment_readwrite_storage_textures > 0) {
++            metalCommandBuffer->boundFragmentTextureCount = SDL_min(
++                metalCommandBuffer->boundFragmentTextureCount,
++                prevHeader.num_fragment_samplers);
++        }
++        if (prevHeader.num_vertex_readonly_storage_buffers > 0 ||
++            prevHeader.num_vertex_readwrite_storage_buffers > 0) {
++            for (i = prevHeader.num_vertex_uniform_buffers; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
++                metalCommandBuffer->boundVertexUniformBuffers[i] = NULL;
++            }
++        }
++        if (prevHeader.num_fragment_readonly_storage_buffers > 0 ||
++            prevHeader.num_fragment_readwrite_storage_buffers > 0) {
++            for (i = prevHeader.num_fragment_uniform_buffers; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
++                metalCommandBuffer->boundFragmentUniformBuffers[i] = NULL;
++            }
+         }
++    }
+ 
+-        // Mark that bindings are needed
+-        metalCommandBuffer->needVertexSamplerBind = true;
++    if (metalCommandBuffer->boundVertexSamplerCount < pipeline->header.num_vertex_samplers) {
++        metalCommandBuffer->needVertexSamplerStateBind = true;
++    }
++    if (metalCommandBuffer->boundVertexTextureCount < pipeline->header.num_vertex_samplers) {
++        metalCommandBuffer->needVertexTextureBind = true;
++    }
++    if (pipeline->header.num_vertex_readonly_storage_textures > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_vertex_samplers != pipeline->header.num_vertex_samplers ||
++         prevHeader.num_vertex_readonly_storage_textures < pipeline->header.num_vertex_readonly_storage_textures)) {
+         metalCommandBuffer->needVertexReadOnlyStorageTextureBind = true;
++    }
++    if (pipeline->header.num_vertex_readonly_storage_buffers > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_vertex_uniform_buffers != pipeline->header.num_vertex_uniform_buffers ||
++         prevHeader.num_vertex_readonly_storage_buffers < pipeline->header.num_vertex_readonly_storage_buffers)) {
+         metalCommandBuffer->needVertexReadOnlyStorageBufferBind = true;
+-        metalCommandBuffer->needFragmentSamplerBind = true;
++    }
++
++    if (metalCommandBuffer->boundFragmentSamplerCount < pipeline->header.num_fragment_samplers) {
++        metalCommandBuffer->needFragmentSamplerStateBind = true;
++    }
++    if (metalCommandBuffer->boundFragmentTextureCount < pipeline->header.num_fragment_samplers) {
++        metalCommandBuffer->needFragmentTextureBind = true;
++    }
++    if (pipeline->header.num_fragment_readonly_storage_textures > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_fragment_samplers != pipeline->header.num_fragment_samplers ||
++         prevHeader.num_fragment_readonly_storage_textures < pipeline->header.num_fragment_readonly_storage_textures)) {
+         metalCommandBuffer->needFragmentReadOnlyStorageTextureBind = true;
++    }
++    if (pipeline->header.num_fragment_readonly_storage_buffers > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.num_fragment_uniform_buffers != pipeline->header.num_fragment_uniform_buffers ||
++         prevHeader.num_fragment_readonly_storage_buffers < pipeline->header.num_fragment_readonly_storage_buffers)) {
+         metalCommandBuffer->needFragmentReadOnlyStorageBufferBind = true;
++    }
+ 
+-        for (i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
++    for (i = 0; i < pipeline->header.num_vertex_uniform_buffers; i += 1) {
++        if (metalCommandBuffer->vertexUniformBuffers[i] == NULL) {
++            metalCommandBuffer->vertexUniformBuffers[i] = METAL_INTERNAL_AcquireUniformBufferFromPool(
++                metalCommandBuffer);
++        }
++        if (metalCommandBuffer->boundVertexUniformBuffers[i] != metalCommandBuffer->vertexUniformBuffers[i]) {
+             metalCommandBuffer->needVertexUniformBufferBind[i] = true;
+-            metalCommandBuffer->needFragmentUniformBufferBind[i] = true;
+         }
++    }
+ 
+-        for (i = 0; i < pipeline->header.num_vertex_uniform_buffers; i += 1) {
+-            if (metalCommandBuffer->vertexUniformBuffers[i] == NULL) {
+-                metalCommandBuffer->vertexUniformBuffers[i] = METAL_INTERNAL_AcquireUniformBufferFromPool(
+-                    metalCommandBuffer);
+-            }
++    for (i = 0; i < pipeline->header.num_fragment_uniform_buffers; i += 1) {
++        if (metalCommandBuffer->fragmentUniformBuffers[i] == NULL) {
++            metalCommandBuffer->fragmentUniformBuffers[i] = METAL_INTERNAL_AcquireUniformBufferFromPool(
++                metalCommandBuffer);
+         }
+-
+-        for (i = 0; i < pipeline->header.num_fragment_uniform_buffers; i += 1) {
+-            if (metalCommandBuffer->fragmentUniformBuffers[i] == NULL) {
+-                metalCommandBuffer->fragmentUniformBuffers[i] = METAL_INTERNAL_AcquireUniformBufferFromPool(
+-                    metalCommandBuffer);
+-            }
++        if (metalCommandBuffer->boundFragmentUniformBuffers[i] != metalCommandBuffer->fragmentUniformBuffers[i]) {
++            metalCommandBuffer->needFragmentUniformBufferBind[i] = true;
+         }
+     }
+ }
+@@ -2908,7 +3252,7 @@ static void METAL_BindVertexSamplers(
+ 
+         if (metalCommandBuffer->vertexSamplers[firstSlot + i] != sampler->handle) {
+             metalCommandBuffer->vertexSamplers[firstSlot + i] = sampler->handle;
+-            metalCommandBuffer->needVertexSamplerBind  = true;
++            metalCommandBuffer->needVertexSamplerStateBind = true;
+         }
+ 
+         if (metalCommandBuffer->vertexTextures[firstSlot + i] != textureContainer->activeTexture->handle) {
+@@ -2919,7 +3263,7 @@ static void METAL_BindVertexSamplers(
+             metalCommandBuffer->vertexTextures[firstSlot + i] =
+                 textureContainer->activeTexture->handle;
+ 
+-            metalCommandBuffer->needVertexSamplerBind  = true;
++            metalCommandBuffer->needVertexTextureBind = true;
+         }
+     }
+ }
+@@ -2990,7 +3334,7 @@ static void METAL_BindFragmentSamplers(
+ 
+         if (metalCommandBuffer->fragmentSamplers[firstSlot + i] != sampler->handle) {
+             metalCommandBuffer->fragmentSamplers[firstSlot + i] = sampler->handle;
+-            metalCommandBuffer->needFragmentSamplerBind  = true;
++            metalCommandBuffer->needFragmentSamplerStateBind = true;
+         }
+ 
+         if (metalCommandBuffer->fragmentTextures[firstSlot + i] != textureContainer->activeTexture->handle) {
+@@ -3001,7 +3345,7 @@ static void METAL_BindFragmentSamplers(
+             metalCommandBuffer->fragmentTextures[firstSlot + i] =
+                 textureContainer->activeTexture->handle;
+ 
+-            metalCommandBuffer->needFragmentSamplerBind  = true;
++            metalCommandBuffer->needFragmentTextureBind = true;
+         }
+     }
+ }
+@@ -3056,7 +3400,6 @@ static void METAL_BindFragmentStorageBuffers(
+     }
+ }
+ 
+-// This function assumes that it's called from within an autorelease pool
+ static void METAL_INTERNAL_BindGraphicsResources(
+     MetalCommandBuffer *commandBuffer)
+ {
+@@ -3065,163 +3408,219 @@ static void METAL_INTERNAL_BindGraphicsResources(
+ 
+     // Vertex Buffers
+     if (commandBuffer->needVertexBufferBind) {
+-        id<MTLBuffer> metalBuffers[MAX_VERTEX_BUFFERS];
+-        NSUInteger bufferOffsets[MAX_VERTEX_BUFFERS];
+-        NSRange range = NSMakeRange(METAL_FIRST_VERTEX_BUFFER_SLOT, commandBuffer->vertexBufferCount);
+-        for (Uint32 i = 0; i < commandBuffer->vertexBufferCount; i += 1) {
+-            metalBuffers[i] = commandBuffer->vertexBuffers[i];
+-            bufferOffsets[i] = commandBuffer->vertexBufferOffsets[i];
+-        }
+-        [commandBuffer->renderEncoder setVertexBuffers:metalBuffers offsets:bufferOffsets withRange:range];
++        if (commandBuffer->vertexBufferCount == 1) {
++            if (commandBuffer->boundVertexBuffers[0] == commandBuffer->vertexBuffers[0] &&
++                commandBuffer->vertexBuffers[0] != nil) {
++                [commandBuffer->renderEncoder setVertexBufferOffset:commandBuffer->vertexBufferOffsets[0]
++                                                            atIndex:METAL_FIRST_VERTEX_BUFFER_SLOT];
++            } else {
++                [commandBuffer->renderEncoder setVertexBuffer:commandBuffer->vertexBuffers[0]
++                                                       offset:commandBuffer->vertexBufferOffsets[0]
++                                                      atIndex:METAL_FIRST_VERTEX_BUFFER_SLOT];
++                commandBuffer->boundVertexBuffers[0] = commandBuffer->vertexBuffers[0];
++            }
++        } else if (commandBuffer->vertexBufferCount > 1) {
++            NSRange range = NSMakeRange(METAL_FIRST_VERTEX_BUFFER_SLOT, commandBuffer->vertexBufferCount);
++            [commandBuffer->renderEncoder setVertexBuffers:commandBuffer->vertexBuffers
++                                                   offsets:commandBuffer->vertexBufferOffsets
++                                                 withRange:range];
++            for (Uint32 i = 0; i < commandBuffer->vertexBufferCount; i += 1) {
++                commandBuffer->boundVertexBuffers[i] = commandBuffer->vertexBuffers[i];
++            }
++        }
+         commandBuffer->needVertexBufferBind = false;
+     }
+ 
+-    // Vertex Samplers+Textures
+-
+-    if (commandBuffer->needVertexSamplerBind) {
+-        if (graphicsPipeline->header.num_vertex_samplers > 0) {
++    // Vertex Samplers
++    if (commandBuffer->needVertexSamplerStateBind && graphicsPipeline->header.num_vertex_samplers > 0) {
++        Uint32 numSamplers = graphicsPipeline->header.num_vertex_samplers;
++        if (numSamplers == 1) {
++            [commandBuffer->renderEncoder setVertexSamplerState:commandBuffer->vertexSamplers[0] atIndex:0];
++        } else {
+             [commandBuffer->renderEncoder setVertexSamplerStates:commandBuffer->vertexSamplers
+-                                                       withRange:NSMakeRange(0, graphicsPipeline->header.num_vertex_samplers)];
++                                                       withRange:NSMakeRange(0, numSamplers)];
++        }
++        commandBuffer->boundVertexSamplerCount = numSamplers;
++        commandBuffer->needVertexSamplerStateBind = false;
++    }
++
++    // Vertex Textures
++    if (commandBuffer->needVertexTextureBind && graphicsPipeline->header.num_vertex_samplers > 0) {
++        Uint32 numSamplers = graphicsPipeline->header.num_vertex_samplers;
++        if (numSamplers == 1) {
++            [commandBuffer->renderEncoder setVertexTexture:commandBuffer->vertexTextures[0] atIndex:0];
++        } else {
+             [commandBuffer->renderEncoder setVertexTextures:commandBuffer->vertexTextures
+-                                                  withRange:NSMakeRange(0, graphicsPipeline->header.num_vertex_samplers)];
++                                                  withRange:NSMakeRange(0, numSamplers)];
+         }
+-        commandBuffer->needVertexSamplerBind = false;
++        commandBuffer->boundVertexTextureCount = numSamplers;
++        commandBuffer->needVertexTextureBind = false;
+     }
+ 
+     // Vertex Storage Textures
+-
+-    if (commandBuffer->needVertexReadOnlyStorageTextureBind) {
+-        if (graphicsPipeline->header.num_vertex_readonly_storage_textures > 0) {
+-            [commandBuffer->renderEncoder setVertexTextures:commandBuffer->vertexReadOnlyStorageTextures
+-                                                  withRange:NSMakeRange(graphicsPipeline->header.num_vertex_samplers,
+-                                                                        graphicsPipeline->header.num_vertex_readonly_storage_textures)];
+-        }
++    if (commandBuffer->needVertexReadOnlyStorageTextureBind &&
++        graphicsPipeline->header.num_vertex_readonly_storage_textures > 0) {
++        [commandBuffer->renderEncoder setVertexTextures:commandBuffer->vertexReadOnlyStorageTextures
++                                              withRange:NSMakeRange(graphicsPipeline->header.num_vertex_samplers,
++                                                                    graphicsPipeline->header.num_vertex_readonly_storage_textures)];
+         commandBuffer->needVertexReadOnlyStorageTextureBind = false;
+     }
+ 
+     // Vertex Storage Buffers
+-
+-    if (commandBuffer->needVertexReadOnlyStorageBufferBind) {
+-        if (graphicsPipeline->header.num_vertex_readonly_storage_buffers > 0) {
+-            [commandBuffer->renderEncoder setVertexBuffers:commandBuffer->vertexReadOnlyStorageBuffers
+-                                                   offsets:offsets
+-                                                 withRange:NSMakeRange(graphicsPipeline->header.num_vertex_uniform_buffers,
+-                                                                       graphicsPipeline->header.num_vertex_readonly_storage_buffers)];
+-        }
++    if (commandBuffer->needVertexReadOnlyStorageBufferBind &&
++        graphicsPipeline->header.num_vertex_readonly_storage_buffers > 0) {
++        [commandBuffer->renderEncoder setVertexBuffers:commandBuffer->vertexReadOnlyStorageBuffers
++                                               offsets:offsets
++                                             withRange:NSMakeRange(graphicsPipeline->header.num_vertex_uniform_buffers,
++                                                                   graphicsPipeline->header.num_vertex_readonly_storage_buffers)];
+         commandBuffer->needVertexReadOnlyStorageBufferBind = false;
+     }
+ 
+     // Vertex Uniform Buffers
+-
+     for (Uint32 i = 0; i < graphicsPipeline->header.num_vertex_uniform_buffers; i += 1) {
+         if (commandBuffer->needVertexUniformBufferBind[i]) {
+-            if (graphicsPipeline->header.num_vertex_uniform_buffers > i) {
+-                [commandBuffer->renderEncoder
+-                    setVertexBuffer:commandBuffer->vertexUniformBuffers[i]->handle
+-                             offset:commandBuffer->vertexUniformBuffers[i]->drawOffset
+-                            atIndex:i];
++            MetalUniformBuffer *ub = commandBuffer->vertexUniformBuffers[i];
++            if (commandBuffer->boundVertexUniformBuffers[i] == ub) {
++                if (commandBuffer->boundVertexUniformOffsets[i] != ub->drawOffset) {
++                    [commandBuffer->renderEncoder setVertexBufferOffset:ub->drawOffset atIndex:i];
++                    commandBuffer->boundVertexUniformOffsets[i] = ub->drawOffset;
++                }
++            } else {
++                [commandBuffer->renderEncoder setVertexBuffer:ub->handle offset:ub->drawOffset atIndex:i];
++                commandBuffer->boundVertexUniformBuffers[i] = ub;
++                commandBuffer->boundVertexUniformOffsets[i] = ub->drawOffset;
+             }
+             commandBuffer->needVertexUniformBufferBind[i] = false;
+         }
+     }
+ 
+-    // Fragment Samplers+Textures
+-
+-    if (commandBuffer->needFragmentSamplerBind) {
+-        if (graphicsPipeline->header.num_fragment_samplers > 0) {
++    // Fragment Samplers
++    if (commandBuffer->needFragmentSamplerStateBind && graphicsPipeline->header.num_fragment_samplers > 0) {
++        Uint32 numSamplers = graphicsPipeline->header.num_fragment_samplers;
++        if (numSamplers == 1) {
++            [commandBuffer->renderEncoder setFragmentSamplerState:commandBuffer->fragmentSamplers[0] atIndex:0];
++        } else {
+             [commandBuffer->renderEncoder setFragmentSamplerStates:commandBuffer->fragmentSamplers
+-                                                         withRange:NSMakeRange(0, graphicsPipeline->header.num_fragment_samplers)];
++                                                         withRange:NSMakeRange(0, numSamplers)];
++        }
++        commandBuffer->boundFragmentSamplerCount = numSamplers;
++        commandBuffer->needFragmentSamplerStateBind = false;
++    }
++
++    // Fragment Textures
++    if (commandBuffer->needFragmentTextureBind && graphicsPipeline->header.num_fragment_samplers > 0) {
++        Uint32 numSamplers = graphicsPipeline->header.num_fragment_samplers;
++        if (numSamplers == 1) {
++            [commandBuffer->renderEncoder setFragmentTexture:commandBuffer->fragmentTextures[0] atIndex:0];
++        } else {
+             [commandBuffer->renderEncoder setFragmentTextures:commandBuffer->fragmentTextures
+-                                                    withRange:NSMakeRange(0, graphicsPipeline->header.num_fragment_samplers)];
++                                                    withRange:NSMakeRange(0, numSamplers)];
+         }
+-        commandBuffer->needFragmentSamplerBind = false;
++        commandBuffer->boundFragmentTextureCount = numSamplers;
++        commandBuffer->needFragmentTextureBind = false;
+     }
+ 
+     // Fragment Storage Textures
+-
+-    if (commandBuffer->needFragmentReadOnlyStorageTextureBind) {
+-        if (graphicsPipeline->header.num_fragment_readonly_storage_textures > 0) {
+-            [commandBuffer->renderEncoder setFragmentTextures:commandBuffer->fragmentReadOnlyStorageTextures
+-                                                    withRange:NSMakeRange(graphicsPipeline->header.num_fragment_samplers,
+-                                                                          graphicsPipeline->header.num_fragment_readonly_storage_textures)];
+-        }
++    if (commandBuffer->needFragmentReadOnlyStorageTextureBind &&
++        graphicsPipeline->header.num_fragment_readonly_storage_textures > 0) {
++        [commandBuffer->renderEncoder setFragmentTextures:commandBuffer->fragmentReadOnlyStorageTextures
++                                                withRange:NSMakeRange(graphicsPipeline->header.num_fragment_samplers,
++                                                                      graphicsPipeline->header.num_fragment_readonly_storage_textures)];
+         commandBuffer->needFragmentReadOnlyStorageTextureBind = false;
+     }
+ 
+     // Fragment Storage Buffers
+-
+-    if (commandBuffer->needFragmentReadOnlyStorageBufferBind) {
+-        if (graphicsPipeline->header.num_fragment_readonly_storage_buffers > 0) {
+-            [commandBuffer->renderEncoder setFragmentBuffers:commandBuffer->fragmentReadOnlyStorageBuffers
+-                                                     offsets:offsets
+-                                                   withRange:NSMakeRange(graphicsPipeline->header.num_fragment_uniform_buffers,
+-                                                                         graphicsPipeline->header.num_fragment_readonly_storage_buffers)];
+-        }
++    if (commandBuffer->needFragmentReadOnlyStorageBufferBind &&
++        graphicsPipeline->header.num_fragment_readonly_storage_buffers > 0) {
++        [commandBuffer->renderEncoder setFragmentBuffers:commandBuffer->fragmentReadOnlyStorageBuffers
++                                                 offsets:offsets
++                                               withRange:NSMakeRange(graphicsPipeline->header.num_fragment_uniform_buffers,
++                                                                     graphicsPipeline->header.num_fragment_readonly_storage_buffers)];
+         commandBuffer->needFragmentReadOnlyStorageBufferBind = false;
+     }
+ 
+     // Fragment Uniform Buffers
+-
+     for (Uint32 i = 0; i < graphicsPipeline->header.num_fragment_uniform_buffers; i += 1) {
+         if (commandBuffer->needFragmentUniformBufferBind[i]) {
+-            if (graphicsPipeline->header.num_fragment_uniform_buffers > i) {
+-                [commandBuffer->renderEncoder
+-                    setFragmentBuffer:commandBuffer->fragmentUniformBuffers[i]->handle
+-                            offset:commandBuffer->fragmentUniformBuffers[i]->drawOffset
+-                            atIndex:i];
++            MetalUniformBuffer *ub = commandBuffer->fragmentUniformBuffers[i];
++            if (commandBuffer->boundFragmentUniformBuffers[i] == ub) {
++                if (commandBuffer->boundFragmentUniformOffsets[i] != ub->drawOffset) {
++                    [commandBuffer->renderEncoder setFragmentBufferOffset:ub->drawOffset atIndex:i];
++                    commandBuffer->boundFragmentUniformOffsets[i] = ub->drawOffset;
++                }
++            } else {
++                [commandBuffer->renderEncoder setFragmentBuffer:ub->handle offset:ub->drawOffset atIndex:i];
++                commandBuffer->boundFragmentUniformBuffers[i] = ub;
++                commandBuffer->boundFragmentUniformOffsets[i] = ub->drawOffset;
+             }
+             commandBuffer->needFragmentUniformBufferBind[i] = false;
+         }
+     }
+ }
+ 
+-// This function assumes that it's called from within an autorelease pool
+ static void METAL_INTERNAL_BindComputeResources(
+     MetalCommandBuffer *commandBuffer)
+ {
+     MetalComputePipeline *computePipeline = commandBuffer->compute_pipeline;
+     NSUInteger offsets[MAX_STORAGE_BUFFERS_PER_STAGE] = { 0 };
+ 
+-    if (commandBuffer->needComputeSamplerBind) {
+-        if (computePipeline->header.numSamplers > 0) {
++    if (commandBuffer->needComputeTextureBind && computePipeline->header.numSamplers > 0) {
++        Uint32 numSamplers = computePipeline->header.numSamplers;
++        if (numSamplers == 1) {
++            [commandBuffer->computeEncoder setTexture:commandBuffer->computeSamplerTextures[0] atIndex:0];
++        } else {
+             [commandBuffer->computeEncoder setTextures:commandBuffer->computeSamplerTextures
+-                                             withRange:NSMakeRange(0, computePipeline->header.numSamplers)];
+-            [commandBuffer->computeEncoder setSamplerStates:commandBuffer->computeSamplers
+-                                                  withRange:NSMakeRange(0, computePipeline->header.numSamplers)];
++                                             withRange:NSMakeRange(0, numSamplers)];
+         }
+-        commandBuffer->needComputeSamplerBind = false;
++        commandBuffer->boundComputeTextureCount = numSamplers;
++        commandBuffer->needComputeTextureBind = false;
+     }
+ 
+-    if (commandBuffer->needComputeReadOnlyStorageTextureBind) {
+-        if (computePipeline->header.numReadonlyStorageTextures > 0) {
+-            [commandBuffer->computeEncoder setTextures:commandBuffer->computeReadOnlyTextures
+-                                             withRange:NSMakeRange(
+-                                                           computePipeline->header.numSamplers,
+-                                                           computePipeline->header.numReadonlyStorageTextures)];
++    if (commandBuffer->needComputeSamplerStateBind && computePipeline->header.numSamplers > 0) {
++        Uint32 numSamplers = computePipeline->header.numSamplers;
++        if (numSamplers == 1) {
++            [commandBuffer->computeEncoder setSamplerState:commandBuffer->computeSamplers[0] atIndex:0];
++        } else {
++            [commandBuffer->computeEncoder setSamplerStates:commandBuffer->computeSamplers
++                                                  withRange:NSMakeRange(0, numSamplers)];
+         }
++        commandBuffer->boundComputeSamplerCount = numSamplers;
++        commandBuffer->needComputeSamplerStateBind = false;
++    }
++
++    if (commandBuffer->needComputeReadOnlyStorageTextureBind &&
++        computePipeline->header.numReadonlyStorageTextures > 0) {
++        [commandBuffer->computeEncoder setTextures:commandBuffer->computeReadOnlyTextures
++                                         withRange:NSMakeRange(
++                                                       computePipeline->header.numSamplers,
++                                                       computePipeline->header.numReadonlyStorageTextures)];
+         commandBuffer->needComputeReadOnlyStorageTextureBind = false;
+     }
+ 
+-    if (commandBuffer->needComputeReadOnlyStorageBufferBind) {
+-        if (computePipeline->header.numReadonlyStorageBuffers > 0) {
+-            [commandBuffer->computeEncoder setBuffers:commandBuffer->computeReadOnlyBuffers
+-                                              offsets:offsets
+-                                            withRange:NSMakeRange(computePipeline->header.numUniformBuffers,
+-                                                                  computePipeline->header.numReadonlyStorageBuffers)];
+-        }
++    if (commandBuffer->needComputeReadOnlyStorageBufferBind &&
++        computePipeline->header.numReadonlyStorageBuffers > 0) {
++        [commandBuffer->computeEncoder setBuffers:commandBuffer->computeReadOnlyBuffers
++                                          offsets:offsets
++                                        withRange:NSMakeRange(computePipeline->header.numUniformBuffers,
++                                                              computePipeline->header.numReadonlyStorageBuffers)];
+         commandBuffer->needComputeReadOnlyStorageBufferBind = false;
+     }
+ 
+-    for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
++    for (Uint32 i = 0; i < computePipeline->header.numUniformBuffers; i += 1) {
+         if (commandBuffer->needComputeUniformBufferBind[i]) {
+-            if (computePipeline->header.numUniformBuffers > i) {
+-                [commandBuffer->computeEncoder
+-                    setBuffer:commandBuffer->computeUniformBuffers[i]->handle
+-                    offset:commandBuffer->computeUniformBuffers[i]->drawOffset
+-                    atIndex:i];
++            MetalUniformBuffer *ub = commandBuffer->computeUniformBuffers[i];
++            if (commandBuffer->boundComputeUniformBuffers[i] == ub) {
++                if (commandBuffer->boundComputeUniformOffsets[i] != ub->drawOffset) {
++                    [commandBuffer->computeEncoder setBufferOffset:ub->drawOffset atIndex:i];
++                    commandBuffer->boundComputeUniformOffsets[i] = ub->drawOffset;
++                }
++            } else {
++                [commandBuffer->computeEncoder setBuffer:ub->handle offset:ub->drawOffset atIndex:i];
++                commandBuffer->boundComputeUniformBuffers[i] = ub;
++                commandBuffer->boundComputeUniformOffsets[i] = ub->drawOffset;
+             }
++            commandBuffer->needComputeUniformBufferBind[i] = false;
+         }
+-        commandBuffer->needComputeUniformBufferBind[i] = false;
+     }
+ }
+ 
+@@ -3233,23 +3632,21 @@ static void METAL_DrawIndexedPrimitives(
+     Sint32 vertexOffset,
+     Uint32 firstInstance)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
+-        Uint32 indexSize = IndexSize(metalCommandBuffer->index_element_size);
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
++    Uint32 indexSize = IndexSize(metalCommandBuffer->index_element_size);
+ 
+-        METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
++    METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
+ 
+-        [metalCommandBuffer->renderEncoder
+-            drawIndexedPrimitives:SDLToMetal_PrimitiveType[primitiveType]
+-                       indexCount:numIndices
+-                        indexType:SDLToMetal_IndexType[metalCommandBuffer->index_element_size]
+-                      indexBuffer:metalCommandBuffer->indexBuffer->handle
+-                indexBufferOffset:metalCommandBuffer->indexBufferOffset + (firstIndex * indexSize)
+-                    instanceCount:numInstances
+-                       baseVertex:vertexOffset
+-                     baseInstance:firstInstance];
+-    }
++    [metalCommandBuffer->renderEncoder
++        drawIndexedPrimitives:SDLToMetal_PrimitiveType[primitiveType]
++                   indexCount:numIndices
++                    indexType:SDLToMetal_IndexType[metalCommandBuffer->index_element_size]
++                  indexBuffer:metalCommandBuffer->indexBuffer->handle
++            indexBufferOffset:metalCommandBuffer->indexBufferOffset + (firstIndex * indexSize)
++                instanceCount:numInstances
++                   baseVertex:vertexOffset
++                 baseInstance:firstInstance];
+ }
+ 
+ static void METAL_DrawPrimitives(
+@@ -3259,19 +3656,17 @@ static void METAL_DrawPrimitives(
+     Uint32 firstVertex,
+     Uint32 firstInstance)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
+ 
+-        METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
++    METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
+ 
+-        [metalCommandBuffer->renderEncoder
+-            drawPrimitives:SDLToMetal_PrimitiveType[primitiveType]
+-               vertexStart:firstVertex
+-               vertexCount:numVertices
+-             instanceCount:numInstances
+-              baseInstance:firstInstance];
+-    }
++    [metalCommandBuffer->renderEncoder
++        drawPrimitives:SDLToMetal_PrimitiveType[primitiveType]
++           vertexStart:firstVertex
++           vertexCount:numVertices
++         instanceCount:numInstances
++          baseInstance:firstInstance];
+ }
+ 
+ static void METAL_DrawPrimitivesIndirect(
+@@ -3280,25 +3675,23 @@ static void METAL_DrawPrimitivesIndirect(
+     Uint32 offset,
+     Uint32 drawCount)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MetalBuffer *metalBuffer = ((MetalBufferContainer *)buffer)->activeBuffer;
+-        SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
+-
+-        METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalBuffer *metalBuffer = ((MetalBufferContainer *)buffer)->activeBuffer;
++    SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
+ 
+-        /* Metal: "We have multi-draw at home!"
+-         * Multi-draw at home:
+-         */
+-        for (Uint32 i = 0; i < drawCount; i += 1) {
+-            [metalCommandBuffer->renderEncoder
+-                      drawPrimitives:SDLToMetal_PrimitiveType[primitiveType]
+-                      indirectBuffer:metalBuffer->handle
+-                indirectBufferOffset:offset + (sizeof(SDL_GPUIndirectDrawCommand) * i)];
+-        }
++    METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
+ 
+-        METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
++    /* Metal: "We have multi-draw at home!"
++     * Multi-draw at home:
++     */
++    for (Uint32 i = 0; i < drawCount; i += 1) {
++        [metalCommandBuffer->renderEncoder
++                  drawPrimitives:SDLToMetal_PrimitiveType[primitiveType]
++                  indirectBuffer:metalBuffer->handle
++            indirectBufferOffset:offset + (sizeof(SDL_GPUIndirectDrawCommand) * i)];
+     }
++
++    METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
+ }
+ 
+ static void METAL_DrawIndexedPrimitivesIndirect(
+@@ -3307,25 +3700,23 @@ static void METAL_DrawIndexedPrimitivesIndirect(
+     Uint32 offset,
+     Uint32 drawCount)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MetalBuffer *metalBuffer = ((MetalBufferContainer *)buffer)->activeBuffer;
+-        SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
+-
+-        METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalBuffer *metalBuffer = ((MetalBufferContainer *)buffer)->activeBuffer;
++    SDL_GPUPrimitiveType primitiveType = metalCommandBuffer->graphics_pipeline->primitiveType;
+ 
+-        for (Uint32 i = 0; i < drawCount; i += 1) {
+-            [metalCommandBuffer->renderEncoder
+-                drawIndexedPrimitives:SDLToMetal_PrimitiveType[primitiveType]
+-                            indexType:SDLToMetal_IndexType[metalCommandBuffer->index_element_size]
+-                          indexBuffer:metalCommandBuffer->indexBuffer->handle
+-                    indexBufferOffset:metalCommandBuffer->indexBufferOffset
+-                       indirectBuffer:metalBuffer->handle
+-                 indirectBufferOffset:offset + (sizeof(SDL_GPUIndexedIndirectDrawCommand) * i)];
+-        }
++    METAL_INTERNAL_BindGraphicsResources(metalCommandBuffer);
+ 
+-        METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
++    for (Uint32 i = 0; i < drawCount; i += 1) {
++        [metalCommandBuffer->renderEncoder
++            drawIndexedPrimitives:SDLToMetal_PrimitiveType[primitiveType]
++                        indexType:SDLToMetal_IndexType[metalCommandBuffer->index_element_size]
++                      indexBuffer:metalCommandBuffer->indexBuffer->handle
++                indexBufferOffset:metalCommandBuffer->indexBufferOffset
++                   indirectBuffer:metalBuffer->handle
++             indirectBufferOffset:offset + (sizeof(SDL_GPUIndexedIndirectDrawCommand) * i)];
+     }
++
++    METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
+ }
+ 
+ static void METAL_BeginOcclusionQuery(
+@@ -3333,65 +3724,63 @@ static void METAL_BeginOcclusionQuery(
+     SDL_GPUOcclusionQueryType type,
+     Uint32 offset)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer*)commandBuffer;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+ 
+-        MTLVisibilityResultMode mode = type == SDL_GPU_OCCLUSION_QUERY_BINARY ? MTLVisibilityResultModeBoolean : MTLVisibilityResultModeCounting;
+-        [metalCommandBuffer->renderEncoder setVisibilityResultMode:mode
+-                                                            offset:offset];
+-    }
++    MTLVisibilityResultMode mode = type == SDL_GPU_OCCLUSION_QUERY_BINARY ? MTLVisibilityResultModeBoolean : MTLVisibilityResultModeCounting;
++    [metalCommandBuffer->renderEncoder setVisibilityResultMode:mode
++                                                        offset:offset];
+ }
+ 
+ static void METAL_EndOcclusionQuery(
+     SDL_GPUCommandBuffer *commandBuffer,
+     Uint32 offset)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer*)commandBuffer;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+ 
+-        [metalCommandBuffer->renderEncoder setVisibilityResultMode:MTLVisibilityResultModeDisabled
+-                                                            offset:offset];
+-    }
++    [metalCommandBuffer->renderEncoder setVisibilityResultMode:MTLVisibilityResultModeDisabled
++                                                        offset:offset];
+ }
+ 
+ static void METAL_EndRenderPass(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        [metalCommandBuffer->renderEncoder endEncoding];
+-        metalCommandBuffer->renderEncoder = nil;
+-
+-        for (Uint32 i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
+-            metalCommandBuffer->vertexBuffers[i] = nil;
+-            metalCommandBuffer->vertexBufferOffsets[i] = 0;
+-            metalCommandBuffer->vertexBufferCount = 0;
+-        }
+-        for (Uint32 i = 0; i < MAX_TEXTURE_SAMPLERS_PER_STAGE; i += 1) {
+-            metalCommandBuffer->vertexSamplers[i] = nil;
+-            metalCommandBuffer->vertexTextures[i] = nil;
+-            metalCommandBuffer->fragmentSamplers[i] = nil;
+-            metalCommandBuffer->fragmentTextures[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
+-            metalCommandBuffer->vertexReadOnlyStorageTextures[i] = nil;
+-            metalCommandBuffer->fragmentReadOnlyStorageTextures[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i += 1) {
+-            metalCommandBuffer->vertexReadWriteStorageTextures[i] = nil;
+-            metalCommandBuffer->fragmentReadWriteStorageTextures[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
+-            metalCommandBuffer->vertexReadOnlyStorageBuffers[i] = nil;
+-            metalCommandBuffer->fragmentReadOnlyStorageBuffers[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i += 1) {
+-            metalCommandBuffer->vertexReadWriteStorageBuffers[i] = nil;
+-            metalCommandBuffer->fragmentReadWriteStorageBuffers[i] = nil;
+-        }
+-
+-        if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
+-            if (metalCommandBuffer->timestampBuffer != NULL) {
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    [metalCommandBuffer->renderEncoder endEncoding];
++    metalCommandBuffer->renderEncoder = nil;
++    METAL_INTERNAL_ResetRenderBindings(metalCommandBuffer);
++
++    for (Uint32 i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
++        metalCommandBuffer->vertexBuffers[i] = nil;
++        metalCommandBuffer->vertexBufferOffsets[i] = 0;
++    }
++    metalCommandBuffer->vertexBufferCount = 0;
++    metalCommandBuffer->needVertexBufferBind = false;
++    for (Uint32 i = 0; i < MAX_TEXTURE_SAMPLERS_PER_STAGE; i += 1) {
++        metalCommandBuffer->vertexSamplers[i] = nil;
++        metalCommandBuffer->vertexTextures[i] = nil;
++        metalCommandBuffer->fragmentSamplers[i] = nil;
++        metalCommandBuffer->fragmentTextures[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
++        metalCommandBuffer->vertexReadOnlyStorageTextures[i] = nil;
++        metalCommandBuffer->fragmentReadOnlyStorageTextures[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i += 1) {
++        metalCommandBuffer->vertexReadWriteStorageTextures[i] = nil;
++        metalCommandBuffer->fragmentReadWriteStorageTextures[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
++        metalCommandBuffer->vertexReadOnlyStorageBuffers[i] = nil;
++        metalCommandBuffer->fragmentReadOnlyStorageBuffers[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i += 1) {
++        metalCommandBuffer->vertexReadWriteStorageBuffers[i] = nil;
++        metalCommandBuffer->fragmentReadWriteStorageBuffers[i] = nil;
++    }
++
++    if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
++        if (metalCommandBuffer->timestampBuffer != NULL) {
++            @autoreleasepool {
+                 METAL_INTERNAL_ResolveTimestampSynchronizationHack(metalCommandBuffer);
+ 
+                 id<MTLBlitCommandEncoder> blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
+@@ -3413,7 +3802,6 @@ static void METAL_EndRenderPass(
+     }
+ }
+ 
+-// This function assumes that it's called from within an autorelease pool
+ static void METAL_INTERNAL_PushUniformData(
+     MetalCommandBuffer *metalCommandBuffer,
+     SDL_GPUShaderStage shaderStage,
+@@ -3447,9 +3835,7 @@ static void METAL_INTERNAL_PushUniformData(
+         return;
+     }
+ 
+-    alignedDataLength = METAL_INTERNAL_NextHighestAlignment(
+-        length,
+-        256);
++    alignedDataLength = (length + 255u) & ~255u;
+ 
+     if (metalUniformBuffer->writeOffset + alignedDataLength >= UNIFORM_BUFFER_SIZE) {
+         metalUniformBuffer = METAL_INTERNAL_AcquireUniformBufferFromPool(
+@@ -3473,7 +3859,7 @@ static void METAL_INTERNAL_PushUniformData(
+     metalUniformBuffer->drawOffset = metalUniformBuffer->writeOffset;
+ 
+     SDL_memcpy(
+-        (metalUniformBuffer->handle).contents + metalUniformBuffer->writeOffset,
++        metalUniformBuffer->mappedPtr + metalUniformBuffer->writeOffset,
+         data,
+         length);
+ 
+@@ -3496,14 +3882,12 @@ static void METAL_PushVertexUniformData(
+     const void *data,
+     Uint32 length)
+ {
+-    @autoreleasepool {
+-        METAL_INTERNAL_PushUniformData(
+-            (MetalCommandBuffer *)commandBuffer,
+-            SDL_GPU_SHADERSTAGE_VERTEX,
+-            slotIndex,
+-            data,
+-            length);
+-    }
++    METAL_INTERNAL_PushUniformData(
++        (MetalCommandBuffer *)commandBuffer,
++        SDL_GPU_SHADERSTAGE_VERTEX,
++        slotIndex,
++        data,
++        length);
+ }
+ 
+ static void METAL_PushFragmentUniformData(
+@@ -3512,14 +3896,12 @@ static void METAL_PushFragmentUniformData(
+     const void *data,
+     Uint32 length)
+ {
+-    @autoreleasepool {
+-        METAL_INTERNAL_PushUniformData(
+-            (MetalCommandBuffer *)commandBuffer,
+-            SDL_GPU_SHADERSTAGE_FRAGMENT,
+-            slotIndex,
+-            data,
+-            length);
+-    }
++    METAL_INTERNAL_PushUniformData(
++        (MetalCommandBuffer *)commandBuffer,
++        SDL_GPU_SHADERSTAGE_FRAGMENT,
++        slotIndex,
++        data,
++        length);
+ }
+ 
+ // Blit
+@@ -3549,6 +3931,17 @@ static void METAL_Blit(
+ 
+ // Compute State
+ 
++static void METAL_INTERNAL_ResetComputeBindings(MetalCommandBuffer *commandBuffer)
++{
++    commandBuffer->compute_pipeline = NULL;
++    commandBuffer->boundComputePipelineId = 0;
++    SDL_zero(commandBuffer->prevComputeHeader);
++    commandBuffer->boundComputeSamplerCount = 0;
++    commandBuffer->boundComputeTextureCount = 0;
++    SDL_zeroa(commandBuffer->boundComputeUniformBuffers);
++    SDL_zeroa(commandBuffer->boundComputeUniformOffsets);
++}
++
+ static void METAL_BeginComputePass(
+     SDL_GPUCommandBuffer *commandBuffer,
+     const SDL_GPUComputePassInfo *computePassInfo)
+@@ -3633,6 +4026,8 @@ static void METAL_BeginComputePass(
+ 
+             metalCommandBuffer->computeReadWriteBuffers[i] = buffer->handle;
+         }
++
++        METAL_INTERNAL_ResetComputeBindings(metalCommandBuffer);
+     }
+ }
+ 
+@@ -3640,47 +4035,90 @@ static void METAL_BindComputePipeline(
+     SDL_GPUCommandBuffer *commandBuffer,
+     SDL_GPUComputePipeline *computePipeline)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MetalComputePipeline *pipeline = (MetalComputePipeline *)computePipeline;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalComputePipeline *pipeline = (MetalComputePipeline *)computePipeline;
++    bool hasPrevPipeline = (metalCommandBuffer->boundComputePipelineId != 0);
++    ComputePipelineCommonHeader prevHeader = metalCommandBuffer->prevComputeHeader;
+ 
+-        metalCommandBuffer->compute_pipeline = pipeline;
++    if (metalCommandBuffer->boundComputePipelineId == pipeline->pipelineId) {
++        return;
++    }
+ 
+-        [metalCommandBuffer->computeEncoder setComputePipelineState:pipeline->handle];
++    metalCommandBuffer->compute_pipeline = pipeline;
++    metalCommandBuffer->boundComputePipelineId = pipeline->pipelineId;
++    metalCommandBuffer->prevComputeHeader = pipeline->header;
+ 
+-        for (Uint32 i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
+-            metalCommandBuffer->needComputeUniformBufferBind[i] = true;
+-        }
++    [metalCommandBuffer->computeEncoder setComputePipelineState:pipeline->handle];
+ 
+-        for (Uint32 i = 0; i < pipeline->header.numUniformBuffers; i += 1) {
+-            if (metalCommandBuffer->computeUniformBuffers[i] == NULL) {
+-                metalCommandBuffer->computeUniformBuffers[i] = METAL_INTERNAL_AcquireUniformBufferFromPool(
+-                    metalCommandBuffer);
++    if (hasPrevPipeline) {
++        if (prevHeader.numReadonlyStorageTextures > 0 ||
++            prevHeader.numReadWriteStorageTextures > 0) {
++            metalCommandBuffer->boundComputeTextureCount = SDL_min(
++                metalCommandBuffer->boundComputeTextureCount,
++                prevHeader.numSamplers);
++        }
++        if (prevHeader.numReadonlyStorageBuffers > 0 ||
++            prevHeader.numReadWriteStorageBuffers > 0) {
++            for (Uint32 i = prevHeader.numUniformBuffers; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
++                metalCommandBuffer->boundComputeUniformBuffers[i] = NULL;
+             }
+         }
++    }
++
++    for (Uint32 i = 0; i < pipeline->header.numUniformBuffers; i += 1) {
++        if (metalCommandBuffer->computeUniformBuffers[i] == NULL) {
++            metalCommandBuffer->computeUniformBuffers[i] = METAL_INTERNAL_AcquireUniformBufferFromPool(
++                metalCommandBuffer);
++        }
++        if (metalCommandBuffer->boundComputeUniformBuffers[i] != metalCommandBuffer->computeUniformBuffers[i]) {
++            metalCommandBuffer->needComputeUniformBufferBind[i] = true;
++        }
++    }
+ 
+-        metalCommandBuffer->needComputeSamplerBind = true;
++    if (metalCommandBuffer->boundComputeSamplerCount < pipeline->header.numSamplers) {
++        metalCommandBuffer->needComputeSamplerStateBind = true;
++    }
++    if (metalCommandBuffer->boundComputeTextureCount < pipeline->header.numSamplers) {
++        metalCommandBuffer->needComputeTextureBind = true;
++    }
++    if (pipeline->header.numReadonlyStorageTextures > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.numSamplers != pipeline->header.numSamplers ||
++         prevHeader.numReadonlyStorageTextures < pipeline->header.numReadonlyStorageTextures)) {
+         metalCommandBuffer->needComputeReadOnlyStorageTextureBind = true;
++    }
++    if (pipeline->header.numReadonlyStorageBuffers > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.numUniformBuffers != pipeline->header.numUniformBuffers ||
++         prevHeader.numReadonlyStorageBuffers < pipeline->header.numReadonlyStorageBuffers)) {
+         metalCommandBuffer->needComputeReadOnlyStorageBufferBind = true;
++    }
+ 
+-        // Bind write-only resources
+-        if (pipeline->header.numReadWriteStorageTextures > 0) {
+-            [metalCommandBuffer->computeEncoder setTextures:metalCommandBuffer->computeReadWriteTextures
+-                                                  withRange:NSMakeRange(
+-                                                        pipeline->header.numSamplers +
+-                                                            pipeline->header.numReadonlyStorageTextures,
+-                                                        pipeline->header.numReadWriteStorageTextures)];
+-        }
+-
+-        NSUInteger offsets[MAX_STORAGE_WRITE_BUFFERS] = { 0 };
+-        if (pipeline->header.numReadWriteStorageBuffers > 0) {
+-            [metalCommandBuffer->computeEncoder setBuffers:metalCommandBuffer->computeReadWriteBuffers
+-                                                   offsets:offsets
+-                                                 withRange:NSMakeRange(
+-                                                        pipeline->header.numUniformBuffers +
+-                                                            pipeline->header.numReadonlyStorageBuffers,
+-                                                        pipeline->header.numReadWriteStorageBuffers)];
+-        }
++    // Bind write-only resources
++    if (pipeline->header.numReadWriteStorageTextures > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.numReadWriteStorageTextures != pipeline->header.numReadWriteStorageTextures ||
++         prevHeader.numSamplers != pipeline->header.numSamplers ||
++         prevHeader.numReadonlyStorageTextures != pipeline->header.numReadonlyStorageTextures)) {
++        [metalCommandBuffer->computeEncoder setTextures:metalCommandBuffer->computeReadWriteTextures
++                                              withRange:NSMakeRange(
++                                                    pipeline->header.numSamplers +
++                                                        pipeline->header.numReadonlyStorageTextures,
++                                                    pipeline->header.numReadWriteStorageTextures)];
++    }
++
++    NSUInteger offsets[MAX_STORAGE_WRITE_BUFFERS] = { 0 };
++    if (pipeline->header.numReadWriteStorageBuffers > 0 &&
++        (!hasPrevPipeline ||
++         prevHeader.numReadWriteStorageBuffers != pipeline->header.numReadWriteStorageBuffers ||
++         prevHeader.numUniformBuffers != pipeline->header.numUniformBuffers ||
++         prevHeader.numReadonlyStorageBuffers != pipeline->header.numReadonlyStorageBuffers)) {
++        [metalCommandBuffer->computeEncoder setBuffers:metalCommandBuffer->computeReadWriteBuffers
++                                               offsets:offsets
++                                             withRange:NSMakeRange(
++                                                    pipeline->header.numUniformBuffers +
++                                                        pipeline->header.numReadonlyStorageBuffers,
++                                                    pipeline->header.numReadWriteStorageBuffers)];
+     }
+ }
+ 
+@@ -3700,7 +4138,7 @@ static void METAL_BindComputeSamplers(
+ 
+         if (metalCommandBuffer->computeSamplers[firstSlot + i] != sampler->handle) {
+             metalCommandBuffer->computeSamplers[firstSlot + i] = sampler->handle;
+-            metalCommandBuffer->needComputeSamplerBind = true;
++            metalCommandBuffer->needComputeSamplerStateBind = true;
+         }
+ 
+         if (metalCommandBuffer->computeSamplerTextures[firstSlot + i] != textureContainer->activeTexture->handle) {
+@@ -3711,7 +4149,7 @@ static void METAL_BindComputeSamplers(
+             metalCommandBuffer->computeSamplerTextures[firstSlot + i] =
+                 textureContainer->activeTexture->handle;
+ 
+-            metalCommandBuffer->needComputeSamplerBind = true;
++            metalCommandBuffer->needComputeTextureBind = true;
+         }
+     }
+ }
+@@ -3772,14 +4210,12 @@ static void METAL_PushComputeUniformData(
+     const void *data,
+     Uint32 length)
+ {
+-    @autoreleasepool {
+-        METAL_INTERNAL_PushUniformData(
+-            (MetalCommandBuffer *)commandBuffer,
+-            SDL_GPU_SHADERSTAGE_COMPUTE,
+-            slotIndex,
+-            data,
+-            length);
+-    }
++    METAL_INTERNAL_PushUniformData(
++        (MetalCommandBuffer *)commandBuffer,
++        SDL_GPU_SHADERSTAGE_COMPUTE,
++        slotIndex,
++        data,
++        length);
+ }
+ 
+ static void METAL_DispatchCompute(
+@@ -3788,20 +4224,18 @@ static void METAL_DispatchCompute(
+     Uint32 groupcountY,
+     Uint32 groupcountZ)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MTLSize threadgroups = MTLSizeMake(groupcountX, groupcountY, groupcountZ);
+-        MTLSize threadsPerThreadgroup = MTLSizeMake(
+-            metalCommandBuffer->compute_pipeline->threadcountX,
+-            metalCommandBuffer->compute_pipeline->threadcountY,
+-            metalCommandBuffer->compute_pipeline->threadcountZ);
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MTLSize threadgroups = MTLSizeMake(groupcountX, groupcountY, groupcountZ);
++    MTLSize threadsPerThreadgroup = MTLSizeMake(
++        metalCommandBuffer->compute_pipeline->threadcountX,
++        metalCommandBuffer->compute_pipeline->threadcountY,
++        metalCommandBuffer->compute_pipeline->threadcountZ);
+ 
+-        METAL_INTERNAL_BindComputeResources(metalCommandBuffer);
++    METAL_INTERNAL_BindComputeResources(metalCommandBuffer);
+ 
+-        [metalCommandBuffer->computeEncoder
+-             dispatchThreadgroups:threadgroups
+-            threadsPerThreadgroup:threadsPerThreadgroup];
+-    }
++    [metalCommandBuffer->computeEncoder
++         dispatchThreadgroups:threadgroups
++        threadsPerThreadgroup:threadsPerThreadgroup];
+ }
+ 
+ static void METAL_DispatchComputeIndirect(
+@@ -3809,52 +4243,51 @@ static void METAL_DispatchComputeIndirect(
+     SDL_GPUBuffer *buffer,
+     Uint32 offset)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        MetalBuffer *metalBuffer = ((MetalBufferContainer *)buffer)->activeBuffer;
+-        MTLSize threadsPerThreadgroup = MTLSizeMake(
+-            metalCommandBuffer->compute_pipeline->threadcountX,
+-            metalCommandBuffer->compute_pipeline->threadcountY,
+-            metalCommandBuffer->compute_pipeline->threadcountZ);
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    MetalBuffer *metalBuffer = ((MetalBufferContainer *)buffer)->activeBuffer;
++    MTLSize threadsPerThreadgroup = MTLSizeMake(
++        metalCommandBuffer->compute_pipeline->threadcountX,
++        metalCommandBuffer->compute_pipeline->threadcountY,
++        metalCommandBuffer->compute_pipeline->threadcountZ);
+ 
+-        METAL_INTERNAL_BindComputeResources(metalCommandBuffer);
++    METAL_INTERNAL_BindComputeResources(metalCommandBuffer);
+ 
+-        [metalCommandBuffer->computeEncoder
+-            dispatchThreadgroupsWithIndirectBuffer:metalBuffer->handle
+-                              indirectBufferOffset:offset
+-                             threadsPerThreadgroup:threadsPerThreadgroup];
++    [metalCommandBuffer->computeEncoder
++        dispatchThreadgroupsWithIndirectBuffer:metalBuffer->handle
++                          indirectBufferOffset:offset
++                         threadsPerThreadgroup:threadsPerThreadgroup];
+ 
+-        METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
+-    }
++    METAL_INTERNAL_TrackBuffer(metalCommandBuffer, metalBuffer);
+ }
+ 
+ static void METAL_EndComputePass(
+     SDL_GPUCommandBuffer *commandBuffer)
+ {
+-    @autoreleasepool {
+-        MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
+-        [metalCommandBuffer->computeEncoder endEncoding];
+-        metalCommandBuffer->computeEncoder = nil;
++    MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
++    [metalCommandBuffer->computeEncoder endEncoding];
++    metalCommandBuffer->computeEncoder = nil;
++    METAL_INTERNAL_ResetComputeBindings(metalCommandBuffer);
+ 
+-        for (Uint32 i = 0; i < MAX_TEXTURE_SAMPLERS_PER_STAGE; i += 1) {
+-            metalCommandBuffer->computeSamplers[i] = nil;
+-            metalCommandBuffer->computeSamplerTextures[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i += 1) {
+-            metalCommandBuffer->computeReadWriteTextures[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i += 1) {
+-            metalCommandBuffer->computeReadWriteBuffers[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
+-            metalCommandBuffer->computeReadOnlyTextures[i] = nil;
+-        }
+-        for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
+-            metalCommandBuffer->computeReadOnlyBuffers[i] = nil;
+-        }
++    for (Uint32 i = 0; i < MAX_TEXTURE_SAMPLERS_PER_STAGE; i += 1) {
++        metalCommandBuffer->computeSamplers[i] = nil;
++        metalCommandBuffer->computeSamplerTextures[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_WRITE_TEXTURES; i += 1) {
++        metalCommandBuffer->computeReadWriteTextures[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_WRITE_BUFFERS; i += 1) {
++        metalCommandBuffer->computeReadWriteBuffers[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_TEXTURES_PER_STAGE; i += 1) {
++        metalCommandBuffer->computeReadOnlyTextures[i] = nil;
++    }
++    for (Uint32 i = 0; i < MAX_STORAGE_BUFFERS_PER_STAGE; i += 1) {
++        metalCommandBuffer->computeReadOnlyBuffers[i] = nil;
++    }
+ 
+-        if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
+-            if (metalCommandBuffer->timestampBuffer != NULL) {
++    if (@available(macOS 11.0, iOS 14, tvOS 14, *)) {
++        if (metalCommandBuffer->timestampBuffer != NULL) {
++            @autoreleasepool {
+                 METAL_INTERNAL_ResolveTimestampSynchronizationHack(metalCommandBuffer);
+ 
+                 id<MTLBlitCommandEncoder> blitEncoder = [metalCommandBuffer->handle blitCommandEncoder];
+@@ -3933,19 +4366,21 @@ static void METAL_INTERNAL_CleanCommandBuffer(
+         [commandBuffer->blitEncoder endEncoding];
+         commandBuffer->blitEncoder = nil;
+     }
++    commandBuffer->inCopyPass = false;
+ 
+     // Uniform buffers are now available
++    if (commandBuffer->usedUniformBufferCount > 0) {
++        SDL_LockMutex(renderer->acquireUniformBufferLock);
+ 
+-    SDL_LockMutex(renderer->acquireUniformBufferLock);
++        for (i = 0; i < commandBuffer->usedUniformBufferCount; i += 1) {
++            METAL_INTERNAL_ReturnUniformBufferToPool(
++                renderer,
++                commandBuffer->usedUniformBuffers[i]);
++        }
++        commandBuffer->usedUniformBufferCount = 0;
+ 
+-    for (i = 0; i < commandBuffer->usedUniformBufferCount; i += 1) {
+-        METAL_INTERNAL_ReturnUniformBufferToPool(
+-            renderer,
+-            commandBuffer->usedUniformBuffers[i]);
++        SDL_UnlockMutex(renderer->acquireUniformBufferLock);
+     }
+-    commandBuffer->usedUniformBufferCount = 0;
+-
+-    SDL_UnlockMutex(renderer->acquireUniformBufferLock);
+ 
+     // Reference Counting
+ 
+@@ -3953,16 +4388,20 @@ static void METAL_INTERNAL_CleanCommandBuffer(
+         (void)SDL_AtomicDecRef(&commandBuffer->usedBuffers[i]->referenceCount);
+     }
+     commandBuffer->usedBufferCount = 0;
++    METAL_INTERNAL_PointerSetReset(&commandBuffer->usedBufferSet);
+ 
+     for (i = 0; i < commandBuffer->usedTextureCount; i += 1) {
+         (void)SDL_AtomicDecRef(&commandBuffer->usedTextures[i]->referenceCount);
+     }
+     commandBuffer->usedTextureCount = 0;
++    METAL_INTERNAL_PointerSetReset(&commandBuffer->usedTextureSet);
+ 
+     // Reset presentation
+     commandBuffer->windowDataCount = 0;
+ 
+-    // Reset bindings
++    METAL_INTERNAL_ResetRenderBindings(commandBuffer);
++    METAL_INTERNAL_ResetComputeBindings(commandBuffer);
++
+     for (i = 0; i < MAX_VERTEX_BUFFERS; i += 1) {
+         commandBuffer->vertexBuffers[i] = nil;
+         commandBuffer->vertexBufferOffsets[i] = 0;
+@@ -3999,17 +4438,20 @@ static void METAL_INTERNAL_CleanCommandBuffer(
+     }
+ 
+     commandBuffer->needVertexBufferBind = false;
+-    commandBuffer->needVertexSamplerBind = false;
++    commandBuffer->needVertexSamplerStateBind = false;
++    commandBuffer->needVertexTextureBind = false;
+     commandBuffer->needVertexReadOnlyStorageBufferBind = false;
+     commandBuffer->needVertexReadOnlyStorageTextureBind = false;
+     SDL_zeroa(commandBuffer->needVertexUniformBufferBind);
+ 
+-    commandBuffer->needFragmentSamplerBind = false;
++    commandBuffer->needFragmentSamplerStateBind = false;
++    commandBuffer->needFragmentTextureBind = false;
+     commandBuffer->needFragmentReadOnlyStorageBufferBind = false;
+     commandBuffer->needFragmentReadOnlyStorageTextureBind = false;
+     SDL_zeroa(commandBuffer->needFragmentUniformBufferBind);
+ 
+-    commandBuffer->needComputeSamplerBind = false;
++    commandBuffer->needComputeSamplerStateBind = false;
++    commandBuffer->needComputeTextureBind = false;
+     commandBuffer->needComputeReadOnlyStorageBufferBind = false;
+     commandBuffer->needComputeReadOnlyStorageTextureBind = false;
+     SDL_zeroa(commandBuffer->needComputeUniformBufferBind);
+@@ -4054,6 +4496,10 @@ static void METAL_INTERNAL_PerformPendingDestroys(
+     Sint32 i;
+     Uint32 j;
+ 
++    if (SDL_GetAtomicInt(&renderer->hasPendingDestroys) == 0) {
++        return;
++    }
++
+     SDL_LockMutex(renderer->disposeLock);
+ 
+     for (i = renderer->bufferContainersToDestroyCount - 1; i >= 0; i -= 1) {
+@@ -4086,6 +4532,11 @@ static void METAL_INTERNAL_PerformPendingDestroys(
+         }
+     }
+ 
++    if (renderer->bufferContainersToDestroyCount == 0 &&
++        renderer->textureContainersToDestroyCount == 0) {
++        SDL_SetAtomicInt(&renderer->hasPendingDestroys, 0);
++    }
++
+     SDL_UnlockMutex(renderer->disposeLock);
+ }
+ 
+@@ -4106,7 +4557,12 @@ static bool METAL_WaitForFences(
+     @autoreleasepool {
+         MetalRenderer *renderer = (MetalRenderer *)driverData;
+ 
+-        if (waitAll) {
++        if (numFences == 0) {
++            METAL_INTERNAL_PerformPendingDestroys(renderer);
++            return true;
++        }
++
++        if (waitAll || numFences == 1) {
+             for (Uint32 i = 0; i < numFences; i += 1) {
+                 MetalFence *fence = (MetalFence *)fences[i];
+                 [fence->commandBuffer waitUntilCompleted];
+@@ -4121,6 +4577,9 @@ static bool METAL_WaitForFences(
+                         break;
+                     }
+                 }
++                if (waiting) {
++                    SDL_DelayNS(100000);
++                }
+             }
+         }
+ 
+@@ -4444,6 +4903,9 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+         }
+         windowData->texture.handle = [windowData->drawable texture];
+ 
++        windowData->textureContainer.header.info.width = (Uint32)windowData->texture.handle.width;
++        windowData->textureContainer.header.info.height = (Uint32)windowData->texture.handle.height;
++
+         // Set up presentation
+         if (metalCommandBuffer->windowDataCount == metalCommandBuffer->windowDataCapacity) {
+             metalCommandBuffer->windowDataCapacity += 1;
+@@ -4457,10 +4919,10 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+         // Return the swapchain texture
+         *texture = (SDL_GPUTexture *)&windowData->textureContainer;
+         if (swapchainTextureWidth) {
+-            *swapchainTextureWidth = (Uint32)drawableSize.width;
++            *swapchainTextureWidth = windowData->textureContainer.header.info.width;
+         }
+         if (swapchainTextureHeight) {
+-            *swapchainTextureHeight = (Uint32)drawableSize.height;
++            *swapchainTextureHeight = windowData->textureContainer.header.info.height;
+         }
+         return true;
+     }
+@@ -5201,6 +5663,7 @@ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SD
+         // Remember debug mode
+         renderer->debugMode = debugMode;
+         renderer->allowedFramesInFlight = 2;
++        SDL_SetAtomicInt(&renderer->hasPendingDestroys, 0);
+ 
+         // Set up colorspace array
+         SwapchainCompositionToColorSpace[0] = kCGColorSpaceSRGB;
