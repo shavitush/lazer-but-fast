@@ -1,27 +1,59 @@
-From bc23d9ef3129396c88eac449de70a7e302a9cf63 Mon Sep 17 00:00:00 2001
+From 8deea467c374f7d73a05e17040c6d97cd073eb9b Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 23:50:33 +0200
-Subject: [PATCH] Gameplay: judge live inputs using hardware event timestamps
+Date: Wed, 30 Dec 2026 01:23:42 +0200
+Subject: [PATCH] Gameplay and Settings: performance toggles, non-blocking
+ pre-play GC, and timestamped input
 
-- Anchor wall-clock Stopwatch ticks to beatmap time in FramedBeatmapClock with rate-change, stop, seek, and rewind invalidation.
-- Step FrameStabilityContainer and RulesetInputManager through queued timestamped inputs on the integer millisecond grid so hit timing stays independent of frame rate and stalls while preserving ReplayInputHandler compatibility.
-- Add the Timestamped input toggle in OsuConfigManager, PerformanceExperimentBinding, and PerformanceExperimentSection (enabled by default).
-- Guard DrawableHoldNote.OnReleased against same-frame press and release sequences arriving before Update refreshes isHolding.
-- Add TestSceneTimestampedInput covering stall invariance, mouse and touch release timing, move-press ordering, clock rate changes, and toggle parity.
+- Add Performance settings section and PerformanceExperimentBinding for toggling optimizations live.
+- Advance gameplay clock before live input in FrameStabilityContainer and FramedBeatmapClock.
+- Run non-blocking pre-play Gen0 GC and exit LowLatency while paused in HighPerformanceSessionManager.
+- Anchor wall-clock Stopwatch ticks to beatmap time and judge live inputs using hardware event timestamps, with TestSceneTimestampedInput.
 ---
+ osu.Desktop/OsuGameDesktop.cs                 |   5 +
  .../Objects/Drawables/DrawableHoldNote.cs     |   4 +-
- .../Gameplay/TestSceneTimestampedInput.cs     | 580 ++++++++++++++++++
- osu.Game/Beatmaps/FramedBeatmapClock.cs       | 173 +++++-
- osu.Game/Configuration/OsuConfigManager.cs    |   2 +
- .../Sections/PerformanceExperimentSection.cs  |   6 +
- .../PerformanceExperimentBinding.cs           |   6 +
- .../Rulesets/UI/FrameStabilityContainer.cs    | 103 +++-
- osu.Game/Rulesets/UI/RulesetInputManager.cs   | 202 +++++-
- .../Screens/Play/GameplayClockContainer.cs    |   8 +-
+ .../Gameplay/TestSceneTimestampedInput.cs     | 576 ++++++++++++++++++
+ osu.Game/Beatmaps/FramedBeatmapClock.cs       | 191 +++++-
+ osu.Game/Configuration/OsuConfigManager.cs    |  28 +
+ osu.Game/OsuGame.cs                           |   5 +
+ .../Sections/PerformanceExperimentSection.cs  | 160 +++++
+ osu.Game/Overlays/SettingsOverlay.cs          |   1 +
+ .../HighPerformanceSessionManager.cs          |  68 ++-
+ .../IHighPerformanceSessionManager.cs         |  15 +
+ .../PerformanceExperimentBinding.cs           | 132 ++++
+ .../Rulesets/UI/FrameStabilityContainer.cs    | 127 +++-
+ osu.Game/Rulesets/UI/RulesetInputManager.cs   | 213 ++++++-
+ .../Screens/Play/GameplayClockContainer.cs    |  10 +-
+ osu.Game/Screens/Play/Player.cs               |   7 +-
+ osu.Game/Screens/Play/PlayerLoader.cs         |   4 +
  osu.Game/Tests/Visual/OsuGameTestScene.cs     |   4 +
- 10 files changed, 1069 insertions(+), 19 deletions(-)
+ 17 files changed, 1525 insertions(+), 25 deletions(-)
  create mode 100644 osu.Game.Tests/Visual/Gameplay/TestSceneTimestampedInput.cs
+ create mode 100644 osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
+ create mode 100644 osu.Game/Performance/PerformanceExperimentBinding.cs
 
+diff --git a/osu.Desktop/OsuGameDesktop.cs b/osu.Desktop/OsuGameDesktop.cs
+index 0aac501ea0..530cd34fd9 100644
+--- a/osu.Desktop/OsuGameDesktop.cs
++++ b/osu.Desktop/OsuGameDesktop.cs
+@@ -21,6 +21,8 @@
+ using osu.Game.IO;
+ using osu.Game.IPC;
+ using osu.Game.Performance;
++using osu.Game.Rulesets.Osu.Objects.Drawables;
++using osu.Game.Rulesets.Osu.UI.Cursor;
+ using osu.Game.Utils;
+ 
+ namespace osu.Desktop
+@@ -143,6 +145,9 @@ protected override void LoadComplete()
+ 
+             base.LoadComplete();
+ 
++            PerformanceExperiments.BindSetting(OsuSetting.PerformanceExperimentSkipSliderRecyclePath, v => DrawableSlider.SkipRecyclePathOnKill = v);
++            PerformanceExperiments.BindSetting(OsuSetting.PerformanceExperimentSkipTinyCursorTrail, v => CursorTrail.SkipTinyTrailTextures = v);
++
+             LoadComponentAsync(new DiscordRichPresence(), Add);
+ 
+             switch (RuntimeInfo.OS)
 diff --git a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs b/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs
 index 7a9fb1377e..d85ef4a85f 100644
 --- a/osu.Game.Rulesets.Mania/Objects/Drawables/DrawableHoldNote.cs
@@ -44,10 +76,10 @@ index 7a9fb1377e..d85ef4a85f 100644
  
 diff --git a/osu.Game.Tests/Visual/Gameplay/TestSceneTimestampedInput.cs b/osu.Game.Tests/Visual/Gameplay/TestSceneTimestampedInput.cs
 new file mode 100644
-index 0000000000..d7f5c3a845
+index 0000000000..7322b1a1f4
 --- /dev/null
 +++ b/osu.Game.Tests/Visual/Gameplay/TestSceneTimestampedInput.cs
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,576 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
@@ -56,7 +88,6 @@ index 0000000000..d7f5c3a845
 +using System.Diagnostics;
 +using NUnit.Framework;
 +using osu.Framework.Allocation;
-+using osu.Framework.Bindables;
 +using osu.Framework.Graphics;
 +using osu.Framework.Graphics.Containers;
 +using osu.Framework.Graphics.Shapes;
@@ -72,7 +103,6 @@ index 0000000000..d7f5c3a845
 +using osu.Game.Performance;
 +using osu.Game.Rulesets;
 +using osu.Game.Rulesets.UI;
-+using osu.Game.Screens.Play;
 +using osuTK;
 +using osuTK.Input;
 +
@@ -425,12 +455,10 @@ index 0000000000..d7f5c3a845
 +            TestRulesetInputManager rulesetInput = null!;
 +            RecordingReceiver receiver = null!;
 +            PerformanceExperimentBinding binding = null!;
-+            Bindable<LocalUserPlayingState> playingState = null!;
 +
 +            AddStep("setup binding and playfield", () =>
 +            {
-+                playingState = new Bindable<LocalUserPlayingState>(LocalUserPlayingState.Playing);
-+                binding = new PerformanceExperimentBinding(config, playingState);
++                binding = new PerformanceExperimentBinding(config);
 +
 +                config.SetValue(OsuSetting.PerformanceExperimentTimestampedInput, true);
 +
@@ -629,10 +657,10 @@ index 0000000000..d7f5c3a845
 +    }
 +}
 diff --git a/osu.Game/Beatmaps/FramedBeatmapClock.cs b/osu.Game/Beatmaps/FramedBeatmapClock.cs
-index 2463ea4a62..227fd39394 100644
+index 221b0948ee..a2d3843d43 100644
 --- a/osu.Game/Beatmaps/FramedBeatmapClock.cs
 +++ b/osu.Game/Beatmaps/FramedBeatmapClock.cs
-@@ -16,6 +16,13 @@
+@@ -14,6 +14,13 @@
  
  namespace osu.Game.Beatmaps
  {
@@ -646,7 +674,7 @@ index 2463ea4a62..227fd39394 100644
      /// <summary>
      /// A clock intended to be the single source-of-truth for beatmap timing.
      ///
-@@ -25,8 +32,17 @@ namespace osu.Game.Beatmaps
+@@ -23,8 +30,17 @@ namespace osu.Game.Beatmaps
      ///  - Exposes track length.
      ///  - Allows changing the source to a new track (for cases like editor track updating).
      /// </summary>
@@ -664,8 +692,8 @@ index 2463ea4a62..227fd39394 100644
 +        private bool hasDiscontinuityBoundary;
          private readonly bool applyOffsets;
  
-         private readonly OffsetCorrectionClock? platformOffsetClock;
-@@ -111,7 +127,11 @@ protected override void LoadComplete()
+         private readonly OffsetCorrectionClock? onlineOffsetClock;
+@@ -101,7 +117,11 @@ protected override void LoadComplete()
                  Debug.Assert(userGlobalOffsetClock != null);
  
                  userAudioOffset = config.GetBindable<double>(OsuSetting.AudioOffset);
@@ -676,9 +704,9 @@ index 2463ea4a62..227fd39394 100644
 +                    MarkClockDiscontinuity();
 +                }, true);
  
-                 experimentalAudio = audioManager.UseExperimentalWasapi.GetBoundCopy();
-                 experimentalAudio.BindValueChanged(_ => updatePlatformOffset(), true);
-@@ -129,13 +149,15 @@ protected override void LoadComplete()
+                 // TODO: this doesn't update when using ChangeSource() to change beatmap.
+                 beatmapOffsetSubscription = realm.RegisterForNotifications(
+@@ -116,24 +136,157 @@ protected override void LoadComplete()
                          onlineOffsetClock.Offset = -beatmapInfo?.BeatmapSet?.OnlineOffset ?? 0;
  
                          userBeatmapOffsetClock.Offset = beatmapInfo?.UserSettings.Offset ?? 0;
@@ -695,24 +723,32 @@ index 2463ea4a62..227fd39394 100644
              }
          }
  
-@@ -164,12 +186,14 @@ private void updatePlatformOffset()
- 
-                     if (audioManager.UseExperimentalWasapi.Value)
-                         platformOffsetClock.Offset += WINDOWS_EXPERIMENTAL_AUDIO_OFFSET;
--                    return;
-+                    break;
- 
-                 default:
-                     platformOffsetClock.Offset = 0;
-                     break;
-             }
++        private bool processedForInput;
 +
-+            MarkClockDiscontinuity();
-         }
- 
-         private bool processedForInput;
-@@ -200,8 +224,117 @@ private void processClockFrame()
++        internal void ProcessFrameForInput()
++        {
++            if (processedForInput)
++                return;
++
++            processClockFrame();
++            processedForInput = true;
++        }
++
+         protected override void Update()
          {
+             base.Update();
+ 
++            if (processedForInput)
++            {
++                processedForInput = false;
++                return;
++            }
++
++            processClockFrame();
++        }
++
++        private void processClockFrame()
++        {
              finalClockSource.ProcessFrame();
  
 -            if (Clock.ElapsedFrameTime != 0)
@@ -831,7 +867,7 @@ index 2463ea4a62..227fd39394 100644
          }
  
          public double TotalAppliedOffset
-@@ -222,7 +355,11 @@ public double TotalAppliedOffset
+@@ -153,7 +306,11 @@ public double TotalAppliedOffset
  
          #region Delegation of IAdjustableClock / ISourceChangeableClock to decoupled clock.
  
@@ -844,7 +880,7 @@ index 2463ea4a62..227fd39394 100644
  
          public IClock Source => decoupledTrack.Source;
  
-@@ -230,18 +367,22 @@ public void Reset()
+@@ -161,18 +318,22 @@ public void Reset()
          {
              decoupledTrack.Reset();
              finalClockSource.ProcessFrame();
@@ -867,7 +903,7 @@ index 2463ea4a62..227fd39394 100644
          }
  
          public bool Seek(double position)
-@@ -250,21 +391,35 @@ public bool Seek(double position)
+@@ -181,21 +342,35 @@ public bool Seek(double position)
              if (applyOffsets && !IsLoaded)
              {
                  initialSeek = position;
@@ -906,71 +942,526 @@ index 2463ea4a62..227fd39394 100644
  
          #endregion
 diff --git a/osu.Game/Configuration/OsuConfigManager.cs b/osu.Game/Configuration/OsuConfigManager.cs
-index 974b813751..9da8d7b16c 100644
+index 2d9473b56e..4ca9096ac2 100644
 --- a/osu.Game/Configuration/OsuConfigManager.cs
 +++ b/osu.Game/Configuration/OsuConfigManager.cs
-@@ -257,6 +257,7 @@ protected override void InitialiseDefaults()
-             SetDefault(OsuSetting.PerformanceExperimentSkipExternalCursorWarp, true);
-             SetDefault(OsuSetting.PerformanceExperimentZeroAllocButtonDiff, true);
-             SetDefault(OsuSetting.PerformanceExperimentAdvanceClockBeforeInput, true);
+@@ -250,6 +250,20 @@ protected override void InitialiseDefaults()
+             SetDefault(OsuSetting.PMFriendsOnly, false);
+ 
+             SetDefault(OsuSetting.UseResultsV2, false);
++
++            SetDefault(OsuSetting.PerformanceExperimentMaster, true);
++            SetDefault(OsuSetting.PerformanceExperimentPrioritizePointerInput, true);
++            SetDefault(OsuSetting.PerformanceExperimentCoalesceMouseMotion, true);
++            SetDefault(OsuSetting.PerformanceExperimentSkipExternalCursorWarp, true);
++            SetDefault(OsuSetting.PerformanceExperimentZeroAllocButtonDiff, true);
++            SetDefault(OsuSetting.PerformanceExperimentAdvanceClockBeforeInput, true);
 +            SetDefault(OsuSetting.PerformanceExperimentTimestampedInput, true);
-             SetDefault(OsuSetting.PerformanceExperimentSkipTinyCursorTrail, true);
-             SetDefault(OsuSetting.PerformanceExperimentTripleBufferBackoff, true);
-             SetDefault(OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle, true);
-@@ -524,6 +525,7 @@ public enum OsuSetting
-         PerformanceExperimentSkipExternalCursorWarp,
-         PerformanceExperimentZeroAllocButtonDiff,
-         PerformanceExperimentAdvanceClockBeforeInput,
++            SetDefault(OsuSetting.PerformanceExperimentSkipTinyCursorTrail, true);
++            SetDefault(OsuSetting.PerformanceExperimentTripleBufferBackoff, true);
++            SetDefault(OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle, true);
++            SetDefault(OsuSetting.PerformanceExperimentSkipSliderRecyclePath, true);
++            SetDefault(OsuSetting.PerformanceExperimentPrePlayFullGC, true);
++            SetDefault(OsuSetting.PerformanceExperimentSkipDiskFlush, true);
+         }
+ 
+         protected override bool CheckLookupContainsPrivateInformation(OsuSetting lookup)
+@@ -502,5 +516,19 @@ public enum OsuSetting
+         /// Whether festivities such as christmas are applied to the game.
+         /// </summary>
+         FestiveTheming,
++
++        PerformanceExperimentMaster,
++        PerformanceExperimentPrioritizePointerInput,
++        PerformanceExperimentCoalesceMouseMotion,
++        PerformanceExperimentSkipExternalCursorWarp,
++        PerformanceExperimentZeroAllocButtonDiff,
++        PerformanceExperimentAdvanceClockBeforeInput,
 +        PerformanceExperimentTimestampedInput,
-         PerformanceExperimentSkipTinyCursorTrail,
-         PerformanceExperimentTripleBufferBackoff,
-         PerformanceExperimentPostSwapSingleThreadThrottle,
++        PerformanceExperimentSkipTinyCursorTrail,
++        PerformanceExperimentTripleBufferBackoff,
++        PerformanceExperimentPostSwapSingleThreadThrottle,
++        PerformanceExperimentSkipSliderRecyclePath,
++        PerformanceExperimentPrePlayFullGC,
++        PerformanceExperimentSkipDiskFlush,
+     }
+ }
+diff --git a/osu.Game/OsuGame.cs b/osu.Game/OsuGame.cs
+index 59148a69c7..fcbb10b21a 100644
+--- a/osu.Game/OsuGame.cs
++++ b/osu.Game/OsuGame.cs
+@@ -63,6 +63,7 @@
+ using osu.Game.Overlays.SkinEditor;
+ using osu.Game.Overlays.Toolbar;
+ using osu.Game.Overlays.Volume;
++using osu.Game.Performance;
+ using osu.Game.Rulesets.Mods;
+ using osu.Game.Scoring;
+ using osu.Game.Scoring.Legacy;
+@@ -475,8 +476,12 @@ private void load()
+ 
+             applySafeAreaConsiderations = LocalConfig.GetBindable<bool>(OsuSetting.SafeAreaConsiderations);
+             applySafeAreaConsiderations.BindValueChanged(apply => SafeAreaContainer.SafeAreaOverrideEdges = apply.NewValue ? SafeAreaOverrideEdges : Edges.All, true);
++
++            PerformanceExperiments = new PerformanceExperimentBinding(LocalConfig);
+         }
+ 
++        protected PerformanceExperimentBinding PerformanceExperiments { get; private set; }
++
+         private ExternalLinkOpener externalLinkOpener;
+ 
+         /// <summary>
 diff --git a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
-index b9cff08059..bd888acd7e 100644
---- a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
+new file mode 100644
+index 0000000000..914a9d0927
+--- /dev/null
 +++ b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
-@@ -86,6 +86,12 @@ private void load(OsuConfigManager config)
-                         Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentAdvanceClockBeforeInput),
-                     }),
-                     new SettingsItemV2(new FormCheckBox
+@@ -0,0 +1,160 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using osu.Framework.Allocation;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Sprites;
++using osu.Framework.Localisation;
++using osu.Game.Configuration;
++using osu.Game.Graphics.UserInterfaceV2;
++
++namespace osu.Game.Overlays.Settings.Sections
++{
++    public partial class PerformanceExperimentSection : SettingsSection
++    {
++        public override LocalisableString Header => @"Performance";
++
++        public override Drawable CreateIcon() => new SpriteIcon
++        {
++            Icon = FontAwesome.Solid.Bolt
++        };
++
++        public PerformanceExperimentSection()
++        {
++            Add(new MasterSubsection());
++            Add(new InputAndClockSubsection());
++            Add(new RenderingAndPacingSubsection());
++            Add(new SystemSubsection());
++        }
++
++        private partial class MasterSubsection : SettingsSubsection
++        {
++            protected override LocalisableString Header => @"All Fixes";
++
++            [BackgroundDependencyLoader]
++            private void load(OsuConfigManager config)
++            {
++                Children = new Drawable[]
++                {
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Enable all performance fixes",
++                        HintText = @"Toggles every latency and stutter fix on or off together. Individual fixes can still be toggled below.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentMaster),
++                    }),
++                };
++            }
++        }
++
++        private partial class InputAndClockSubsection : SettingsSubsection
++        {
++            protected override LocalisableString Header => @"Input & Clock";
++
++            [BackgroundDependencyLoader]
++            private void load(OsuConfigManager config)
++            {
++                Children = new Drawable[]
++                {
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Prioritize pointer input before keyboard",
++                        HintText = @"Drains mouse, tablet, and pen handlers before keyboard handlers so cursor updates apply before same-frame key hits.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentPrioritizePointerInput),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Coalesce mouse and pen motion per update",
++                        HintText = @"Merges contiguous pointer movements within one update frame without reordering across button or key events.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentCoalesceMouseMotion),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Skip OS cursor warp on tablet/pen input",
++                        HintText = @"Stops MouseHandler from warping the OS cursor on every tablet or pen movement.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentSkipExternalCursorWarp),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Zero-allocation button state diffing",
++                        HintText = @"Avoids allocating temporary lists and arrays when pressed button states have not changed.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentZeroAllocButtonDiff),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Advance gameplay clock before live input",
++                        HintText = @"Advances the gameplay clock before dispatching live key and mouse presses so judgements use the current frame timestamp.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentAdvanceClockBeforeInput),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
 +                    {
 +                        Caption = @"Use timestamped gameplay input",
 +                        HintText = @"Maps input capture timestamps onto beatmap time and steps live gameplay to each press or release timestamp (1 ms grid).",
 +                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentTimestampedInput),
 +                    }),
 +                    new SettingsItemV2(new FormCheckBox
-                     {
-                         Caption = @"Skip tiny (<5px) cursor trail textures",
-                         HintText = @"Skips trail updates and draw calls for blank 1x1 legacy cursortrail textures.",
++                    {
++                        Caption = @"Skip tiny (<5px) cursor trail textures",
++                        HintText = @"Skips trail updates and draw calls for blank 1x1 legacy cursortrail textures.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentSkipTinyCursorTrail),
++                    }),
++                };
++            }
++        }
++
++        private partial class RenderingAndPacingSubsection : SettingsSubsection
++        {
++            protected override LocalisableString Header => @"Frame Pacing & Rendering";
++
++            [BackgroundDependencyLoader]
++            private void load(OsuConfigManager config)
++            {
++                Children = new Drawable[]
++                {
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"TripleBuffer backoff wait",
++                        HintText = @"Replaces continuous DrawThread spin-waiting on Interlocked.Exchange with SpinWait and a wait handle.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentTripleBufferBackoff),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Post-swap throttle in SingleThread mode",
++                        HintText = @"Sleeps after buffer swap instead of before Update and Draw when SingleThread execution mode is active.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Skip slider path recycle on kill",
++                        HintText = @"Avoids an extra slider path rebuild when a slider finishes because pooled sliders refresh on reuse.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentSkipSliderRecyclePath),
++                    }),
++                };
++            }
++        }
++
++        private partial class SystemSubsection : SettingsSubsection
++        {
++            protected override LocalisableString Header => @"GC & I/O";
++
++            [BackgroundDependencyLoader]
++            private void load(OsuConfigManager config)
++            {
++                Children = new Drawable[]
++                {
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Pre-play full GC and pause LowLatency exit",
++                        HintText = @"Triggers a non-blocking background GC after map load before entering gameplay LowLatency mode and temporarily exits LowLatency while paused.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentPrePlayFullGC),
++                    }),
++                    new SettingsItemV2(new FormCheckBox
++                    {
++                        Caption = @"Skip synchronous disk flush on stream close",
++                        HintText = @"Skips FlushFileBuffers/fsync when closing FlushingStream files to avoid disk I/O stalls.",
++                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentSkipDiskFlush),
++                    }),
++                };
++            }
++        }
++    }
++}
+diff --git a/osu.Game/Overlays/SettingsOverlay.cs b/osu.Game/Overlays/SettingsOverlay.cs
+index a82db88021..2bf7bfeff9 100644
+--- a/osu.Game/Overlays/SettingsOverlay.cs
++++ b/osu.Game/Overlays/SettingsOverlay.cs
+@@ -101,6 +101,7 @@ private void load(RulesetStore rulesets)
+                 new GraphicsSection(),
+                 new OnlineSection(),
+                 new MaintenanceSection(),
++                new PerformanceExperimentSection(),
+                 new DebugSection()
+             });
+ 
+diff --git a/osu.Game/Performance/HighPerformanceSessionManager.cs b/osu.Game/Performance/HighPerformanceSessionManager.cs
+index 4ff8e31093..9f485bec72 100644
+--- a/osu.Game/Performance/HighPerformanceSessionManager.cs
++++ b/osu.Game/Performance/HighPerformanceSessionManager.cs
+@@ -11,9 +11,15 @@ namespace osu.Game.Performance
+ {
+     public class HighPerformanceSessionManager : IHighPerformanceSessionManager
+     {
++        /// <summary>
++        /// When enabled, performs a non-blocking pre-play background GC before entering LowLatency mode and temporarily exits LowLatency while paused.
++        /// </summary>
++        public static volatile bool UseFullPrePlayGCAndPauseExit;
++
+         public bool IsSessionActive => activeSessions > 0;
+ 
+         private int activeSessions;
++        private bool sessionPaused;
+ 
+         private GCLatencyMode originalGCMode;
+ 
+@@ -23,6 +29,38 @@ public IDisposable BeginSession()
+             return new InvokeOnDisposal<HighPerformanceSessionManager>(this, static m => m.exitSession());
+         }
+ 
++        public void PrepareSession()
++        {
++            if (!UseFullPrePlayGCAndPauseExit || activeSessions > 0)
++                return;
++
++            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false, false);
++        }
++
++        public void SetSessionPaused(bool paused)
++        {
++            if (!UseFullPrePlayGCAndPauseExit || activeSessions <= 0)
++            {
++                sessionPaused = false;
++                return;
++            }
++
++            if (sessionPaused == paused)
++                return;
++
++            sessionPaused = paused;
++
++            if (paused)
++            {
++                restoreLatencyMode();
++                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false, false);
++            }
++            else
++            {
++                enterLowLatency();
++            }
++        }
++
+         private void enterSession()
+         {
+             if (Interlocked.Increment(ref activeSessions) > 1)
+@@ -33,11 +71,8 @@ private void enterSession()
+ 
+             Logger.Log("Starting high performance session");
+ 
+-            originalGCMode = GCSettings.LatencyMode;
+-            GCSettings.LatencyMode = GCLatencyMode.LowLatency;
+-
+-            // Without doing this, the new GC mode won't kick in until the next GC, which could be at a more noticeable point in time.
+-            GC.Collect(0);
++            sessionPaused = false;
++            enterLowLatency();
+         }
+ 
+         private void exitSession()
+@@ -50,10 +85,29 @@ private void exitSession()
+ 
+             Logger.Log("Ending high performance session");
+ 
+-            if (GCSettings.LatencyMode == GCLatencyMode.LowLatency)
+-                GCSettings.LatencyMode = originalGCMode;
++            sessionPaused = false;
++            restoreLatencyMode();
+ 
+             // No GC.Collect() as we were already collecting at a higher frequency in the old mode.
+         }
++
++        private void enterLowLatency()
++        {
++            originalGCMode = GCSettings.LatencyMode;
++            GCSettings.LatencyMode = GCLatencyMode.LowLatency;
++
++            // Without doing this, the new GC mode won't kick in until the next GC, which could be at a more noticeable point in time.
++            // When pre-play background GC is enabled, use non-blocking Gen 0 collection so we never block on an in-flight background Gen 2 GC.
++            if (UseFullPrePlayGCAndPauseExit)
++                GC.Collect(0, GCCollectionMode.Forced, false);
++            else
++                GC.Collect(0);
++        }
++
++        private void restoreLatencyMode()
++        {
++            if (GCSettings.LatencyMode == GCLatencyMode.LowLatency)
++                GCSettings.LatencyMode = originalGCMode;
++        }
+     }
+ }
+diff --git a/osu.Game/Performance/IHighPerformanceSessionManager.cs b/osu.Game/Performance/IHighPerformanceSessionManager.cs
+index cc995e4942..32228f2891 100644
+--- a/osu.Game/Performance/IHighPerformanceSessionManager.cs
++++ b/osu.Game/Performance/IHighPerformanceSessionManager.cs
+@@ -24,5 +24,20 @@ public interface IHighPerformanceSessionManager
+         /// </summary>
+         /// <returns>An <see cref="IDisposable"/> which will end the session when disposed.</returns>
+         IDisposable BeginSession();
++
++        /// <summary>
++        /// Hints that a high performance session is about to begin (e.g. after async gameplay loading),
++        /// allowing non-blocking background GC preparation before entering <see cref="System.Runtime.GCLatencyMode.LowLatency"/>.
++        /// </summary>
++        void PrepareSession()
++        {
++        }
++
++        /// <summary>
++        /// Notifies the session manager whether active gameplay is currently paused.
++        /// </summary>
++        void SetSessionPaused(bool paused)
++        {
++        }
+     }
+ }
 diff --git a/osu.Game/Performance/PerformanceExperimentBinding.cs b/osu.Game/Performance/PerformanceExperimentBinding.cs
-index a4a1ae01c0..a168d368c4 100644
---- a/osu.Game/Performance/PerformanceExperimentBinding.cs
+new file mode 100644
+index 0000000000..d40520722b
+--- /dev/null
 +++ b/osu.Game/Performance/PerformanceExperimentBinding.cs
-@@ -28,6 +28,7 @@ public class PerformanceExperimentBinding
-             OsuSetting.PerformanceExperimentSkipExternalCursorWarp,
-             OsuSetting.PerformanceExperimentZeroAllocButtonDiff,
-             OsuSetting.PerformanceExperimentAdvanceClockBeforeInput,
+@@ -0,0 +1,132 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using osu.Framework.Allocation;
++using osu.Framework.Bindables;
++using osu.Framework.Input;
++using osu.Framework.Input.Handlers.Mouse;
++using osu.Framework.Input.States;
++using osu.Framework.Platform;
++using osu.Game.Configuration;
++using osu.Game.Rulesets.UI;
++using osu.Game.Screens.Play;
++
++namespace osu.Game.Performance
++{
++    /// <summary>
++    /// Synchronises <see cref="OsuConfigManager"/> performance toggles with live runtime flags.
++    /// </summary>
++    public class PerformanceExperimentBinding
++    {
++        public static readonly OsuSetting[] INDIVIDUAL_SETTINGS =
++        {
++            OsuSetting.PerformanceExperimentPrioritizePointerInput,
++            OsuSetting.PerformanceExperimentCoalesceMouseMotion,
++            OsuSetting.PerformanceExperimentSkipExternalCursorWarp,
++            OsuSetting.PerformanceExperimentZeroAllocButtonDiff,
++            OsuSetting.PerformanceExperimentAdvanceClockBeforeInput,
 +            OsuSetting.PerformanceExperimentTimestampedInput,
-             OsuSetting.PerformanceExperimentSkipTinyCursorTrail,
-             OsuSetting.PerformanceExperimentTripleBufferBackoff,
-             OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle,
-@@ -70,6 +71,11 @@ public PerformanceExperimentBinding(OsuConfigManager config, IBindable<LocalUser
-             BindSetting(OsuSetting.PerformanceExperimentSkipExternalCursorWarp, v => MouseHandler.SkipExternalCursorWarp = v);
-             BindSetting(OsuSetting.PerformanceExperimentZeroAllocButtonDiff, v => ButtonStates.UseZeroAllocDifference = v);
-             BindSetting(OsuSetting.PerformanceExperimentAdvanceClockBeforeInput, v => FrameStabilityContainer.AdvanceClockBeforeInput = v);
++            OsuSetting.PerformanceExperimentSkipTinyCursorTrail,
++            OsuSetting.PerformanceExperimentTripleBufferBackoff,
++            OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle,
++            OsuSetting.PerformanceExperimentSkipSliderRecyclePath,
++            OsuSetting.PerformanceExperimentPrePlayFullGC,
++            OsuSetting.PerformanceExperimentSkipDiskFlush,
++        };
++
++        private readonly Bindable<bool> master;
++        private readonly Dictionary<OsuSetting, Bindable<bool>> individualBindables = new Dictionary<OsuSetting, Bindable<bool>>(INDIVIDUAL_SETTINGS.Length);
++
++        private bool isSyncing;
++
++        public PerformanceExperimentBinding(OsuConfigManager config)
++        {
++            master = config.GetBindable<bool>(OsuSetting.PerformanceExperimentMaster);
++
++            foreach (OsuSetting setting in INDIVIDUAL_SETTINGS)
++            {
++                var bindable = config.GetBindable<bool>(setting);
++                individualBindables.Add(setting, bindable);
++                bindable.ValueChanged += _ => onIndividualChanged();
++            }
++
++            master.ValueChanged += e => onMasterChanged(e.NewValue);
++
++            if (master.Value)
++                onMasterChanged(true);
++            else
++                onIndividualChanged();
++
++            BindSetting(OsuSetting.PerformanceExperimentPrioritizePointerInput, v => InputManager.PrioritizePointerBeforeKeyboard = v);
++            BindSetting(OsuSetting.PerformanceExperimentCoalesceMouseMotion, v => InputManager.CoalesceMouseMotion = v);
++            BindSetting(OsuSetting.PerformanceExperimentSkipExternalCursorWarp, v => MouseHandler.SkipExternalCursorWarp = v);
++            BindSetting(OsuSetting.PerformanceExperimentZeroAllocButtonDiff, v => ButtonStates.UseZeroAllocDifference = v);
++            BindSetting(OsuSetting.PerformanceExperimentAdvanceClockBeforeInput, v => FrameStabilityContainer.AdvanceClockBeforeInput = v);
 +            BindSetting(OsuSetting.PerformanceExperimentTimestampedInput, v =>
 +            {
 +                InputManager.UseTimestampedInput = v;
 +                FrameStabilityContainer.UseTimestampedInput = v;
 +            });
-             BindSetting(OsuSetting.PerformanceExperimentTripleBufferBackoff, v => TripleBuffer.UseBackoffWait = v);
-             BindSetting(OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle, v => ThreadRunner.UsePostSwapSingleThreadThrottle = v);
-             BindSetting(OsuSetting.PerformanceExperimentThrottleBassAmplitude, v => BassAmplitudeProcessor.ThrottleUpdates = v);
++            BindSetting(OsuSetting.PerformanceExperimentTripleBufferBackoff, v => TripleBuffer.UseBackoffWait = v);
++            BindSetting(OsuSetting.PerformanceExperimentPostSwapSingleThreadThrottle, v => ThreadRunner.UsePostSwapSingleThreadThrottle = v);
++            BindSetting(OsuSetting.PerformanceExperimentPrePlayFullGC, v => HighPerformanceSessionManager.UseFullPrePlayGCAndPauseExit = v);
++            BindSetting(OsuSetting.PerformanceExperimentSkipDiskFlush, v => FlushingStream.SkipDiskFlush = v);
++        }
++
++        public void BindSetting(OsuSetting setting, Action<bool> onChanged)
++        {
++            individualBindables[setting].BindValueChanged(e => onChanged(e.NewValue), true);
++        }
++
++        private void onMasterChanged(bool enabled)
++        {
++            if (isSyncing)
++                return;
++
++            isSyncing = true;
++
++            try
++            {
++                foreach (var b in individualBindables.Values)
++                    b.Value = enabled;
++            }
++            finally
++            {
++                isSyncing = false;
++            }
++        }
++
++        private void onIndividualChanged()
++        {
++            if (isSyncing)
++                return;
++
++            bool allEnabled = true;
++
++            foreach (var b in individualBindables.Values)
++            {
++                if (!b.Value)
++                {
++                    allEnabled = false;
++                    break;
++                }
++            }
++
++            if (master.Value == allEnabled)
++                return;
++
++            isSyncing = true;
++
++            try
++            {
++                master.Value = allEnabled;
++            }
++            finally
++            {
++                isSyncing = false;
++            }
++        }
++    }
++}
 diff --git a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
-index 830862daab..118667428b 100644
+index c137972fac..9f5d7527e3 100644
 --- a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
 +++ b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
-@@ -11,11 +11,24 @@
+@@ -11,19 +11,57 @@
  using osu.Framework.Graphics.Containers;
  using osu.Framework.Logging;
  using osu.Framework.Timing;
@@ -995,10 +1486,18 @@ index 830862daab..118667428b 100644
      /// <summary>
      /// A container which consumes a parent gameplay clock and standardises frame counts for children.
      /// Will ensure a minimum of 50 frames per clock second is maintained, regardless of any system lag or seeks.
-@@ -31,6 +44,24 @@ public sealed partial class FrameStabilityContainer : Container, IHasReplayHandl
-         /// </summary>
-         public static volatile bool AdvanceClockBeforeInput;
- 
+     /// </summary>
++    [Cached]
+     [Cached(typeof(IGameplayClock))]
+     [Cached(typeof(IFrameStableClock))]
+     public sealed partial class FrameStabilityContainer : Container, IHasReplayHandler, IFrameStableClock
+     {
++        /// <summary>
++        /// When enabled, advances the gameplay clock before dispatching live gameplay input events so judgements
++        /// use the current frame's audio timestamp instead of the previous frame's.
++        /// </summary>
++        public static volatile bool AdvanceClockBeforeInput;
++
 +        /// <summary>
 +        /// When enabled, live gameplay inputs are mapped from capture timestamps onto beatmap time and dispatched
 +        /// by stepping the frame-stable clock to discrete press and release timestamps (1 ms grid).
@@ -1019,8 +1518,28 @@ index 830862daab..118667428b 100644
 +
          public ReplayInputHandler? ReplayInputHandler { get; set; }
  
-         private int invalidBassTimeLogCount;
-@@ -118,6 +149,7 @@ private void load(IGameplayClock? gameplayClock)
+         private int invalidAudioTimeLogCount;
+@@ -81,6 +119,19 @@ public sealed partial class FrameStabilityContainer : Container, IHasReplayHandl
+         private bool hasReplayAttached => ReplayInputHandler != null;
+ 
+         private bool firstConsumption = true;
++        private bool clockUpdatedForInput;
++
++        internal void UpdateClockForInput()
++        {
++            if (!IsLoaded || !IsAlive || hasReplayAttached || IsPaused.Value || clockUpdatedForInput)
++                return;
++
++            if (parentGameplayClock is GameplayClockContainer container)
++                container.ProcessFrameForInput();
++
++            updateClock();
++            clockUpdatedForInput = true;
++        }
+ 
+         public FrameStabilityContainer(double gameplayStartTime = double.MinValue)
+         {
+@@ -98,6 +149,7 @@ private void load(IGameplayClock? gameplayClock)
              {
                  parentGameplayClock = gameplayClock;
                  IsPaused.BindTo(parentGameplayClock.IsPaused);
@@ -1028,10 +1547,13 @@ index 830862daab..118667428b 100644
              }
  
              referenceClock = gameplayClock ?? Clock;
-@@ -131,18 +163,45 @@ public override bool UpdateSubTree()
-             bool skipFirstClockUpdate = clockUpdatedForInput;
-             clockUpdatedForInput = false;
+@@ -108,15 +160,48 @@ public override bool UpdateSubTree()
+         {
+             stopwatch.Restart();
  
++            bool skipFirstClockUpdate = clockUpdatedForInput;
++            clockUpdatedForInput = false;
++
 +            IFrameStableInputQueue? liveInputs = null;
 +            double? liveTarget = null;
 +
@@ -1053,11 +1575,10 @@ index 830862daab..118667428b 100644
              {
                  // update clock is always trying to approach the aim time.
                  // it should be provided as the original value each loop.
--                if (skipFirstClockUpdate)
+-                updateClock();
 +                if (skipFirstClockUpdate && liveInputs == null)
-                     skipFirstClockUpdate = false;
-                 else
--                    updateClock();
++                    skipFirstClockUpdate = false;
++                else
 +                    updateClock(liveInputs, liveTarget);
  
                  if (state == PlaybackState.NotValid)
@@ -1076,7 +1597,7 @@ index 830862daab..118667428b 100644
                  base.UpdateSubTree();
                  UpdateSubTreeMasking();
              } while (state == PlaybackState.RequiresCatchUp && stopwatch.ElapsedMilliseconds < max_catchup_milliseconds);
-@@ -150,7 +209,33 @@ public override bool UpdateSubTree()
+@@ -124,7 +209,33 @@ public override bool UpdateSubTree()
              return true;
          }
  
@@ -1111,7 +1632,7 @@ index 830862daab..118667428b 100644
          {
              if (waitingOnFrames.Value)
              {
-@@ -168,7 +253,8 @@ private void updateClock()
+@@ -142,7 +253,8 @@ private void updateClock()
                  state = PlaybackState.Valid;
              }
  
@@ -1121,7 +1642,7 @@ index 830862daab..118667428b 100644
  
              if (FrameStablePlayback)
                  // if we require frame stability, the proposed time will be adjusted to move at most one known
-@@ -202,12 +288,17 @@ private void updateClock()
+@@ -173,12 +285,17 @@ private void updateClock()
                      Logger.Log($"- expected: {proposedTime:N2}");
                  }
  
@@ -1131,7 +1652,7 @@ index 830862daab..118667428b 100644
                  return;
              }
  
-             invalidBassTimeLogCount = 0;
+             invalidAudioTimeLogCount = 0;
  
 +            if (liveInputs != null && liveInputs.TryPeekNextDiscreteInputTime(out double nextInput) && nextInput <= proposedTime)
 +                proposedTime = Math.Max(manualClock.CurrentTime, nextInput);
@@ -1139,7 +1660,7 @@ index 830862daab..118667428b 100644
              // if the proposed time is the same as the current time, assume that the clock will continue progressing in the same direction as previously.
              // this avoids spurious flips in direction from -1 to 1 during rewinds.
              if (state == PlaybackState.Valid && proposedTime != manualClock.CurrentTime)
-@@ -223,7 +314,7 @@ private void updateClock()
+@@ -194,7 +311,7 @@ private void updateClock()
              manualClock.IsRunning = referenceClock.IsRunning;
  
              // determine whether catch-up is required.
@@ -1148,7 +1669,7 @@ index 830862daab..118667428b 100644
                  state = PlaybackState.RequiresCatchUp;
  
              // The manual clock time has changed in the above code. The framed clock now needs to be updated
-@@ -295,7 +386,7 @@ private void applyFrameStability(ref double proposedTime)
+@@ -266,7 +383,7 @@ private void applyFrameStability(ref double proposedTime)
              }
  
              if (manualClock.CurrentTime < GameplayStartTime)
@@ -1158,7 +1679,7 @@ index 830862daab..118667428b 100644
              {
                  proposedTime = proposedTime > manualClock.CurrentTime
 diff --git a/osu.Game/Rulesets/UI/RulesetInputManager.cs b/osu.Game/Rulesets/UI/RulesetInputManager.cs
-index 2f4fb93282..7e1c72acd4 100644
+index 6093b91450..7e1c72acd4 100644
 --- a/osu.Game/Rulesets/UI/RulesetInputManager.cs
 +++ b/osu.Game/Rulesets/UI/RulesetInputManager.cs
 @@ -2,6 +2,7 @@
@@ -1192,10 +1713,13 @@ index 2f4fb93282..7e1c72acd4 100644
          where T : struct
      {
          protected override bool AllowRightClickFromLongTouch => false;
-@@ -38,6 +41,35 @@ public abstract partial class RulesetInputManager<T> : PassThroughInputManager,
+@@ -35,6 +38,38 @@ public abstract partial class RulesetInputManager<T> : PassThroughInputManager,
          [Resolved]
-         private FrameStabilityContainer? frameStabilityContainer { get; set; }
+         private ScoreProcessor? scoreProcessor { get; set; }
  
++        [Resolved]
++        private FrameStabilityContainer? frameStabilityContainer { get; set; }
++
 +        [Resolved]
 +        private GameplayClockContainer? gameplayClockContainer { get; set; }
 +
@@ -1228,7 +1752,7 @@ index 2f4fb93282..7e1c72acd4 100644
          private ReplayRecorder? recorder;
  
          public ReplayRecorder? Recorder
-@@ -79,6 +111,16 @@ private void load(OsuConfigManager config)
+@@ -76,6 +111,16 @@ private void load(OsuConfigManager config)
              tapsDisabled = config.GetBindable<bool>(OsuSetting.TouchDisableGameplayTaps);
          }
  
@@ -1245,7 +1769,7 @@ index 2f4fb93282..7e1c72acd4 100644
          #region Action mapping (for replays)
  
          public override void HandleInputStateChange(InputStateChangeEvent inputStateChange)
-@@ -120,6 +162,8 @@ public ReplayInputHandler? ReplayInputHandler
+@@ -117,6 +162,8 @@ public ReplayInputHandler? ReplayInputHandler
                  if (replayInputHandler != null)
                      RemoveHandler(replayInputHandler);
  
@@ -1254,7 +1778,7 @@ index 2f4fb93282..7e1c72acd4 100644
                  // ensures that all replay keys are released, that the last replay state is correctly cleared,
                  // and that all user-pressed keys are released, so that the replay handler may trigger them itself
                  // setting `UseParentInput` will only sync releases (https://github.com/ppy/osu-framework/blob/17d65f476d51cc5f2aaea818534f8fbac47e5fe6/osu.Framework/Input/PassThroughInputManager.cs#L179-L182)
-@@ -140,9 +184,151 @@ public ReplayInputHandler? ReplayInputHandler
+@@ -137,8 +184,158 @@ public ReplayInputHandler? ReplayInputHandler
          private Bindable<bool> mouseDisabled = null!;
          private Bindable<bool> tapsDisabled = null!;
  
@@ -1401,12 +1925,19 @@ index 2f4fb93282..7e1c72acd4 100644
 +
          protected override bool Handle(UIEvent e)
          {
-             if (FrameStabilityContainer.AdvanceClockBeforeInput
++            if (FrameStabilityContainer.AdvanceClockBeforeInput
 +                && !shouldQueueParentInputs
-                 && UseParentInput
-                 && replayInputHandler == null
-                 && e is KeyDownEvent or KeyUpEvent or MouseDownEvent or MouseUpEvent or TouchDownEvent or TouchUpEvent)
-@@ -159,7 +345,8 @@ protected override bool Handle(UIEvent e)
++                && UseParentInput
++                && replayInputHandler == null
++                && e is KeyDownEvent or KeyUpEvent or MouseDownEvent or MouseUpEvent or TouchDownEvent or TouchUpEvent)
++            {
++                frameStabilityContainer?.UpdateClockForInput();
++            }
++
+             switch (e)
+             {
+                 case MouseDownEvent:
+@@ -148,7 +345,8 @@ protected override bool Handle(UIEvent e)
                      break;
  
                  case MouseUpEvent mouseUp:
@@ -1416,7 +1947,7 @@ index 2f4fb93282..7e1c72acd4 100644
                          return false;
  
                      break;
-@@ -168,6 +355,17 @@ protected override bool Handle(UIEvent e)
+@@ -157,6 +355,17 @@ protected override bool Handle(UIEvent e)
              return base.Handle(e);
          }
  
@@ -1435,7 +1966,7 @@ index 2f4fb93282..7e1c72acd4 100644
          {
              if (tapsDisabled.Value)
 diff --git a/osu.Game/Screens/Play/GameplayClockContainer.cs b/osu.Game/Screens/Play/GameplayClockContainer.cs
-index e07dcc4c6d..4b8c9a7c9c 100644
+index 2afdcfaebb..4b8c9a7c9c 100644
 --- a/osu.Game/Screens/Play/GameplayClockContainer.cs
 +++ b/osu.Game/Screens/Play/GameplayClockContainer.cs
 @@ -18,7 +18,7 @@ namespace osu.Game.Screens.Play
@@ -1447,10 +1978,12 @@ index e07dcc4c6d..4b8c9a7c9c 100644
      {
          public IBindable<bool> IsPaused => isPaused;
  
-@@ -196,6 +196,12 @@ double IAdjustableClock.Rate
+@@ -194,6 +194,14 @@ double IAdjustableClock.Rate
  
-         internal void ProcessFrameForInput() => GameplayClock.ProcessFrameForInput();
+         #endregion
  
++        internal void ProcessFrameForInput() => GameplayClock.ProcessFrameForInput();
++
 +        bool ITimestampClockMapper.TryMapWallTimeToBeatmapTime(long wallTicks, out double beatmapTime)
 +            => GameplayClock.TryMapWallTimeToBeatmapTime(wallTicks, out beatmapTime);
 +
@@ -1460,6 +1993,56 @@ index e07dcc4c6d..4b8c9a7c9c 100644
          public void ProcessFrame()
          {
              // Handled via update. Don't process here to safeguard from external usages potentially processing frames additional times.
+diff --git a/osu.Game/Screens/Play/Player.cs b/osu.Game/Screens/Play/Player.cs
+index 2490bcdd1a..7cb8688faf 100644
+--- a/osu.Game/Screens/Play/Player.cs
++++ b/osu.Game/Screens/Play/Player.cs
+@@ -27,6 +27,7 @@
+ using osu.Game.IO.Archives;
+ using osu.Game.Online.API;
+ using osu.Game.Overlays;
++using osu.Game.Performance;
+ using osu.Game.Rulesets;
+ using osu.Game.Rulesets.Mods;
+ using osu.Game.Rulesets.Scoring;
+@@ -195,6 +196,9 @@ protected Player(PlayerConfiguration configuration = null)
+             Configuration = configuration ?? new PlayerConfiguration();
+         }
+ 
++        [Resolved(CanBeNull = true)]
++        private IHighPerformanceSessionManager highPerformanceSessionManager { get; set; }
++
+         private ScreenSuspensionHandler screenSuspension;
+ 
+         private DependencyContainer dependencies;
+@@ -387,10 +391,11 @@ private void load(OsuConfigManager config, OsuGameBase game, CancellationToken c
+                     GameplayClockContainer.Start();
+             });
+ 
+-            DrawableRuleset.IsPaused.BindValueChanged(_ =>
++            DrawableRuleset.IsPaused.BindValueChanged(paused =>
+             {
+                 updateGameplayState();
+                 updateSampleDisabledState();
++                highPerformanceSessionManager?.SetSessionPaused(paused.NewValue);
+             });
+ 
+             DrawableRuleset.FrameStableClock.IsCatchingUp.BindValueChanged(_ => updateSampleDisabledState());
+diff --git a/osu.Game/Screens/Play/PlayerLoader.cs b/osu.Game/Screens/Play/PlayerLoader.cs
+index 56a12641d1..faa8c075ae 100644
+--- a/osu.Game/Screens/Play/PlayerLoader.cs
++++ b/osu.Game/Screens/Play/PlayerLoader.cs
+@@ -557,6 +557,10 @@ private void prepareNewPlayer()
+             LoadTask = LoadComponentAsync(CurrentPlayer, _ =>
+             {
+                 MetadataInfo.Loading = false;
++
++                if (!QuickRestart)
++                    highPerformanceSessionManager?.PrepareSession();
++
+                 OnPlayerLoaded();
+             });
+         }
 diff --git a/osu.Game/Tests/Visual/OsuGameTestScene.cs b/osu.Game/Tests/Visual/OsuGameTestScene.cs
 index f0e8a4da4d..d292d1d4fa 100644
 --- a/osu.Game/Tests/Visual/OsuGameTestScene.cs
@@ -1482,6 +2065,3 @@ index f0e8a4da4d..d292d1d4fa 100644
              }
          }
  
--- 
-2.56.1
-
