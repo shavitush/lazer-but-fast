@@ -1,0 +1,2646 @@
+From 8b72ff8e8481f2ac79687dadfe4358e78629615c Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:01 +0200
+Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
+ faster startup loading
+
+- Cancel expired panel loads, slice panel backgrounds to the visible centre strip, recycle offscreen carousel panels immediately, pool panel drawables, and cut scroll churn.
+- Defer closed menu Realm reads, cache Ruleset instances, lazily build hidden tiny statistics grid, avoid WorkingBeatmap cache eviction, and rebuild SongSelect column dimensions only on widescreen change.
+- Seek preview tracks off the update thread, avoid Realm scans in MusicController and WorkingBeatmapCache, cache timed difficulty attributes across quick retries, and use O(1) SkinProvidingContainer handlers.
+- Load RealmDetachedBeatmapStore ahead of overlays, replace 10 ms polling in OsuGame.loadComponentSingleFile with TaskCompletionSource, configure linear numeric font filtering, and trim SamplePlaybackHelper overhead.
+---
+ osu.Game/Audio/SamplePlaybackHelper.cs        |   2 +-
+ osu.Game/Beatmaps/BeatmapDifficultyCache.cs   |  95 +++++++-
+ osu.Game/Beatmaps/BeatmapManager.cs           |   2 +
+ ...eatmapPanelBackgroundTextureLoaderStore.cs |  48 ++--
+ .../Drawables/BeatmapSetOnlineStatusPill.cs   |  43 +++-
+ osu.Game/Beatmaps/WorkingBeatmap.cs           |  55 ++++-
+ osu.Game/Beatmaps/WorkingBeatmapCache.cs      |  31 ++-
+ .../Carousel/Carousel.ScrollContainer.cs      |  19 +-
+ osu.Game/Graphics/Carousel/Carousel.cs        | 173 ++++++++++++---
+ osu.Game/OsuGame.cs                           |  41 +++-
+ osu.Game/OsuGameBase.cs                       |   2 +-
+ osu.Game/Overlays/MusicController.cs          | 191 +++++++++++-----
+ osu.Game/Screens/Select/BeatmapCarousel.cs    |  32 ++-
+ .../BeatmapTitleWedge.DifficultyDisplay.cs    |  25 ++-
+ ...pTitleWedge.DifficultyStatisticsDisplay.cs |  29 ++-
+ osu.Game/Screens/Select/CollectionDropdown.cs |  40 +++-
+ osu.Game/Screens/Select/FooterButtonMods.cs   |  31 ++-
+ .../Screens/Select/FooterButtonOptions.cs     |  23 +-
+ osu.Game/Screens/Select/Panel.cs              | 147 +++++++++++--
+ .../Select/PanelBeatmapSet.SpreadDisplay.cs   | 207 +++++++++++++-----
+ osu.Game/Screens/Select/PanelBeatmapSet.cs    |  55 ++++-
+ .../PanelBeatmapStandalone.SpreadDisplay.cs   |  70 ++++--
+ .../Screens/Select/PanelBeatmapStandalone.cs  |  12 +
+ osu.Game/Screens/Select/PanelSetBackground.cs |  17 +-
+ .../Select/PanelUpdateBeatmapButton.cs        |   9 +-
+ osu.Game/Screens/Select/SongSelect.cs         |  60 +++--
+ osu.Game/Skinning/SkinProvidingContainer.cs   |  78 ++++++-
+ 27 files changed, 1243 insertions(+), 294 deletions(-)
+
+diff --git a/osu.Game/Audio/SamplePlaybackHelper.cs b/osu.Game/Audio/SamplePlaybackHelper.cs
+index 8c7168e7ed..3735592800 100644
+--- a/osu.Game/Audio/SamplePlaybackHelper.cs
++++ b/osu.Game/Audio/SamplePlaybackHelper.cs
+@@ -20,7 +20,7 @@ public static class SamplePlaybackHelper
+             if (chan == null)
+                 return null;
+ 
+-            chan.Frequency.Value = RNG.NextDouble(1 - pitchVariation, 1 + pitchVariation);
++            chan.ApplyInitialAdjustments(1, 0, RNG.NextDouble(1 - pitchVariation, 1 + pitchVariation));
+             chan.Play();
+ 
+             return chan;
+diff --git a/osu.Game/Beatmaps/BeatmapDifficultyCache.cs b/osu.Game/Beatmaps/BeatmapDifficultyCache.cs
+index 0799441e25..0829e82c55 100644
+--- a/osu.Game/Beatmaps/BeatmapDifficultyCache.cs
++++ b/osu.Game/Beatmaps/BeatmapDifficultyCache.cs
+@@ -53,6 +53,11 @@ public partial class BeatmapDifficultyCache : MemoryCachingComponent<BeatmapDiff
+         /// </summary>
+         private readonly Lock bindableUpdateLock = new Lock();
+ 
++        private const int timed_attributes_cache_capacity = 4;
++
++        private readonly Lock timedAttributesCacheLock = new Lock();
++        private readonly List<(TimedDifficultyCacheLookup Key, List<TimedDifficultyAttributes> Value)> timedAttributesCache = new List<(TimedDifficultyCacheLookup, List<TimedDifficultyAttributes>)>();
++
+         private CancellationTokenSource trackedUpdateCancellationSource = new CancellationTokenSource();
+ 
+         [Resolved]
+@@ -107,6 +112,9 @@ public void Invalidate(IBeatmapInfo oldBeatmap, IBeatmapInfo newBeatmap)
+         {
+             base.Invalidate(lookup => lookup.BeatmapInfo.Equals(oldBeatmap));
+ 
++            lock (timedAttributesCacheLock)
++                timedAttributesCache.RemoveAll(entry => entry.Key.Lookup.BeatmapInfo.Equals(oldBeatmap));
++
+             lock (bindableUpdateLock)
+             {
+                 bool trackedBindablesRefreshRequired = false;
+@@ -197,12 +205,77 @@ public IBindable<StarDifficulty> GetBindableDifficulty(IBeatmapInfo beatmapInfo,
+ 
+         public Task<List<TimedDifficultyAttributes>> GetTimedDifficultyAttributesAsync(IWorkingBeatmap beatmap, Ruleset ruleset, Mod[] mods, CancellationToken cancellationToken = default)
+         {
+-            return Task.Factory.StartNew(() => ruleset.CreateDifficultyCalculator(beatmap).CalculateTimed(mods, cancellationToken),
++            if (cancellationToken.IsCancellationRequested)
++                return Task.FromCanceled<List<TimedDifficultyAttributes>>(cancellationToken);
++
++            if (beatmap.BeatmapInfo is not BeatmapInfo beatmapInfo || beatmapInfo.ID == Guid.Empty || hasUnseededMod(mods))
++            {
++                return Task.Factory.StartNew(() => ruleset.CreateDifficultyCalculator(beatmap).CalculateTimed(mods, cancellationToken),
++                    cancellationToken,
++                    TaskCreationOptions.HideScheduler | TaskCreationOptions.RunContinuationsAsynchronously,
++                    updateScheduler);
++            }
++
++            var key = new TimedDifficultyCacheLookup(new DifficultyCacheLookup(beatmapInfo, ruleset.RulesetInfo, mods), beatmapInfo.Hash);
++
++            lock (timedAttributesCacheLock)
++            {
++                for (int i = 0; i < timedAttributesCache.Count; i++)
++                {
++                    if (!timedAttributesCache[i].Key.Equals(key))
++                        continue;
++
++                    var entry = timedAttributesCache[i];
++                    if (i != timedAttributesCache.Count - 1)
++                    {
++                        timedAttributesCache.RemoveAt(i);
++                        timedAttributesCache.Add(entry);
++                    }
++
++                    return Task.FromResult(entry.Value);
++                }
++            }
++
++            return Task.Factory.StartNew(() =>
++                {
++                    var result = ruleset.CreateDifficultyCalculator(beatmap).CalculateTimed(mods, cancellationToken);
++                    cancellationToken.ThrowIfCancellationRequested();
++
++                    lock (timedAttributesCacheLock)
++                    {
++                        for (int i = 0; i < timedAttributesCache.Count; i++)
++                        {
++                            if (timedAttributesCache[i].Key.Equals(key))
++                            {
++                                timedAttributesCache.RemoveAt(i);
++                                break;
++                            }
++                        }
++
++                        if (timedAttributesCache.Count >= timed_attributes_cache_capacity)
++                            timedAttributesCache.RemoveAt(0);
++
++                        timedAttributesCache.Add((key, result));
++                    }
++
++                    return result;
++                },
+                 cancellationToken,
+                 TaskCreationOptions.HideScheduler | TaskCreationOptions.RunContinuationsAsynchronously,
+                 updateScheduler);
+         }
+ 
++        private static bool hasUnseededMod(Mod[] mods)
++        {
++            for (int i = 0; i < mods.Length; i++)
++            {
++                if (mods[i] is IHasSeed { Seed.Value: null })
++                    return true;
++            }
++
++            return false;
++        }
++
+         /// <summary>
+         /// Updates all tracked <see cref="BindableStarDifficulty"/> using the current ruleset and mods.
+         /// </summary>
+@@ -366,6 +439,26 @@ protected override void Dispose(bool isDisposing)
+ 
+             cancelTrackedBindableUpdate();
+             updateScheduler.Dispose();
++
++            lock (timedAttributesCacheLock)
++                timedAttributesCache.Clear();
++        }
++
++        private readonly struct TimedDifficultyCacheLookup : IEquatable<TimedDifficultyCacheLookup>
++        {
++            public readonly DifficultyCacheLookup Lookup;
++            public readonly string BeatmapHash;
++
++            public TimedDifficultyCacheLookup(DifficultyCacheLookup lookup, string beatmapHash)
++            {
++                Lookup = lookup;
++                BeatmapHash = beatmapHash;
++            }
++
++            public bool Equals(TimedDifficultyCacheLookup other)
++                => Lookup.Equals(other.Lookup) && string.Equals(BeatmapHash, other.BeatmapHash, StringComparison.Ordinal);
++
++            public override int GetHashCode() => HashCode.Combine(Lookup, BeatmapHash);
+         }
+ 
+         public readonly struct DifficultyCacheLookup : IEquatable<DifficultyCacheLookup>
+diff --git a/osu.Game/Beatmaps/BeatmapManager.cs b/osu.Game/Beatmaps/BeatmapManager.cs
+index e88cfe7778..3ea758a1f2 100644
+--- a/osu.Game/Beatmaps/BeatmapManager.cs
++++ b/osu.Game/Beatmaps/BeatmapManager.cs
+@@ -650,6 +650,8 @@ public WorkingBeatmap GetWorkingBeatmap(BeatmapInfo? beatmapInfo, bool refetch =
+             {
+                 if (refetch)
+                     workingBeatmapCache.Invalidate(beatmapInfo);
++                else if (workingBeatmapCache.TryGetCachedWorkingBeatmap(beatmapInfo) is WorkingBeatmap cached)
++                    return cached;
+ 
+                 // Detached beatmapsets don't come with files as an optimisation (see `RealmObjectExtensions.beatmap_set_mapper`).
+                 // If we seem to be missing files, now is a good time to re-fetch.
+diff --git a/osu.Game/Beatmaps/BeatmapPanelBackgroundTextureLoaderStore.cs b/osu.Game/Beatmaps/BeatmapPanelBackgroundTextureLoaderStore.cs
+index cf58ae73fe..45625b3ab9 100644
+--- a/osu.Game/Beatmaps/BeatmapPanelBackgroundTextureLoaderStore.cs
++++ b/osu.Game/Beatmaps/BeatmapPanelBackgroundTextureLoaderStore.cs
+@@ -9,6 +9,7 @@
+ using osu.Framework.Graphics.Textures;
+ using osu.Framework.IO.Stores;
+ using SixLabors.ImageSharp;
++using SixLabors.ImageSharp.PixelFormats;
+ using SixLabors.ImageSharp.Processing;
+ 
+ namespace osu.Game.Beatmaps
+@@ -20,6 +21,9 @@ public class BeatmapPanelBackgroundTextureLoaderStore : IResourceStore<TextureUp
+         // The aspect ratio of SetPanelBackground at its maximum size (very tall window).
+         private const float minimum_display_ratio = 512 / 80f;
+ 
++        // Bound panel texture width so high-resolution backgrounds do not upload multi-megabyte strips for a ~700px panel.
++        private const int max_panel_width = 1024;
++
+         private readonly IResourceStore<TextureUpload>? textureStore;
+ 
+         public BeatmapPanelBackgroundTextureLoaderStore(IResourceStore<TextureUpload>? textureStore)
+@@ -59,31 +63,39 @@ public TextureUpload Get(string name)
+ 
+         private TextureUpload limitTextureUploadSize(TextureUpload textureUpload)
+         {
+-            var image = Image.LoadPixelData(textureUpload.Data, textureUpload.Width, textureUpload.Height);
+-
+-            // The original texture upload will no longer be returned or used.
+-            textureUpload.Dispose();
++            int width = textureUpload.Width;
++            int height = textureUpload.Height;
+ 
+-            Size size = image.Size;
++            if (width <= 0 || height <= 0)
++                return textureUpload;
+ 
+             // Assume that panel backgrounds are always displayed using `FillMode.Fill`.
+             // Also assume that all backgrounds are wider than they are tall, so the
+             // fill is always going to be based on width.
+             //
+             // We need to include enough height to make this work for all ratio panels are displayed at.
+-            int usableHeight = (int)Math.Ceiling(size.Width * 1 / minimum_display_ratio);
+-
+-            usableHeight = Math.Min(size.Height, usableHeight);
+-
+-            // Crop the centre region of the background for now.
+-            Rectangle cropRectangle = new Rectangle(
+-                0,
+-                (size.Height - usableHeight) / 2,
+-                size.Width,
+-                usableHeight
+-            );
+-
+-            image.Mutate(i => i.Crop(cropRectangle));
++            int usableHeight = Math.Min(height, (int)Math.Ceiling(width / minimum_display_ratio));
++
++            // Slice only the centre band rows directly from the decoded pixel buffer to avoid cloning the full image.
++            int cropY = (height - usableHeight) / 2;
++
++            Image<Rgba32> image;
++
++            try
++            {
++                image = Image.LoadPixelData(textureUpload.Data.Slice(cropY * width, usableHeight * width), width, usableHeight);
++            }
++            finally
++            {
++                // The original texture upload will no longer be returned or used.
++                textureUpload.Dispose();
++            }
++
++            if (width > max_panel_width)
++            {
++                int targetHeight = Math.Max(1, (int)Math.Round((double)usableHeight * max_panel_width / width));
++                image.Mutate(i => i.Resize(max_panel_width, targetHeight));
++            }
+ 
+             return new TextureUpload(image);
+         }
+diff --git a/osu.Game/Beatmaps/Drawables/BeatmapSetOnlineStatusPill.cs b/osu.Game/Beatmaps/Drawables/BeatmapSetOnlineStatusPill.cs
+index b10ea4fa75..bcf72a230a 100644
+--- a/osu.Game/Beatmaps/Drawables/BeatmapSetOnlineStatusPill.cs
++++ b/osu.Game/Beatmaps/Drawables/BeatmapSetOnlineStatusPill.cs
+@@ -1,6 +1,7 @@
+ ﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using System.Collections.Concurrent;
+ using osu.Framework.Allocation;
+ using osu.Framework.Extensions;
+ using osu.Framework.Extensions.LocalisationExtensions;
+@@ -59,6 +60,8 @@ public MarginPadding TextPadding
+         private readonly OsuSpriteText statusText;
+         private readonly Box background;
+ 
++        private static readonly ConcurrentDictionary<BeatmapOnlineStatus, LocalisableString> status_text_cache = new ConcurrentDictionary<BeatmapOnlineStatus, LocalisableString>();
++
+         private const double animation_duration = 400;
+ 
+         [Resolved]
+@@ -107,7 +110,14 @@ private void updateState()
+ 
+             if (Status == BeatmapOnlineStatus.None && !ShowUnknownStatus)
+             {
+-                this.FadeOut(duration, Easing.OutQuint);
++                if (duration == 0)
++                {
++                    ClearTransforms();
++                    Alpha = 0;
++                }
++                else
++                    this.FadeOut(duration, Easing.OutQuint);
++
+                 return;
+             }
+ 
+@@ -120,12 +130,17 @@ private void updateState()
+                 AutoSizeEasing = Easing.OutQuint;
+             }
+ 
+-            this.FadeIn(duration, Easing.OutQuint);
+-
+             // Handle the case where transition from hidden to non-hidden may cause
+             // a fade from a colour that doesn't make sense (due to not being able to see the previous colour).
+-            if (Alpha == 0)
+-                duration = 0;
++            double colourDuration = Alpha == 0 ? 0 : duration;
++
++            if (duration == 0)
++            {
++                ClearTransforms();
++                Alpha = 1;
++            }
++            else
++                this.FadeIn(duration, Easing.OutQuint);
+ 
+             Color4 statusTextColour;
+ 
+@@ -134,10 +149,22 @@ private void updateState()
+             else
+                 statusTextColour = status == BeatmapOnlineStatus.Graveyard ? colours.GreySeaFoamLight : Color4.Black;
+ 
+-            statusText.FadeColour(statusTextColour, duration, Easing.OutQuint);
+-            background.FadeColour(OsuColour.ForBeatmapSetOnlineStatus(Status) ?? colourProvider?.Light1 ?? colours.GreySeaFoamLighter, duration, Easing.OutQuint);
++            Color4 backgroundColour = OsuColour.ForBeatmapSetOnlineStatus(Status) ?? colourProvider?.Light1 ?? colours.GreySeaFoamLighter;
++
++            if (colourDuration == 0)
++            {
++                statusText.ClearTransforms();
++                statusText.Colour = statusTextColour;
++                background.ClearTransforms();
++                background.Colour = backgroundColour;
++            }
++            else
++            {
++                statusText.FadeColour(statusTextColour, colourDuration, Easing.OutQuint);
++                background.FadeColour(backgroundColour, colourDuration, Easing.OutQuint);
++            }
+ 
+-            statusText.Text = Status.GetLocalisableDescription().ToUpper();
++            statusText.Text = status_text_cache.GetOrAdd(Status, static s => s.GetLocalisableDescription().ToUpper());
+         }
+ 
+         public LocalisableString TooltipText
+diff --git a/osu.Game/Beatmaps/WorkingBeatmap.cs b/osu.Game/Beatmaps/WorkingBeatmap.cs
+index 21fbbf5904..c89ac8a3f1 100644
+--- a/osu.Game/Beatmaps/WorkingBeatmap.cs
++++ b/osu.Game/Beatmaps/WorkingBeatmap.cs
+@@ -47,6 +47,8 @@ public abstract class WorkingBeatmap : IWorkingBeatmap
+         private readonly Lazy<ISkin> skin;
+ 
+         private Track track; // track is not Lazy as we allow transferring and loading multiple times.
++        private Track previewPrepareTrack;
++        private Task previewPrepareTask;
+         private Waveform waveform; // waveform is also not Lazy as the track may change.
+ 
+         protected WorkingBeatmap(BeatmapInfo beatmapInfo, AudioManager audioManager)
+@@ -112,6 +114,8 @@ public void CancelAsyncLoad()
+         public Track LoadTrack()
+         {
+             track = GetBeatmapTrack() ?? GetVirtualTrack(1000);
++            previewPrepareTrack = null;
++            previewPrepareTask = null;
+ 
+             // the track may have changed, recycle the current waveform.
+             waveform?.Dispose();
+@@ -122,21 +126,52 @@ public Track LoadTrack()
+ 
+         public void PrepareTrackForPreview(bool looping, double? offsetFromPreviewPoint = null)
+         {
+-            Track.Looping = looping;
+-            Track.RestartPoint = Metadata.PreviewTime;
++            var targetTrack = Track;
++            if (targetTrack.IsDisposed)
++                return;
+ 
+-            if (!Track.IsLoaded)
++            double offset = offsetFromPreviewPoint ?? -MusicController.DELAY_BEFORE_FADE;
++
++            targetTrack.Looping = looping;
++
++            if (targetTrack.IsLoaded)
+             {
+-                // force length to be populated (https://github.com/ppy/osu-framework/issues/4202)
+-                Track.Seek(Track.CurrentTime);
++                previewPrepareTrack = null;
++                previewPrepareTask = null;
++                applyPreviewRestartPoint(targetTrack, offset);
++                return;
+             }
+ 
+-            if (Track.RestartPoint < 0 || Track.RestartPoint > Track.Length)
+-                Track.RestartPoint = 0.4f * Track.Length;
++            if (Metadata.PreviewTime >= 0)
++                targetTrack.RestartPoint = Math.Max(0, Metadata.PreviewTime + offset);
++
++            // Avoid blocking the update thread waiting on BASS stream prescan (https://github.com/ppy/osu-framework/issues/4202).
++            // Queue a single no-op seek per unloaded track so the continuation runs inline on the audio thread
++            // right after Length is populated and before any subsequently enqueued RestartAsync().
++            Task antecedent = ReferenceEquals(previewPrepareTrack, targetTrack) && previewPrepareTask != null
++                ? previewPrepareTask
++                : targetTrack.SeekAsync(targetTrack.CurrentTime);
++
++            previewPrepareTrack = targetTrack;
++            previewPrepareTask = antecedent.ContinueWith(
++                t =>
++                {
++                    if (t.IsCompletedSuccessfully && !targetTrack.IsDisposed && ReferenceEquals(previewPrepareTrack, targetTrack))
++                        applyPreviewRestartPoint(targetTrack, offset);
++                },
++                CancellationToken.None,
++                TaskContinuationOptions.ExecuteSynchronously,
++                TaskScheduler.Default);
++        }
++
++        private void applyPreviewRestartPoint(Track targetTrack, double offset)
++        {
++            double restartPoint = Metadata.PreviewTime;
+ 
+-            offsetFromPreviewPoint ??= -MusicController.DELAY_BEFORE_FADE;
++            if (restartPoint < 0 || restartPoint > targetTrack.Length)
++                restartPoint = 0.4f * targetTrack.Length;
+ 
+-            Track.RestartPoint = Math.Clamp(Track.RestartPoint + offsetFromPreviewPoint.Value, 0, Track.Length);
++            targetTrack.RestartPoint = Math.Clamp(restartPoint + offset, 0, targetTrack.Length);
+         }
+ 
+         /// <summary>
+@@ -151,6 +186,8 @@ public virtual bool TryTransferTrack([NotNull] WorkingBeatmap target)
+                 return false;
+ 
+             target.track = Track;
++            target.previewPrepareTrack = previewPrepareTrack;
++            target.previewPrepareTask = previewPrepareTask;
+             return true;
+         }
+ 
+diff --git a/osu.Game/Beatmaps/WorkingBeatmapCache.cs b/osu.Game/Beatmaps/WorkingBeatmapCache.cs
+index 75f1bd2a07..b1ed4cbc23 100644
+--- a/osu.Game/Beatmaps/WorkingBeatmapCache.cs
++++ b/osu.Game/Beatmaps/WorkingBeatmapCache.cs
+@@ -78,7 +78,7 @@ public void Invalidate(BeatmapInfo info)
+         {
+             lock (workingCache)
+             {
+-                var working = workingCache.FirstOrDefault(w => info.Equals(w.BeatmapInfo));
++                var working = findCachedWorkingBeatmap(info);
+ 
+                 if (working != null)
+                 {
+@@ -91,6 +91,15 @@ public void Invalidate(BeatmapInfo info)
+ 
+         public event Action<WorkingBeatmap> OnInvalidated;
+ 
++        internal WorkingBeatmap TryGetCachedWorkingBeatmap([CanBeNull] BeatmapInfo beatmapInfo)
++        {
++            if (beatmapInfo == null || ReferenceEquals(beatmapInfo, DefaultBeatmap?.BeatmapInfo))
++                return DefaultBeatmap;
++
++            lock (workingCache)
++                return findCachedWorkingBeatmap(beatmapInfo);
++        }
++
+         public virtual WorkingBeatmap GetWorkingBeatmap([CanBeNull] BeatmapInfo beatmapInfo)
+         {
+             if (beatmapInfo == null || ReferenceEquals(beatmapInfo, DefaultBeatmap.BeatmapInfo))
+@@ -98,7 +107,7 @@ public virtual WorkingBeatmap GetWorkingBeatmap([CanBeNull] BeatmapInfo beatmapI
+ 
+             lock (workingCache)
+             {
+-                var working = workingCache.FirstOrDefault(w => beatmapInfo.Equals(w.BeatmapInfo));
++                var working = findCachedWorkingBeatmap(beatmapInfo);
+ 
+                 if (working != null)
+                     return working;
+@@ -112,12 +121,28 @@ public virtual WorkingBeatmap GetWorkingBeatmap([CanBeNull] BeatmapInfo beatmapI
+                 workingCache.Add(working = new BeatmapManagerWorkingBeatmap(beatmapInfo, this));
+ 
+                 // best effort; may be higher than expected.
+-                GlobalStatistics.Get<int>("Beatmaps", $"Cached {nameof(WorkingBeatmap)}s").Value = workingCache.Count();
++                int count = 0;
++
++                foreach (var _ in workingCache)
++                    count++;
++
++                GlobalStatistics.Get<int>("Beatmaps", $"Cached {nameof(WorkingBeatmap)}s").Value = count;
+ 
+                 return working;
+             }
+         }
+ 
++        private BeatmapManagerWorkingBeatmap findCachedWorkingBeatmap(BeatmapInfo beatmapInfo)
++        {
++            foreach (var working in workingCache)
++            {
++                if (beatmapInfo.Equals(working.BeatmapInfo))
++                    return working;
++            }
++
++            return null;
++        }
++
+         private bool confirmFileHashIsUpToDate(BeatmapInfo beatmapInfo)
+         {
+             string refetchPath = realm.Run(r => r.Find<BeatmapInfo>(beatmapInfo.ID)?.File?.File.Hash);
+diff --git a/osu.Game/Graphics/Carousel/Carousel.ScrollContainer.cs b/osu.Game/Graphics/Carousel/Carousel.ScrollContainer.cs
+index 625c246c4e..2c5a4185ea 100644
+--- a/osu.Game/Graphics/Carousel/Carousel.ScrollContainer.cs
++++ b/osu.Game/Graphics/Carousel/Carousel.ScrollContainer.cs
+@@ -39,6 +39,8 @@ protected partial class ScrollContainer : UserTrackingScrollContainer, IKeyBindi
+             public Action? OnListStart { get; init; }
+             public Action? OnListEnd { get; init; }
+ 
++            private readonly Carousel<T> carousel;
++
+             public readonly Container Panels;
+ 
+             public void SetLayoutHeight(float height) => Panels.Height = height;
+@@ -50,8 +52,10 @@ protected partial class ScrollContainer : UserTrackingScrollContainer, IKeyBindi
+             /// </summary>
+             public override bool ReceivePositionalInputAt(Vector2 screenSpacePos) => true;
+ 
+-            public ScrollContainer()
++            public ScrollContainer(Carousel<T> carousel)
+             {
++                this.carousel = carousel;
++
+                 // Managing our own custom layout within ScrollContent causes feedback with public ScrollContainer calculations,
+                 // so we must maintain one level of separation from ScrollContent.
+                 base.Add(Panels = new Container
+@@ -96,9 +100,18 @@ protected override void ApplyCurrentToContent()
+                 Debug.Assert(ScrollDirection == Direction.Vertical);
+ 
+                 double scrollableExtent = -Current + ScrollableExtent * ScrollContent.RelativeAnchorPosition.Y;
++                int count = Panels.Count;
++
++                if (count == 0)
++                    return;
+ 
+-                foreach (var d in Panels)
+-                    d.Y = (float)(((ICarouselPanel)d).DrawYPosition + scrollableExtent);
++                float panelsOriginY = ToLocalSpace(Panels.ScreenSpaceDrawQuad.TopLeft).Y;
++                for (int i = 0; i < count; i++)
++                {
++                    Drawable panel = Panels[i];
++                    float y = (float)(((ICarouselPanel)panel).DrawYPosition + scrollableExtent);
++                    carousel.applyPanelPosition(panel, y, panelsOriginY);
++                }
+             }
+ 
+             #region Scrollbar padding
+diff --git a/osu.Game/Graphics/Carousel/Carousel.cs b/osu.Game/Graphics/Carousel/Carousel.cs
+index b6240a833d..61813e864a 100644
+--- a/osu.Game/Graphics/Carousel/Carousel.cs
++++ b/osu.Game/Graphics/Carousel/Carousel.cs
+@@ -313,7 +313,7 @@ protected virtual void HandleItemActivated(CarouselItem item) { }
+ 
+         protected Carousel()
+         {
+-            InternalChild = Scroll = new ScrollContainer
++            InternalChild = Scroll = new ScrollContainer(this)
+             {
+                 Masking = false,
+                 RelativeSizeAxes = Axes.Both,
+@@ -926,10 +926,21 @@ protected virtual void FindCarouselItemsForSelection(ref Selection keyboardSelec
+ 
+         #region Display handling
+ 
++        /// <summary>
++        /// Whether the carousel is currently being scrubbed via absolute scrolling.
++        /// </summary>
++        internal bool IsAbsoluteScrolling => Scroll.AbsoluteScrolling;
++
+         private DisplayRange? displayedRange;
+ 
+         private readonly CarouselItem carouselBoundsItem = new CarouselItem(new object());
+ 
++        private readonly List<CarouselItem> itemsToDisplay = new List<CarouselItem>();
++        private readonly List<Drawable> panelsToRemove = new List<Drawable>();
++        private readonly List<Drawable> panelsToExpire = new List<Drawable>();
++        private readonly HashSet<CarouselItem> newlyAddedItems = new HashSet<CarouselItem>();
++        private readonly List<ICarouselPanel> orderedVisiblePanels = new List<ICarouselPanel>();
++
+         /// <summary>
+         /// The position of the lower visible bound with respect to the current scroll position.
+         /// </summary>
+@@ -990,13 +1001,14 @@ protected override void Update()
+                     continue;
+ 
+                 float normalisedDepth = (float)(Math.Abs(selectedYPos - c.Item.CarouselYPosition) / DrawHeight);
+-                Scroll.Panels.ChangeChildDepth(panel, c.Item.DepthLayer + normalisedDepth);
++                float targetDepth = c.Item.DepthLayer + normalisedDepth;
++
++                if (panel.Depth != targetDepth)
++                    Scroll.Panels.ChangeChildDepth(panel, targetDepth);
+ 
+                 if (c.DrawYPosition != c.Item.CarouselYPosition)
+                     c.DrawYPosition = Interpolation.DampContinuously(c.DrawYPosition, c.Item.CarouselYPosition, 50, Time.Elapsed);
+ 
+-                panel.X = GetPanelXOffset(panel);
+-
+                 c.Selected.Value = currentSelection?.CarouselItem != null && CheckModelEquality(c.Item, currentSelection.CarouselItem);
+                 c.KeyboardSelected.Value = c.Item == currentKeyboardSelection?.CarouselItem;
+                 c.Expanded.Value = c.Item.IsExpanded;
+@@ -1006,6 +1018,27 @@ protected override void Update()
+                 FilterAsync();
+         }
+ 
++        private Drawable? positioningPanel;
++        private float positioningPanelCenterY;
++
++        private void applyPanelPosition(Drawable panel, float y, float panelsOriginY)
++        {
++            var c = (ICarouselPanel)panel;
++
++            if (c.Item == null || visibleHalfHeight <= 0)
++            {
++                panel.Y = y;
++                return;
++            }
++
++            positioningPanel = panel;
++            positioningPanelCenterY = panelsOriginY + y + panel.DrawHeight * (0.5f - panel.RelativeOriginPosition.Y);
++            float x = GetPanelXOffset(panel);
++            positioningPanel = null;
++
++            panel.Position = new Vector2(x, y);
++        }
++
+         protected override void UpdateAfterChildren()
+         {
+             base.UpdateAfterChildren();
+@@ -1026,8 +1059,10 @@ protected override void UpdateAfterChildren()
+ 
+         protected virtual float GetPanelXOffset(Drawable panel)
+         {
+-            Vector2 posInScroll = Scroll.ToLocalSpace(panel.ScreenSpaceDrawQuad.Centre);
+-            float dist = Math.Abs(1f - (posInScroll.Y + BleedTop) / visibleHalfHeight);
++            float centerY = ReferenceEquals(panel, positioningPanel) && panel.Rotation == 0 && panel.Scale.Y == 1
++                ? positioningPanelCenterY
++                : Scroll.ToLocalSpace(panel.ScreenSpaceDrawQuad.Centre).Y;
++            float dist = Math.Abs(1f - (centerY + BleedTop) / visibleHalfHeight);
+ 
+             return offsetX(dist, visibleHalfHeight);
+         }
+@@ -1074,39 +1109,74 @@ private void updateDisplayedRange(DisplayRange range)
+         {
+             Debug.Assert(carouselItems != null);
+ 
+-            List<CarouselItem> toDisplay = range == DisplayRange.EMPTY
+-                ? new List<CarouselItem>()
+-                : carouselItems.GetRange(range.First, range.Last - range.First + 1);
++            itemsToDisplay.Clear();
++
++            if (range != DisplayRange.EMPTY)
++            {
++                for (int i = range.First; i <= range.Last; i++)
++                {
++                    var item = carouselItems[i];
++                    if (item.IsVisible)
++                        itemsToDisplay.Add(item);
++                }
++            }
++
++            panelsToRemove.Clear();
++            panelsToExpire.Clear();
+ 
+-            toDisplay.RemoveAll(i => !i.IsVisible);
++            bool immediateExpiry = Scroll.AbsoluteScrolling;
+ 
+             // Iterate over all panels which are already displayed and figure which need to be displayed / removed.
+-            foreach (var panel in Scroll.Panels)
++            for (int i = 0; i < Scroll.Panels.Count; i++)
+             {
++                var panel = Scroll.Panels[i];
+                 var carouselPanel = (ICarouselPanel)panel;
+ 
+                 if (carouselPanel.Item == null)
+                 {
+-                    // Item is null when a panel is already fading away from existence; should be ignored for tracking purposes.
++                    // Item is null when a panel is already fading away from existence.
++                    // Reclaim immediately if offscreen or absolute scrolling so pools aren't starved.
++                    if (immediateExpiry || isPanelOffscreen(panel, carouselPanel))
++                        panelsToRemove.Add(panel);
++
+                     continue;
+                 }
+ 
+-                var existing = toDisplay.FirstOrDefault(i => CheckModelEquality(i.Model, carouselPanel.Item!.Model));
++                int matchIndex = -1;
++
++                for (int j = 0; j < itemsToDisplay.Count; j++)
++                {
++                    if (CheckModelEquality(itemsToDisplay[j].Model, carouselPanel.Item.Model))
++                    {
++                        matchIndex = j;
++                        break;
++                    }
++                }
+ 
+-                if (existing != null)
++                if (matchIndex >= 0)
+                 {
+-                    carouselPanel.Item = existing;
+-                    toDisplay.Remove(existing);
++                    carouselPanel.Item = itemsToDisplay[matchIndex];
++                    itemsToDisplay.RemoveAt(matchIndex);
+                     continue;
+                 }
+ 
+                 // If the new display range doesn't contain the panel, it's no longer required for display.
+-                expirePanel(panel);
++                if (immediateExpiry || isPanelOffscreen(panel, carouselPanel))
++                    panelsToRemove.Add(panel);
++                else
++                    panelsToExpire.Add(panel);
+             }
+ 
++            for (int i = 0; i < panelsToRemove.Count; i++)
++                removePanelImmediately(panelsToRemove[i]);
++
++            for (int i = 0; i < panelsToExpire.Count; i++)
++                expirePanel(panelsToExpire[i]);
++
+             // Add any new items which need to be displayed and haven't yet.
+-            foreach (var item in toDisplay)
++            for (int i = 0; i < itemsToDisplay.Count; i++)
+             {
++                var item = itemsToDisplay[i];
+                 var drawable = GetDrawableForDisplay(item);
+ 
+                 if (drawable is not ICarouselPanel carouselPanel)
+@@ -1118,32 +1188,63 @@ private void updateDisplayedRange(DisplayRange range)
+                 Scroll.Add(drawable);
+             }
+ 
+-            if (toDisplay.Any())
++            if (itemsToDisplay.Count > 0 && !Scroll.AbsoluteScrolling)
+             {
+                 // To make transitions of items appearing in the flow look good, do a pass and make sure newly added items spawn from
+                 // just beneath the *current interpolated position* of the previous panel.
+-                var orderedPanels = Scroll.Panels
+-                                          .Where(p => Scroll.ScreenSpaceDrawQuad.Intersects(p.ScreenSpaceDrawQuad))
+-                                          .OfType<ICarouselPanel>()
+-                                          .Where(p => p.Item != null)
+-                                          .OrderBy(p => p.Item!.CarouselYPosition)
+-                                          .ToList();
+-
+-                for (int i = 0; i < orderedPanels.Count; i++)
++                newlyAddedItems.Clear();
++
++                for (int i = 0; i < itemsToDisplay.Count; i++)
++                    newlyAddedItems.Add(itemsToDisplay[i]);
++
++                orderedVisiblePanels.Clear();
++                var scrollQuad = Scroll.ScreenSpaceDrawQuad;
++
++                for (int i = 0; i < Scroll.Panels.Count; i++)
+                 {
+-                    var panel = orderedPanels[i];
++                    var panel = Scroll.Panels[i];
+ 
+-                    if (toDisplay.Contains(panel.Item!))
+-                    {
+-                        // Don't apply to the last because animating the tail of the list looks bad.
+-                        // It's usually off-screen anyway.
+-                        if (i > 0 && i < orderedPanels.Count - 1)
+-                            panel.DrawYPosition = orderedPanels[i - 1].DrawYPosition;
+-                    }
++                    if (panel is ICarouselPanel carouselPanel && carouselPanel.Item != null && scrollQuad.Intersects(panel.ScreenSpaceDrawQuad))
++                        orderedVisiblePanels.Add(carouselPanel);
++                }
++
++                orderedVisiblePanels.Sort(static (a, b) => a.Item!.CarouselYPosition.CompareTo(b.Item!.CarouselYPosition));
++
++                // Don't apply to the first or last because animating the tail of the list looks bad.
++                // It's usually off-screen anyway.
++                for (int i = 1; i < orderedVisiblePanels.Count - 1; i++)
++                {
++                    var panel = orderedVisiblePanels[i];
++
++                    if (newlyAddedItems.Contains(panel.Item!))
++                        panel.DrawYPosition = orderedVisiblePanels[i - 1].DrawYPosition;
+                 }
+             }
+         }
+ 
++        private bool isPanelOffscreen(Drawable panel, ICarouselPanel carouselPanel)
++        {
++            if (visibleBottomBound <= visibleUpperBound)
++                return false;
++
++            float height = panel.DrawHeight > 0 ? panel.DrawHeight : carouselPanel.Item?.DrawHeight ?? 0;
++            return carouselPanel.DrawYPosition + height < visibleUpperBound || carouselPanel.DrawYPosition > visibleBottomBound;
++        }
++
++        private void removePanelImmediately(Drawable panel)
++        {
++            var carouselPanel = (ICarouselPanel)panel;
++
++            panel.ClearTransforms();
++
++            carouselPanel.Item = null;
++            carouselPanel.Selected.Value = false;
++            carouselPanel.KeyboardSelected.Value = false;
++            carouselPanel.Expanded.Value = false;
++
++            Scroll.Panels.Remove(panel, panel.DisposeOnDeathRemoval);
++        }
++
+         private void expirePanel(Drawable panel)
+         {
+             var carouselPanel = (ICarouselPanel)panel;
+@@ -1184,7 +1285,7 @@ protected override bool OnInvalidate(Invalidation invalidation, InvalidationSour
+         /// <param name="Index">The index of the selection as of the last run of <see cref="Carousel{T}.refreshAfterSelection"/>. May be null if selection is not present as an item, or if <see cref="Carousel{T}.refreshAfterSelection"/> has not been run yet.</param>
+         protected record Selection(object? Model = null, CarouselItem? CarouselItem = null, double? YPosition = null, int? Index = null);
+ 
+-        private record DisplayRange(int First, int Last)
++        private readonly record struct DisplayRange(int First, int Last)
+         {
+             public static readonly DisplayRange EMPTY = new DisplayRange(-1, -1);
+         }
+diff --git a/osu.Game/OsuGame.cs b/osu.Game/OsuGame.cs
+index fcbb10b21a..e9bcedeb49 100644
+--- a/osu.Game/OsuGame.cs
++++ b/osu.Game/OsuGame.cs
+@@ -1047,12 +1047,18 @@ private void waitForReady<T>(Func<T> retrieveInstance, Action<T> action)
+ 
+         protected override void Dispose(bool isDisposing)
+         {
++            if (IsDisposed)
++                return;
++
++            asyncLoadDisposalSource.Cancel();
++
+             // Without this, tests may deadlock due to cancellation token not becoming cancelled before disposal.
+             // To reproduce, run `TestSceneButtonSystemNavigation` ensuring `TestConstructor` runs before `TestFastShortcutKeys`.
+             detachedBeatmapStore?.Dispose();
+ 
+             base.Dispose(isDisposing);
+ 
++            asyncLoadDisposalSource.Dispose();
+             sentryLogger.Dispose();
+ 
+             if (Host?.Window != null)
+@@ -1208,6 +1214,9 @@ protected override void LoadComplete()
+                 ScreenStack.Push(CreateLoader().With(l => l.RelativeSizeAxes = Axes.Both));
+             });
+ 
++            // Load beatmap store ahead of overlays so song select does not stall behind overlay initialisation.
++            loadComponentSingleFile<BeatmapStore>(detachedBeatmapStore = new RealmDetachedBeatmapStore(), Add, true);
++
+             LocalUserStatisticsProvider statisticsProvider;
+ 
+             loadComponentSingleFile(statisticsProvider = new LocalUserStatisticsProvider(), Add, true);
+@@ -1278,7 +1287,6 @@ protected override void LoadComplete()
+             loadComponentSingleFile(new MedalOverlay(), topMostOverlayContent.Add);
+ 
+             loadComponentSingleFile(new BackgroundDataStoreProcessor(), Add);
+-            loadComponentSingleFile<BeatmapStore>(detachedBeatmapStore = new RealmDetachedBeatmapStore(), Add, true);
+             loadComponentSingleFile(new QueueController(), Add, true);
+ 
+             Add(externalLinkOpener = new ExternalLinkOpener());
+@@ -1570,6 +1578,7 @@ private void forwardTabletLogToNotifications(LogEntry entry)
+         }
+ 
+         private Task asyncLoadStream;
++        private readonly CancellationTokenSource asyncLoadDisposalSource = new CancellationTokenSource();
+ 
+         /// <summary>
+         /// Queues loading the provided component in sequential fashion.
+@@ -1594,7 +1603,11 @@ private T loadComponentSingleFile<T>(T component, Action<Drawable> loadCompleteA
+             // we could avoid the need for scheduling altogether.
+             Schedule(() =>
+             {
++                if (IsDisposed)
++                    return;
++
+                 var previousLoadStream = asyncLoadStream;
++                CancellationToken disposalToken = asyncLoadDisposalSource.Token;
+ 
+                 // chain with existing load stream
+                 asyncLoadStream = Task.Run(async () =>
+@@ -1604,24 +1617,32 @@ private T loadComponentSingleFile<T>(T component, Action<Drawable> loadCompleteA
+ 
+                     try
+                     {
++                        if (IsDisposed || disposalToken.IsCancellationRequested)
++                            return;
++
+                         Logger.Log($"Loading {component}...");
+ 
+                         // Since this is running in a separate thread, it is possible for OsuGame to be disposed after LoadComponentAsync has been called
+                         // throwing an exception. To avoid this, the call is scheduled on the update thread, which does not run if IsDisposed = true
+-                        Task task = null;
+-                        var del = new ScheduledDelegate(() => task = LoadComponentAsync(drawableComponent, loadCompleteAction));
+-                        Scheduler.Add(del);
++                        var loadStarted = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
++                        Scheduler.Add(() =>
++                        {
++                            try
++                            {
++                                loadStarted.TrySetResult(LoadComponentAsync(drawableComponent, loadCompleteAction));
++                            }
++                            catch (Exception ex)
++                            {
++                                loadStarted.TrySetException(ex);
++                            }
++                        });
+ 
+-                        // The delegate won't complete if OsuGame has been disposed in the meantime
+-                        while (!IsDisposed && !del.Completed)
+-                            await Task.Delay(10).ConfigureAwait(false);
++                        // Wait immediately until scheduled or OsuGame is disposed.
++                        Task task = await loadStarted.Task.WaitAsync(disposalToken).ConfigureAwait(false);
+ 
+-                        // Either we're disposed or the load process has started successfully
+                         if (IsDisposed)
+                             return;
+ 
+-                        Debug.Assert(task != null);
+-
+                         await task.ConfigureAwait(false);
+ 
+                         Logger.Log($"Loaded {component}!");
+diff --git a/osu.Game/OsuGameBase.cs b/osu.Game/OsuGameBase.cs
+index b098661614..482c28084e 100644
+--- a/osu.Game/OsuGameBase.cs
++++ b/osu.Game/OsuGameBase.cs
+@@ -515,7 +515,7 @@ protected virtual void InitialiseFonts()
+ 
+             Fonts.AddStore(new OsuIcon.OsuIconStore(Textures));
+ 
+-            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600);
++            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600, minFilterMode: TextureFilteringMode.Linear);
+             Fonts.AddStore(numericStore);
+         }
+ 
+diff --git a/osu.Game/Overlays/MusicController.cs b/osu.Game/Overlays/MusicController.cs
+index 6dc7e60970..6c3129f2b9 100644
+--- a/osu.Game/Overlays/MusicController.cs
++++ b/osu.Game/Overlays/MusicController.cs
+@@ -79,6 +79,7 @@ public partial class MusicController : CompositeDrawable
+         private readonly Bindable<bool> festiveTheming = new Bindable<bool>();
+ 
+         private readonly LinkedList<Live<BeatmapSetInfo>> randomHistory = new LinkedList<Live<BeatmapSetInfo>>();
++        private readonly HashSet<Guid> randomHistoryIds = new HashSet<Guid>();
+         private LinkedListNode<Live<BeatmapSetInfo>>? currentRandomHistoryPosition;
+ 
+         [BackgroundDependencyLoader]
+@@ -256,19 +257,19 @@ private PreviousTrackResult prev(bool allowProtectedTracks)
+ 
+             queuedDirection = TrackChangeDirection.Prev;
+ 
+-            Live<BeatmapSetInfo>? playableSet;
++            BeatmapSetInfo? playableSet;
+ 
+             if (Shuffle.Value)
+-                playableSet = getNextRandom(-1, allowProtectedTracks);
++                playableSet = getNextRandom(-1, allowProtectedTracks)?.Value;
+             else
+             {
+-                playableSet = getBeatmapSets(allowProtectedTracks).TakeWhile(i => !i.Value.Equals(current?.BeatmapSetInfo)).LastOrDefault()
+-                              ?? getBeatmapSets(allowProtectedTracks).LastOrDefault();
++                var sets = getBeatmapSetsQuery(allowProtectedTracks);
++                playableSet = findPreviousSet(sets, current?.BeatmapSetInfo);
+             }
+ 
+             if (playableSet != null)
+             {
+-                changeBeatmap(beatmaps.GetWorkingBeatmap(playableSet.Value.Beatmaps.First()));
++                changeBeatmap(beatmaps.GetWorkingBeatmap(playableSet.Beatmaps.First()));
+                 restartTrack();
+                 return PreviousTrackResult.Previous;
+             }
+@@ -352,17 +353,17 @@ private bool next(bool allowProtectedTracks)
+ 
+             queuedDirection = TrackChangeDirection.Next;
+ 
+-            Live<BeatmapSetInfo>? playableSet;
++            BeatmapSetInfo? playableSet;
+ 
+             if (Shuffle.Value)
+-                playableSet = getNextRandom(1, allowProtectedTracks);
++                playableSet = getNextRandom(1, allowProtectedTracks)?.Value;
+             else
+             {
+-                playableSet = getBeatmapSets(allowProtectedTracks).SkipWhile(i => !i.Value.Equals(current?.BeatmapSetInfo)).ElementAtOrDefault(1)
+-                              ?? getBeatmapSets(allowProtectedTracks).FirstOrDefault();
++                var sets = getBeatmapSetsQuery(allowProtectedTracks);
++                playableSet = findNextSet(sets, current?.BeatmapSetInfo);
+             }
+ 
+-            var playableBeatmap = playableSet?.Value.Beatmaps.FirstOrDefault();
++            var playableBeatmap = playableSet?.Beatmaps.FirstOrDefault();
+ 
+             if (playableBeatmap != null)
+             {
+@@ -376,20 +377,16 @@ private bool next(bool allowProtectedTracks)
+ 
+         private Live<BeatmapSetInfo>? getNextRandom(int direction, bool allowProtectedTracks)
+         {
+-            Live<BeatmapSetInfo> result;
+-
+-            var possibleSets = getBeatmapSets(allowProtectedTracks).ToList();
++            var query = getBeatmapSetsQuery(allowProtectedTracks);
++            int totalCount = query.Count();
+ 
+-            if (possibleSets.Count == 0)
++            if (totalCount == 0)
+                 return null;
+ 
+             // if there is only one possible set left, play it, even if it is the same as the current track.
+             // looping is preferable over playing nothing.
+-            if (possibleSets.Count == 1)
+-                return possibleSets.Single();
+-
+-            // now that we actually know there is a choice, do not allow the current track to be played again.
+-            possibleSets.RemoveAll(s => s.Value.Equals(current?.BeatmapSetInfo));
++            if (totalCount == 1)
++                return new RealmLive<BeatmapSetInfo>(query.First(), realm);
+ 
+             if (currentRandomHistoryPosition != null)
+             {
+@@ -408,24 +405,50 @@ private bool next(bool allowProtectedTracks)
+ 
+             // if the early-return above didn't cover it, it means that we have no history to fall back on
+             // and need to actually choose something random.
++            BeatmapSetInfo? currentSet = current?.BeatmapSetInfo;
++            Live<BeatmapSetInfo> result;
+ 
+             switch (randomSelectAlgorithm.Value)
+             {
+                 case RandomSelectAlgorithm.Random:
+-                    result = possibleSets[RNG.Next(possibleSets.Count)];
++                {
++                    BeatmapSetInfo? chosen = pickRandomExcluding(query, totalCount, currentSet, excludedIds: null);
++                    result = new RealmLive<BeatmapSetInfo>(chosen ?? query.First(), realm);
+                     break;
++                }
+ 
+                 case RandomSelectAlgorithm.RandomPermutation:
+-                    var notYetPlayedSets = possibleSets.Except(randomHistory).ToList();
++                {
++                    BeatmapSetInfo? chosen = null;
++
++                    if (randomHistoryIds.Count < totalCount / 2)
++                        chosen = pickRandomExcluding(query, totalCount, currentSet, randomHistoryIds);
+ 
+-                    if (notYetPlayedSets.Count == 0)
++                    if (chosen == null)
+                     {
+-                        possibleSets.RemoveAll(s => s.Value.Equals(current?.BeatmapSetInfo));
+-                        notYetPlayedSets = possibleSets;
+-                        randomHistory.Clear();
++                        var notYetPlayedSets = new List<BeatmapSetInfo>();
++
++                        foreach (var set in query)
++                        {
++                            if (!set.Equals(currentSet) && !randomHistoryIds.Contains(set.ID))
++                                notYetPlayedSets.Add(set);
++                        }
++
++                        if (notYetPlayedSets.Count == 0)
++                        {
++                            randomHistory.Clear();
++                            randomHistoryIds.Clear();
++                            currentRandomHistoryPosition = null;
++
++                            chosen = pickRandomExcluding(query, totalCount, currentSet, excludedIds: null) ?? query.First();
++                        }
++                        else
++                        {
++                            chosen = notYetPlayedSets[RNG.Next(notYetPlayedSets.Count)];
++                        }
+                     }
+ 
+-                    result = notYetPlayedSets[RNG.Next(notYetPlayedSets.Count)];
++                    result = new RealmLive<BeatmapSetInfo>(chosen, realm);
+ 
+                     Debug.Assert(randomHistory.Count == 0
+                                  || (currentRandomHistoryPosition == randomHistory.First && direction < 0)
+@@ -438,7 +461,10 @@ private bool next(bool allowProtectedTracks)
+                         currentRandomHistoryPosition = randomHistory.AddLast(result);
+                     else if (direction < 0)
+                         currentRandomHistoryPosition = randomHistory.AddFirst(result);
++
++                    randomHistoryIds.Add(chosen.ID);
+                     break;
++                }
+ 
+                 default:
+                     throw new ArgumentOutOfRangeException(nameof(randomSelectAlgorithm), randomSelectAlgorithm.Value, "Unsupported random select algorithm");
+@@ -447,6 +473,74 @@ private bool next(bool allowProtectedTracks)
+             return result;
+         }
+ 
++        private static BeatmapSetInfo? pickRandomExcluding(IQueryable<BeatmapSetInfo> query, int totalCount, BeatmapSetInfo? currentSet, HashSet<Guid>? excludedIds)
++        {
++            const int max_probes = 16;
++
++            for (int attempt = 0; attempt < max_probes; attempt++)
++            {
++                BeatmapSetInfo candidate = query.ElementAt(RNG.Next(totalCount));
++                if (!candidate.Equals(currentSet) && (excludedIds == null || !excludedIds.Contains(candidate.ID)))
++                    return candidate;
++            }
++
++            if (excludedIds == null)
++            {
++                int start = RNG.Next(totalCount);
++
++                for (int offset = 0; offset < totalCount; offset++)
++                {
++                    BeatmapSetInfo candidate = query.ElementAt((start + offset) % totalCount);
++                    if (!candidate.Equals(currentSet))
++                        return candidate;
++                }
++            }
++
++            return null;
++        }
++
++        private static BeatmapSetInfo? findPreviousSet(IQueryable<BeatmapSetInfo> query, BeatmapSetInfo? currentSet)
++        {
++            BeatmapSetInfo? previous = null;
++            BeatmapSetInfo? last = null;
++
++            foreach (var set in query)
++            {
++                if (set.Equals(currentSet))
++                {
++                    if (previous != null)
++                        return previous;
++                }
++                else
++                {
++                    previous = set;
++                }
++
++                last = set;
++            }
++
++            return last;
++        }
++
++        private static BeatmapSetInfo? findNextSet(IQueryable<BeatmapSetInfo> query, BeatmapSetInfo? currentSet)
++        {
++            BeatmapSetInfo? first = null;
++            bool foundCurrent = false;
++
++            foreach (var set in query)
++            {
++                first ??= set;
++
++                if (foundCurrent)
++                    return set;
++
++                if (set.Equals(currentSet))
++                    foundCurrent = true;
++            }
++
++            return first;
++        }
++
+         private void restartTrack()
+         {
+             // if not scheduled, the previously track will be stopped one frame later (see ScheduleAfterChildren logic in GameBase).
+@@ -458,12 +552,18 @@ private void restartTrack()
+ 
+         private TrackChangeDirection? queuedDirection;
+ 
+-        private IEnumerable<Live<BeatmapSetInfo>> getBeatmapSets(bool allowProtectedTracks) =>
+-            realm.Realm.All<BeatmapSetInfo>().Where(s => !s.DeletePending)
+-                 .AsEnumerable()
+-                 .Select(s => new RealmLive<BeatmapSetInfo>(s, realm))
+-                 .Where(i => (allowProtectedTracks || !i.Value.Protected)
+-                             && ((festiveTheming.Value && SeasonalUIConfig.Enabled) || i.Value.Hash != IntroChristmas.CHRISTMAS_BEATMAP_SET_HASH));
++        private IQueryable<BeatmapSetInfo> getBeatmapSetsQuery(bool allowProtectedTracks)
++        {
++            IQueryable<BeatmapSetInfo> query = realm.Realm.All<BeatmapSetInfo>().Where(s => !s.DeletePending);
++
++            if (!allowProtectedTracks)
++                query = query.Where(s => !s.Protected);
++
++            if (!(festiveTheming.Value && SeasonalUIConfig.Enabled))
++                query = query.Where(s => s.Hash != IntroChristmas.CHRISTMAS_BEATMAP_SET_HASH);
++
++            return query;
++        }
+ 
+         private void changeBeatmap(WorkingBeatmap newWorking)
+         {
+@@ -478,23 +578,10 @@ private void changeBeatmap(WorkingBeatmap newWorking)
+ 
+             bool audioEquals = newWorking.BeatmapInfo?.AudioEquals(current?.BeatmapInfo) == true;
+ 
+-            if (current != null)
++            if (current != null && !audioEquals)
+             {
+-                if (audioEquals)
+-                    direction = TrackChangeDirection.None;
+-                else if (queuedDirection.HasValue)
+-                {
+-                    direction = queuedDirection.Value;
+-                    queuedDirection = null;
+-                }
+-                else
+-                {
+-                    // figure out the best direction based on order in playlist.
+-                    int last = getBeatmapSets(allowProtectedTracks: false).TakeWhile(b => !b.Value.Equals(current.BeatmapSetInfo)).Count();
+-                    int next = getBeatmapSets(allowProtectedTracks: false).TakeWhile(b => !b.Value.Equals(newWorking.BeatmapSetInfo)).Count();
+-
+-                    direction = last > next ? TrackChangeDirection.Prev : TrackChangeDirection.Next;
+-                }
++                direction = queuedDirection ?? TrackChangeDirection.Next;
++                queuedDirection = null;
+             }
+ 
+             current = newWorking;
+@@ -525,7 +612,13 @@ private void changeTrack()
+             var lastTrack = CurrentTrack;
+ 
+             lastTrack.Completed -= onTrackCompleted;
+-            lastTrack.VolumeTo(0, track_fade_out_time, Easing.Out).Expire();
++
++            // Dispose superseded tracks that have not finished loading yet so queued BASS prescans are skipped
++            // instead of piling up on the audio thread during rapid song select scrolling.
++            if (!lastTrack.TrackLoaded)
++                RemoveInternal(lastTrack, true);
++            else
++                lastTrack.VolumeTo(0, track_fade_out_time, Easing.Out).Expire();
+ 
+             CurrentTrack = queuedTrack;
+ 
+diff --git a/osu.Game/Screens/Select/BeatmapCarousel.cs b/osu.Game/Screens/Select/BeatmapCarousel.cs
+index 7fb8883dbc..cb32a7e7c4 100644
+--- a/osu.Game/Screens/Select/BeatmapCarousel.cs
++++ b/osu.Game/Screens/Select/BeatmapCarousel.cs
+@@ -961,13 +961,39 @@ protected override Drawable GetDrawableForDisplay(CarouselItem item)
+             throw new InvalidOperationException();
+         }
+ 
++        private static readonly HashSet<BeatmapInfo> empty_visible_beatmaps = [];
++
+         private void updateVisibleBeatmaps(GroupedBeatmapSet groupedBeatmapSet, PanelBeatmapSet setPanel)
+         {
+-            HashSet<BeatmapInfo> visibleBeatmaps = [];
+             if (grouping.SetItems.TryGetValue(groupedBeatmapSet, out var visibleItems))
+-                visibleBeatmaps = visibleItems.Where(i => i.Model is GroupedBeatmap).Select(i => ((GroupedBeatmap)i.Model).Beatmap).ToHashSet();
++            {
++                int visibleCount = 0;
++
++                foreach (var item in visibleItems)
++                {
++                    if (item.Model is GroupedBeatmap)
++                        visibleCount++;
++                }
++
++                if (visibleCount == groupedBeatmapSet.BeatmapSet.Beatmaps.Count)
++                {
++                    setPanel.VisibleBeatmaps.Value = null;
++                    return;
++                }
++
++                var visibleBeatmaps = new HashSet<BeatmapInfo>(visibleCount);
++
++                foreach (var item in visibleItems)
++                {
++                    if (item.Model is GroupedBeatmap groupedBeatmap)
++                        visibleBeatmaps.Add(groupedBeatmap.Beatmap);
++                }
++
++                setPanel.VisibleBeatmaps.Value = visibleBeatmaps;
++                return;
++            }
+ 
+-            setPanel.VisibleBeatmaps.Value = visibleBeatmaps;
++            setPanel.VisibleBeatmaps.Value = empty_visible_beatmaps;
+         }
+ 
+         #endregion
+diff --git a/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyDisplay.cs b/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyDisplay.cs
+index a88b256e14..7f0b00d2c2 100644
+--- a/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyDisplay.cs
++++ b/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyDisplay.cs
+@@ -284,6 +284,10 @@ private void updateCountStatistics(CancellationToken cancellationToken)
+                 }, cancellationToken);
+             }
+ 
++            private RulesetInfo? cachedRulesetInfo;
++            private Ruleset? cachedRulesetInstance;
++            private Color4? lastForegroundColour;
++
+             private void updateDifficultyStatistics()
+             {
+                 if (beatmap.IsDefault || ruleset.Value == null)
+@@ -292,9 +296,13 @@ private void updateDifficultyStatistics()
+                     return;
+                 }
+ 
+-                Ruleset rulesetInstance = ruleset.Value.CreateInstance();
++                if (cachedRulesetInfo == null || !cachedRulesetInfo.Equals(ruleset.Value))
++                {
++                    cachedRulesetInfo = ruleset.Value;
++                    cachedRulesetInstance = ruleset.Value.CreateInstance();
++                }
+ 
+-                var displayAttributes = rulesetInstance.GetBeatmapAttributesForDisplay(beatmap.Value.BeatmapInfo, mods.Value).ToList();
++                var displayAttributes = cachedRulesetInstance!.GetBeatmapAttributesForDisplay(beatmap.Value.BeatmapInfo, mods.Value).ToList();
+                 difficultyStatisticsDisplay.Statistics = displayAttributes.Select(a => new StatisticDifficulty.Data(a)).ToList();
+             }
+ 
+@@ -307,10 +315,15 @@ protected override void Update()
+                 // Use difficulty colour until it gets too dark to be visible against dark backgrounds.
+                 Color4 col = starRatingDisplay.ForegroundTextColour;
+ 
+-                difficultyText.Colour = col;
+-                mappedByText.Colour = col;
+-                countStatisticsDisplay.AccentColour = col;
+-                difficultyStatisticsDisplay.AccentColour = col;
++                if (lastForegroundColour != col)
++                {
++                    lastForegroundColour = col;
++
++                    difficultyText.Colour = col;
++                    mappedByText.Colour = col;
++                    countStatisticsDisplay.AccentColour = col;
++                    difficultyStatisticsDisplay.AccentColour = col;
++                }
+             }
+ 
+             private partial class MapperLinkContainer : OsuHoverContainer
+diff --git a/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyStatisticsDisplay.cs b/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyStatisticsDisplay.cs
+index e07eea1491..c6ec949d9d 100644
+--- a/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyStatisticsDisplay.cs
++++ b/osu.Game/Screens/Select/BeatmapTitleWedge.DifficultyStatisticsDisplay.cs
+@@ -28,6 +28,7 @@ public partial class DifficultyStatisticsDisplay : CompositeDrawable
+             private readonly GridContainer tinyStatisticsGrid;
+ 
+             private IReadOnlyList<StatisticDifficulty.Data> statistics = Array.Empty<StatisticDifficulty.Data>();
++            private bool tinyStatisticsDirty;
+ 
+             public IReadOnlyList<StatisticDifficulty.Data> Statistics
+             {
+@@ -35,11 +36,14 @@ public IReadOnlyList<StatisticDifficulty.Data> Statistics
+                 set
+                 {
+                     statistics = value;
++                    tinyStatisticsDirty = true;
+ 
+                     if (IsLoaded)
+                     {
+                         updateStatistics();
+-                        updateTinyStatistics();
++
++                        if (displayedTinyStatistics || statistics.Count == 0)
++                            updateTinyStatistics();
+                     }
+                 }
+             }
+@@ -90,6 +94,7 @@ public DifficultyStatisticsDisplay(bool autoSize = false)
+                         AutoSizeAxes = Axes.Both,
+                         Anchor = Anchor.CentreLeft,
+                         Origin = Anchor.CentreLeft,
++                        Content = Array.Empty<Drawable[]>(),
+                         ColumnDimensions = new[]
+                         {
+                             new Dimension(GridSizeMode.AutoSize),
+@@ -114,8 +119,11 @@ protected override void LoadComplete()
+                 localisationParameters = localisations.CurrentParameters.GetBoundCopy();
+                 localisationParameters.BindValueChanged(_ => updateStatisticsSizing());
+ 
++                tinyStatisticsDirty = true;
+                 updateStatistics();
+-                updateTinyStatistics();
++
++                if (displayedTinyStatistics || statistics.Count == 0)
++                    updateTinyStatistics();
+             }
+ 
+             protected override void Update()
+@@ -143,6 +151,7 @@ private void updateLayout()
+                 {
+                     if (tiny)
+                     {
++                        updateTinyStatistics();
+                         statisticsFlow.Hide();
+                         // Slow fade hides fill flow layout weirdness.
+                         tinyStatisticsGrid.FadeIn(200, Easing.InQuint);
+@@ -197,6 +206,22 @@ private void updateStatistics() => Scheduler.AddOnce(() =>
+ 
+             private void updateTinyStatistics()
+             {
++                if (!tinyStatisticsDirty)
++                    return;
++
++                tinyStatisticsDirty = false;
++
++                if (statistics.Count == 0)
++                {
++                    if (tinyStatisticsGrid.Content.Count > 0)
++                    {
++                        tinyStatisticsGrid.RowDimensions = Array.Empty<Dimension>();
++                        tinyStatisticsGrid.Content = Array.Empty<Drawable[]>();
++                    }
++
++                    return;
++                }
++
+                 tinyStatisticsGrid.RowDimensions = statistics.Select(_ => new Dimension(GridSizeMode.AutoSize)).ToArray();
+                 tinyStatisticsGrid.Content = statistics.Select(s => new[]
+                 {
+diff --git a/osu.Game/Screens/Select/CollectionDropdown.cs b/osu.Game/Screens/Select/CollectionDropdown.cs
+index 6372c31110..ca63b203a4 100644
+--- a/osu.Game/Screens/Select/CollectionDropdown.cs
++++ b/osu.Game/Screens/Select/CollectionDropdown.cs
+@@ -167,9 +167,18 @@ protected partial class ShearedCollectionDropdownMenu : ShearedDropdownMenu
+             public ShearedCollectionDropdownMenu()
+             {
+                 MaxHeight = 200;
++
++                StateChanged += state =>
++                {
++                    if (state == MenuState.Open)
++                    {
++                        foreach (var item in Children.OfType<DrawableCollectionMenuItem>())
++                            item.RefreshBeatmapState();
++                    }
++                };
+             }
+ 
+-            protected override DrawableDropdownMenuItem CreateDrawableDropdownMenuItem(MenuItem item) => new DrawableCollectionMenuItem(item)
++            protected override DrawableDropdownMenuItem CreateDrawableDropdownMenuItem(MenuItem item) => new DrawableCollectionMenuItem(item, () => State == MenuState.Open)
+             {
+                 BackgroundColourHover = HoverColour,
+                 BackgroundColourSelected = SelectionColour
+@@ -181,15 +190,18 @@ protected partial class DrawableCollectionMenuItem : ShearedDropdownMenu.Sheared
+             private IconButton addOrRemoveButton = null!;
+ 
+             private bool beatmapInCollection;
++            private bool beatmapStateDirty;
+ 
+             private readonly Live<BeatmapCollection>? collection;
++            private readonly Func<bool>? isMenuOpen;
+ 
+             [Resolved]
+             private IBindable<WorkingBeatmap> beatmap { get; set; } = null!;
+ 
+-            public DrawableCollectionMenuItem(MenuItem item)
++            public DrawableCollectionMenuItem(MenuItem item, Func<bool>? isMenuOpen = null)
+                 : base(item)
+             {
++                this.isMenuOpen = isMenuOpen;
+                 collection = ((DropdownMenuItem<CollectionFilterMenuItem>)item).Value.Collection;
+             }
+ 
+@@ -215,19 +227,31 @@ protected override void LoadComplete()
+                 {
+                     beatmap.BindValueChanged(_ =>
+                     {
+-                        beatmapInCollection = collection.PerformRead(c => c.BeatmapMD5Hashes.Contains(beatmap.Value.BeatmapInfo.MD5Hash));
+-
+-                        addOrRemoveButton.Enabled.Value = !beatmap.IsDefault;
+-                        addOrRemoveButton.Icon = beatmapInCollection ? FontAwesome.Solid.MinusSquare : FontAwesome.Solid.PlusSquare;
+-                        addOrRemoveButton.TooltipText = beatmapInCollection ? CollectionsStrings.RemoveSelectedBeatmap : CollectionsStrings.AddSelectedBeatmap;
++                        beatmapStateDirty = true;
+ 
+-                        updateButtonVisibility();
++                        if (isMenuOpen?.Invoke() != false)
++                            RefreshBeatmapState();
+                     }, true);
+                 }
+ 
+                 updateButtonVisibility();
+             }
+ 
++            public void RefreshBeatmapState()
++            {
++                if (collection == null || !IsLoaded || !beatmapStateDirty)
++                    return;
++
++                beatmapStateDirty = false;
++                beatmapInCollection = collection.PerformRead(c => c.BeatmapMD5Hashes.Contains(beatmap.Value.BeatmapInfo.MD5Hash));
++
++                addOrRemoveButton.Enabled.Value = !beatmap.IsDefault;
++                addOrRemoveButton.Icon = beatmapInCollection ? FontAwesome.Solid.MinusSquare : FontAwesome.Solid.PlusSquare;
++                addOrRemoveButton.TooltipText = beatmapInCollection ? CollectionsStrings.RemoveSelectedBeatmap : CollectionsStrings.AddSelectedBeatmap;
++
++                updateButtonVisibility();
++            }
++
+             protected override bool OnHover(HoverEvent e)
+             {
+                 updateButtonVisibility();
+diff --git a/osu.Game/Screens/Select/FooterButtonMods.cs b/osu.Game/Screens/Select/FooterButtonMods.cs
+index 95328ee848..3ba8869192 100644
+--- a/osu.Game/Screens/Select/FooterButtonMods.cs
++++ b/osu.Game/Screens/Select/FooterButtonMods.cs
+@@ -178,8 +178,16 @@ protected override void LoadComplete()
+             currentLanguage = game.CurrentLanguage.GetBoundCopy();
+             currentLanguage.BindValueChanged(_ => ScheduleAfterChildren(updateDisplay));
+ 
+-            Ruleset.BindValueChanged(_ => updateDisplay());
+-            beatmap.BindValueChanged(_ => updateDisplay());
++            Ruleset.BindValueChanged(_ =>
++            {
++                if (Mods.Value.Count > 0)
++                    updateDisplay();
++            });
++            beatmap.BindValueChanged(_ =>
++            {
++                if (Mods.Value.Count > 0)
++                    updateDisplay();
++            });
+             Mods.BindValueChanged(m =>
+             {
+                 modSettingChangeTracker?.Dispose();
+@@ -208,6 +216,9 @@ protected override bool OnMouseDown(MouseDownEvent e)
+             return base.OnMouseDown(e);
+         }
+ 
++        private RulesetInfo? cachedRulesetInfo;
++        private Ruleset? cachedRulesetInstance;
++
+         private const double duration = 240;
+         private const Easing easing = Easing.OutQuint;
+ 
+@@ -249,8 +260,20 @@ private void updateDisplay()
+                 modDisplay.FadeIn(duration, easing);
+             }
+ 
+-            var scoreMultiplierCalculator = Ruleset.Value?.CreateInstance().CreateScoreMultiplierCalculator(new ScoreMultiplierContext(beatmap.Value.BeatmapInfo.Difficulty));
+-            double multiplier = scoreMultiplierCalculator?.CalculateFor(Mods.Value) ?? 1;
++            double multiplier = 1;
++
++            if (Mods.Value.Count > 0 && Ruleset.Value != null)
++            {
++                if (cachedRulesetInfo == null || !cachedRulesetInfo.Equals(Ruleset.Value))
++                {
++                    cachedRulesetInfo = Ruleset.Value;
++                    cachedRulesetInstance = Ruleset.Value.CreateInstance();
++                }
++
++                var scoreMultiplierCalculator = cachedRulesetInstance!.CreateScoreMultiplierCalculator(new ScoreMultiplierContext(beatmap.Value.BeatmapInfo.Difficulty));
++                multiplier = scoreMultiplierCalculator.CalculateFor(Mods.Value);
++            }
++
+             multiplierText.Text = ModUtils.FormatScoreMultiplier(multiplier);
+ 
+             if (multiplier > 1)
+diff --git a/osu.Game/Screens/Select/FooterButtonOptions.cs b/osu.Game/Screens/Select/FooterButtonOptions.cs
+index c49b57bc43..72beb36ea8 100644
+--- a/osu.Game/Screens/Select/FooterButtonOptions.cs
++++ b/osu.Game/Screens/Select/FooterButtonOptions.cs
+@@ -31,8 +31,6 @@ public partial class FooterButtonOptions : ScreenFooterButton, IHasPopover
+         [Resolved]
+         private RealmAccess realm { get; set; } = null!;
+ 
+-        private Live<BeatmapInfo> beatmap = null!;
+-
+         [BackgroundDependencyLoader]
+         private void load(OsuColour colour)
+         {
+@@ -60,14 +58,23 @@ private void beatmapChanged()
+         {
+             this.HidePopover();
+             Enabled.Value = !workingBeatmap.IsDefault;
+-            if (!workingBeatmap.IsDefault)
+-                beatmap = realm.Run(r => r.Find<BeatmapInfo>(workingBeatmap.Value.BeatmapInfo.ID)!.ToLive(realm));
+         }
+ 
+-        public Framework.Graphics.UserInterface.Popover GetPopover() => new Popover(this, beatmap.Value.Detach())
++        public Framework.Graphics.UserInterface.Popover? GetPopover()
+         {
+-            ColourProvider = colourProvider,
+-            SongSelect = songSelect
+-        };
++            if (workingBeatmap.IsDefault)
++                return null;
++
++            BeatmapInfo? beatmap = realm.Run(r => r.Find<BeatmapInfo>(workingBeatmap.Value.BeatmapInfo.ID)?.Detach());
++
++            if (beatmap == null)
++                return null;
++
++            return new Popover(this, beatmap)
++            {
++                ColourProvider = colourProvider,
++                SongSelect = songSelect
++            };
++        }
+     }
+ }
+diff --git a/osu.Game/Screens/Select/Panel.cs b/osu.Game/Screens/Select/Panel.cs
+index b69fc51e30..0fe26e81ab 100644
+--- a/osu.Game/Screens/Select/Panel.cs
++++ b/osu.Game/Screens/Select/Panel.cs
+@@ -14,6 +14,7 @@
+ using osu.Framework.Graphics.Shapes;
+ using osu.Framework.Graphics.UserInterface;
+ using osu.Framework.Input.Events;
++using osu.Framework.Utils;
+ using osu.Game.Beatmaps.ControlPoints;
+ using osu.Game.Graphics;
+ using osu.Game.Graphics.Carousel;
+@@ -41,6 +42,16 @@ public abstract partial class Panel : PoolableDrawable, ICarouselPanel, IHasCont
+         private Drawable activationFlash = null!;
+         private Drawable hoverLayer = null!;
+ 
++        private bool entryFadeActive;
++        private double entryFadeStartTime;
++        private float entryFadeStartAlpha;
++
++        private bool hoverFadeActive;
++        private double hoverFadeStartTime;
++        private double hoverFadeDuration;
++        private float hoverFadeStartAlpha;
++        private float hoverFadeTargetAlpha;
++
+         private Drawable keyboardSelectionLayer = null!;
+ 
+         private PulsatingBox selectionLayer = null!;
+@@ -290,19 +301,36 @@ protected override void PrepareForUse()
+             // This assumes a minimum depth of -2 (groups).
+             selectionLayer.DepthLayer = -Item!.DepthLayer;
+ 
+-            updateAccentColour();
++            updateAccentColour(updateState: false);
+ 
+             updateXOffset(animated: false);
+             updateSelectedState(animated: false);
+ 
+-            this.FadeIn(DURATION, Easing.OutQuint);
++            if (carousel?.IsAbsoluteScrolling == true)
++            {
++                ClearTransforms(targetMember: nameof(Alpha));
++                entryFadeActive = false;
++                Alpha = 1;
++            }
++            else
++            {
++                ClearTransforms(targetMember: nameof(Alpha));
++                entryFadeStartTime = Time.Current;
++                entryFadeStartAlpha = Alpha;
++                entryFadeActive = entryFadeStartAlpha != 1f;
++            }
+         }
+ 
+         protected override void FreeAfterUse()
+         {
+             base.FreeAfterUse();
+ 
+-            Hide();
++            ClearTransforms(targetMember: nameof(Alpha));
++            entryFadeActive = false;
++            Alpha = 0;
++
++            hoverFadeActive = false;
++            hoverLayer.Alpha = 0;
+ 
+             // Important to set this to null to handle reuse scenarios correctly, see `Item` implementation.
+             item = null;
+@@ -319,13 +347,14 @@ protected override bool OnClick(ClickEvent e)
+             return true;
+         }
+ 
+-        private void updateAccentColour()
++        private void updateAccentColour(bool updateState = true)
+         {
+             var backgroundColour = accentColour ?? Color4.White;
+ 
+             selectionLayer.Colour = ColourInfo.GradientHorizontal(backgroundColour.Opacity(0), backgroundColour.Opacity(0.5f));
+ 
+-            updateSelectedState(animated: false);
++            if (updateState)
++                updateSelectedState(animated: false);
+         }
+ 
+         private void updateSelectedState(bool animated = true)
+@@ -333,33 +362,42 @@ private void updateSelectedState(bool animated = true)
+             bool selectedOrExpanded = Expanded.Value || Selected.Value;
+ 
+             var edgeEffectColour = accentColour ?? Color4Extensions.FromHex(@"4EBFFF");
++            var targetEdgeEffectColour = selectedOrExpanded ? edgeEffectColour.Opacity(0.8f) : Color4.Black.Opacity(0.2f);
+ 
+-            if (selectedOrExpanded)
+-            {
+-                TopLevelContent.EdgeEffect = new EdgeEffectParameters
++            var edgeEffect = selectedOrExpanded
++                ? new EdgeEffectParameters
+                 {
+                     Type = EdgeEffectType.Shadow,
+                     Radius = 2f,
+                     Hollow = true,
+-                };
+-            }
+-            else
+-            {
+-                TopLevelContent.EdgeEffect = new EdgeEffectParameters
++                }
++                : new EdgeEffectParameters
+                 {
+                     Type = EdgeEffectType.Shadow,
+                     Radius = 4f,
+                     Hollow = true,
+                     Offset = new Vector2(0f, 1f),
+                 };
+-            }
+ 
+-            TopLevelContent.FadeEdgeEffectTo(selectedOrExpanded ? edgeEffectColour.Opacity(0.8f) : Color4.Black.Opacity(0.2f), animated ? DURATION : 0, Easing.OutQuint);
++            if (animated)
++            {
++                TopLevelContent.EdgeEffect = edgeEffect;
++                TopLevelContent.FadeEdgeEffectTo(targetEdgeEffectColour, DURATION, Easing.OutQuint);
+ 
+-            if (selectedOrExpanded)
+-                selectionLayer.FadeIn(100, Easing.OutQuint);
++                if (selectedOrExpanded)
++                    selectionLayer.FadeIn(100, Easing.OutQuint);
++                else
++                    selectionLayer.FadeOut(200, Easing.OutQuint);
++            }
+             else
+-                selectionLayer.FadeOut(200, Easing.OutQuint);
++            {
++                edgeEffect.Colour = targetEdgeEffectColour;
++                TopLevelContent.ClearTransforms(targetMember: nameof(TopLevelContent.EdgeEffect));
++                TopLevelContent.EdgeEffect = edgeEffect;
++
++                selectionLayer.ClearTransforms(targetMember: nameof(Alpha));
++                selectionLayer.Alpha = selectedOrExpanded ? 1 : 0;
++            }
+         }
+ 
+         private void updateXOffset(bool animated = true)
+@@ -377,25 +415,75 @@ private void updateXOffset(bool animated = true)
+             if (!KeyboardSelected.Value)
+                 x += active_x_offset;
+ 
+-            TopLevelContent.MoveToX(x, animated ? DURATION : 0, Easing.OutQuint);
++            if (animated)
++                TopLevelContent.MoveToX(x, DURATION, Easing.OutQuint);
++            else
++            {
++                TopLevelContent.ClearTransforms(targetMember: nameof(X));
++                TopLevelContent.X = x;
++            }
+         }
+ 
+         protected override bool OnHover(HoverEvent e)
+         {
+-            hoverLayer.FadeIn(100, Easing.OutQuint);
++            startHoverFade(1f, 100);
+             return true;
+         }
+ 
+         protected override void OnHoverLost(HoverLostEvent e)
+         {
+-            hoverLayer.FadeOut(1000, Easing.OutQuint);
++            startHoverFade(0f, 1000);
+             base.OnHoverLost(e);
+         }
+ 
++        private void startHoverFade(float targetAlpha, double duration)
++        {
++            hoverFadeStartTime = Time.Current;
++            hoverFadeDuration = duration;
++            hoverFadeStartAlpha = hoverLayer.Alpha;
++            hoverFadeTargetAlpha = targetAlpha;
++            hoverFadeActive = hoverFadeStartAlpha != targetAlpha;
++        }
++
++        public override bool IsPresent => base.IsPresent || entryFadeActive;
++
+         protected override void Update()
+         {
+             base.Update();
+-            contentPaddingContainer.Padding = contentPaddingContainer.Padding with { Left = iconContainer.DrawWidth };
++
++            if (entryFadeActive)
++            {
++                double elapsed = Time.Current - entryFadeStartTime;
++                if (elapsed >= DURATION)
++                {
++                    Alpha = 1f;
++                    entryFadeActive = false;
++                }
++                else if (elapsed > 0)
++                {
++                    float progress = (float)Interpolation.ApplyEasing(Easing.OutQuint, elapsed / DURATION);
++                    Alpha = entryFadeStartAlpha + (1f - entryFadeStartAlpha) * progress;
++                }
++            }
++
++            if (hoverFadeActive)
++            {
++                double elapsed = Time.Current - hoverFadeStartTime;
++                if (elapsed >= hoverFadeDuration)
++                {
++                    hoverLayer.Alpha = hoverFadeTargetAlpha;
++                    hoverFadeActive = false;
++                }
++                else if (elapsed > 0)
++                {
++                    float progress = (float)Interpolation.ApplyEasing(Easing.OutQuint, elapsed / hoverFadeDuration);
++                    hoverLayer.Alpha = hoverFadeStartAlpha + (hoverFadeTargetAlpha - hoverFadeStartAlpha) * progress;
++                }
++            }
++
++            float left = iconContainer.DrawWidth;
++            if (contentPaddingContainer.Padding.Left != left)
++                contentPaddingContainer.Padding = contentPaddingContainer.Padding with { Left = left };
+         }
+ 
+         public abstract MenuItem[]? ContextMenuItems { get; }
+@@ -423,10 +511,25 @@ public CarouselItem? Item
+                     PrepareForUse();
+                 }
+                 else
++                {
+                     item = value;
++
++                    if (value == null)
++                    {
++                        entryFadeActive = false;
++                        OnItemCleared();
++                    }
++                }
+             }
+         }
+ 
++        /// <summary>
++        /// Invoked when <see cref="Item"/> is cleared before <see cref="FreeAfterUse"/> (for example, when a panel begins expiring).
++        /// </summary>
++        protected virtual void OnItemCleared()
++        {
++        }
++
+         public BindableBool Selected { get; } = new BindableBool();
+         public BindableBool Expanded { get; } = new BindableBool();
+         public BindableBool KeyboardSelected { get; } = new BindableBool();
+diff --git a/osu.Game/Screens/Select/PanelBeatmapSet.SpreadDisplay.cs b/osu.Game/Screens/Select/PanelBeatmapSet.SpreadDisplay.cs
+index 338b4036bd..9a5af37eab 100644
+--- a/osu.Game/Screens/Select/PanelBeatmapSet.SpreadDisplay.cs
++++ b/osu.Game/Screens/Select/PanelBeatmapSet.SpreadDisplay.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using System.Linq;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.LocalisationExtensions;
+@@ -54,11 +53,22 @@ public partial class SpreadDisplay : OsuAnimatedButton
+             private FillFlowContainer flow = null!;
+             private SpriteIcon icon = null!;
+ 
++            private readonly List<BeatmapInfo> matchingBeatmaps = new List<BeatmapInfo>();
++            private readonly Dictionary<int, Drawable> rulesetIconCache = new Dictionary<int, Drawable>();
++            private readonly List<FastCircle> circlePool = new List<FastCircle>();
++            private readonly List<OsuSpriteText> overflowTextPool = new List<OsuSpriteText>();
++
+             public SpreadDisplay()
+             {
+                 AutoSizeAxes = Axes.X;
+                 Height = 14;
+                 Content.CornerRadius = 5;
++
++                Action = () =>
++                {
++                    if (BeatmapSet.Value != null && flow.Count > 0)
++                        songSelect?.ScopeToBeatmapSet(BeatmapSet.Value);
++                };
+             }
+ 
+             [BackgroundDependencyLoader]
+@@ -103,9 +113,9 @@ protected override void LoadComplete()
+             {
+                 base.LoadComplete();
+ 
+-                BeatmapSet.BindValueChanged(_ => updateBeatmapSet());
+-                VisibleBeatmaps.BindValueChanged(_ => updateBeatmapSet());
+-                showConvertedBeatmaps.BindValueChanged(_ => updateBeatmapSet(), true);
++                BeatmapSet.BindValueChanged(e => updateBeatmapSet(animated: e.OldValue != null));
++                VisibleBeatmaps.BindValueChanged(_ => updateBeatmapSet(animated: true));
++                showConvertedBeatmaps.BindValueChanged(_ => updateBeatmapSet(animated: true), true);
+                 Expanded.BindValueChanged(_ => updateEnabled());
+                 scopedBeatmapSet.BindValueChanged(_ => updateEnabled(), true);
+                 scopedBeatmapSet.BindDisabledChanged(_ => updateEnabled(), true);
+@@ -113,61 +123,89 @@ protected override void LoadComplete()
+                 FinishTransforms(true);
+             }
+ 
+-            private void updateBeatmapSet()
++            private void updateBeatmapSet(bool animated)
+             {
+                 if (BeatmapSet.Value == null)
+                 {
+-                    this.FadeOut(transition_duration, Easing.OutQuint);
++                    ClearTransforms(targetMember: nameof(Alpha));
++                    Alpha = 0;
+                     return;
+                 }
+ 
+-                flow.Clear();
++                flow.Clear(false);
+ 
+                 const int max_difficulties_before_collapsing = 12;
+ 
+-                var beatmaps = BeatmapSet.Value.Beatmaps
+-                                         .Where(b => b.AllowGameplayWithRuleset(ruleset.Value, showConvertedBeatmaps.Value))
+-                                         .ToList();
+-                this.FadeTo(beatmaps.Count > 0 ? 1 : 0, transition_duration, Easing.OutQuint);
++                matchingBeatmaps.Clear();
++                var allBeatmaps = BeatmapSet.Value.Beatmaps;
++                var currentRuleset = ruleset.Value;
++                bool showConverted = showConvertedBeatmaps.Value;
++
++                for (int i = 0; i < allBeatmaps.Count; i++)
++                {
++                    var beatmap = allBeatmaps[i];
++                    if (beatmap.AllowGameplayWithRuleset(currentRuleset, showConverted))
++                        matchingBeatmaps.Add(beatmap);
++                }
+ 
+-                if (beatmaps.Count == 0)
++                float targetAlpha = matchingBeatmaps.Count > 0 ? 1 : 0;
++
++                if (animated)
++                {
++                    if (Alpha != targetAlpha)
++                        this.FadeTo(targetAlpha, transition_duration, Easing.OutQuint);
++                }
++                else
++                {
++                    ClearTransforms(targetMember: nameof(Alpha));
++                    Alpha = targetAlpha;
++                }
++
++                if (matchingBeatmaps.Count == 0)
+                     return;
+ 
+-                bool showVisible = VisibleBeatmaps.Value == null || VisibleBeatmaps.Value?.Count <= max_difficulties_before_collapsing;
+-                bool showHidden = beatmaps.Count <= max_difficulties_before_collapsing;
++                var visibleBeatmaps = VisibleBeatmaps.Value;
++                bool showVisible = (visibleBeatmaps?.Count ?? matchingBeatmaps.Count) <= max_difficulties_before_collapsing;
++                bool showHidden = matchingBeatmaps.Count <= max_difficulties_before_collapsing;
++
++                matchingBeatmaps.Sort(static (a, b) =>
++                {
++                    int rulesetComparison = a.Ruleset.OnlineID.CompareTo(b.Ruleset.OnlineID);
++                    return rulesetComparison != 0 ? rulesetComparison : a.StarRating.CompareTo(b.StarRating);
++                });
+ 
+-                var beatmapsByRuleset = beatmaps.GroupBy(beatmap => beatmap.Ruleset.OnlineID).OrderBy(group => group.Key);
++                int circleIndex = 0;
++                int textIndex = 0;
++                int groupStart = 0;
+ 
+-                foreach (var rulesetGrouping in beatmapsByRuleset)
++                while (groupStart < matchingBeatmaps.Count)
+                 {
+-                    int rulesetId = rulesetGrouping.Key;
+-                    var rulesetIcon = rulesets.GetRuleset(rulesetId)?.CreateInstance().CreateIcon() ?? new SpriteIcon { Icon = FontAwesome.Regular.QuestionCircle };
+-                    flow.Add(rulesetIcon.With(i =>
+-                    {
+-                        i.Size = new Vector2(14);
+-                        i.Anchor = i.Origin = Anchor.CentreLeft;
+-                        i.Margin = new MarginPadding { Left = flow.Count > 0 ? 9 : 0 };
+-                    }));
++                    int rulesetId = matchingBeatmaps[groupStart].Ruleset.OnlineID;
++                    int groupEnd = groupStart + 1;
++
++                    while (groupEnd < matchingBeatmaps.Count && matchingBeatmaps[groupEnd].Ruleset.OnlineID == rulesetId)
++                        groupEnd++;
++
++                    var rulesetIcon = getRulesetIcon(rulesetId);
++                    rulesetIcon.Margin = new MarginPadding { Left = flow.Count > 0 ? 9 : 0 };
++                    flow.Add(rulesetIcon);
+ 
+                     int overflowVisible = 0;
+                     int overflowHidden = 0;
+                     bool? lastBeatmapVisible = null;
+ 
+-                    foreach (var beatmap in rulesetGrouping.OrderBy(beatmap => beatmap.StarRating))
++                    for (int i = groupStart; i < groupEnd; i++)
+                     {
+-                        bool visible = VisibleBeatmaps.Value?.Contains(beatmap) != false;
++                        var beatmap = matchingBeatmaps[i];
++                        bool visible = visibleBeatmaps?.Contains(beatmap) != false;
+ 
+                         if ((visible && showVisible) || (!visible && showHidden))
+                         {
+-                            var circle = new Circle
+-                            {
+-                                Size = visible ? new Vector2(7, 12) : new Vector2(5, 10),
+-                                Alpha = visible ? 1 : 0.5f,
+-                                Anchor = Anchor.CentreLeft,
+-                                Origin = Anchor.CentreLeft,
+-                                Colour = colours.ForStarDifficulty(beatmap.StarRating),
+-                                Margin = new MarginPadding { Left = lastBeatmapVisible != null && lastBeatmapVisible != visible ? 1 : 0 }
+-                            };
++                            var circle = rentCircle(ref circleIndex);
++                            circle.Size = visible ? new Vector2(7, 12) : new Vector2(5, 10);
++                            circle.Alpha = visible ? 1 : 0.5f;
++                            circle.Colour = colours.ForStarDifficulty(beatmap.StarRating);
++                            circle.Margin = new MarginPadding { Left = lastBeatmapVisible != null && lastBeatmapVisible != visible ? 1 : 0 };
+                             flow.Add(circle);
+ 
+                             lastBeatmapVisible = visible;
+@@ -183,32 +221,99 @@ private void updateBeatmapSet()
+ 
+                     if (overflowVisible > 0)
+                     {
+-                        flow.Add(new OsuSpriteText
+-                        {
+-                            Anchor = Anchor.CentreLeft,
+-                            Origin = Anchor.CentreLeft,
+-                            Font = OsuFont.Style.Caption2,
+-                            Text = overflowVisible.ToLocalisableString(),
+-                        });
++                        var text = rentOverflowText(ref textIndex);
++                        text.Text = overflowVisible.ToLocalisableString();
++                        text.Alpha = 1;
++                        flow.Add(text);
+                     }
+ 
+                     if (overflowHidden > 0)
+                     {
+-                        flow.Add(new OsuSpriteText
+-                        {
+-                            Anchor = Anchor.CentreLeft,
+-                            Origin = Anchor.CentreLeft,
+-                            Font = OsuFont.Style.Caption2,
+-                            Text = LocalisableString.Interpolate($@"+{overflowHidden}"),
+-                            Alpha = 0.7f,
+-                        });
++                        var text = rentOverflowText(ref textIndex);
++                        text.Text = LocalisableString.Interpolate($@"+{overflowHidden}");
++                        text.Alpha = 0.7f;
++                        flow.Add(text);
+                     }
++
++                    groupStart = groupEnd;
+                 }
+ 
+-                Action = () => songSelect?.ScopeToBeatmapSet(BeatmapSet.Value);
+                 updateEnabled();
+             }
+ 
++            private Drawable getRulesetIcon(int rulesetId)
++            {
++                if (!rulesetIconCache.TryGetValue(rulesetId, out var rulesetIcon))
++                {
++                    rulesetIcon = rulesets.GetRuleset(rulesetId)?.CreateInstance().CreateIcon() ?? new SpriteIcon { Icon = FontAwesome.Regular.QuestionCircle };
++                    rulesetIcon.Size = new Vector2(14);
++                    rulesetIcon.Anchor = rulesetIcon.Origin = Anchor.CentreLeft;
++                    rulesetIconCache[rulesetId] = rulesetIcon;
++                }
++
++                return rulesetIcon;
++            }
++
++            private FastCircle rentCircle(ref int circleIndex)
++            {
++                if (circleIndex < circlePool.Count)
++                    return circlePool[circleIndex++];
++
++                var circle = new FastCircle
++                {
++                    Anchor = Anchor.CentreLeft,
++                    Origin = Anchor.CentreLeft,
++                };
++                circlePool.Add(circle);
++                circleIndex++;
++                return circle;
++            }
++
++            private OsuSpriteText rentOverflowText(ref int textIndex)
++            {
++                if (textIndex < overflowTextPool.Count)
++                    return overflowTextPool[textIndex++];
++
++                var text = new OsuSpriteText
++                {
++                    Anchor = Anchor.CentreLeft,
++                    Origin = Anchor.CentreLeft,
++                    Font = OsuFont.Style.Caption2,
++                };
++                overflowTextPool.Add(text);
++                textIndex++;
++                return text;
++            }
++
++            protected override void Dispose(bool isDisposing)
++            {
++                base.Dispose(isDisposing);
++
++                foreach (var cachedIcon in rulesetIconCache.Values)
++                {
++                    if (cachedIcon.Parent == null)
++                        cachedIcon.Dispose();
++                }
++
++                rulesetIconCache.Clear();
++
++                for (int i = 0; i < circlePool.Count; i++)
++                {
++                    if (circlePool[i].Parent == null)
++                        circlePool[i].Dispose();
++                }
++
++                circlePool.Clear();
++
++                for (int i = 0; i < overflowTextPool.Count; i++)
++                {
++                    if (overflowTextPool[i].Parent == null)
++                        overflowTextPool[i].Dispose();
++                }
++
++                overflowTextPool.Clear();
++            }
++
+             private void updateEnabled()
+             {
+                 Enabled.Value = Expanded.Value && !scopedBeatmapSet.Disabled && scopedBeatmapSet.Value == null;
+diff --git a/osu.Game/Screens/Select/PanelBeatmapSet.cs b/osu.Game/Screens/Select/PanelBeatmapSet.cs
+index 87a85cf85d..b4a073a9cd 100644
+--- a/osu.Game/Screens/Select/PanelBeatmapSet.cs
++++ b/osu.Game/Screens/Select/PanelBeatmapSet.cs
+@@ -15,7 +15,6 @@
+ using osu.Framework.Graphics.Sprites;
+ using osu.Framework.Graphics.UserInterface;
+ using osu.Framework.Localisation;
+-using osu.Framework.Threading;
+ using osu.Game.Beatmaps;
+ using osu.Game.Beatmaps.Drawables;
+ using osu.Game.Collections;
+@@ -42,7 +41,8 @@ public partial class PanelBeatmapSet : Panel
+ 
+         private Box chevronBackground = null!;
+         private PanelSetBackground setBackground = null!;
+-        private ScheduledDelegate? scheduledBackgroundRetrieval;
++        private BeatmapSetInfo? pendingBackgroundBeatmapSet;
++        private double pendingBackgroundTime;
+ 
+         private OsuSpriteText titleText = null!;
+         private OsuSpriteText artistText = null!;
+@@ -199,21 +199,62 @@ protected override void PrepareForUse()
+             var beatmapSet = groupedBeatmapSet.BeatmapSet;
+ 
+             // Choice of background image matches BSS implementation (always uses the lowest `beatmap_id` from the set).
+-            scheduledBackgroundRetrieval = Scheduler.AddDelayed(s => setBackground.Beatmap = beatmaps.GetWorkingBeatmap(s.Beatmaps.MinBy(b => b.OnlineID)), beatmapSet, 50);
++            pendingBackgroundBeatmapSet = beatmapSet;
++            pendingBackgroundTime = Time.Current + 50;
+ 
+-            titleText.Text = new RomanisableString(beatmapSet.Metadata.TitleUnicode, beatmapSet.Metadata.Title);
+-            artistText.Text = new RomanisableString(beatmapSet.Metadata.ArtistUnicode, beatmapSet.Metadata.Artist);
++            titleText.Text = createRomanisableText(beatmapSet.Metadata.TitleUnicode, beatmapSet.Metadata.Title);
++            artistText.Text = createRomanisableText(beatmapSet.Metadata.ArtistUnicode, beatmapSet.Metadata.Artist);
+             updateButton.BeatmapSet = beatmapSet;
+             statusPill.Status = beatmapSet.Status;
+             spreadDisplay.BeatmapSet.Value = beatmapSet;
+         }
+ 
++        protected override void Update()
++        {
++            base.Update();
++
++            if (pendingBackgroundBeatmapSet != null && Time.Current >= pendingBackgroundTime)
++            {
++                setBackground.Beatmap = beatmaps.GetWorkingBeatmap(getLowestOnlineIdBeatmap(pendingBackgroundBeatmapSet));
++                pendingBackgroundBeatmapSet = null;
++            }
++        }
++
++        private static LocalisableString createRomanisableText(string? unicode, string? romanised)
++            => string.IsNullOrEmpty(unicode) || string.Equals(unicode, romanised, StringComparison.Ordinal)
++                ? (romanised ?? string.Empty)
++                : new RomanisableString(unicode, romanised);
++
++        private static BeatmapInfo? getLowestOnlineIdBeatmap(BeatmapSetInfo beatmapSet)
++        {
++            var setBeatmaps = beatmapSet.Beatmaps;
++            if (setBeatmaps.Count == 0)
++                return null;
++
++            BeatmapInfo lowest = setBeatmaps[0];
++
++            for (int i = 1; i < setBeatmaps.Count; i++)
++            {
++                if (setBeatmaps[i].OnlineID < lowest.OnlineID)
++                    lowest = setBeatmaps[i];
++            }
++
++            return lowest;
++        }
++
++        protected override void OnItemCleared()
++        {
++            base.OnItemCleared();
++
++            pendingBackgroundBeatmapSet = null;
++            setBackground.CancelPendingLoad();
++        }
++
+         protected override void FreeAfterUse()
+         {
+             base.FreeAfterUse();
+ 
+-            scheduledBackgroundRetrieval?.Cancel();
+-            scheduledBackgroundRetrieval = null;
++            pendingBackgroundBeatmapSet = null;
+             setBackground.Beatmap = null;
+             updateButton.BeatmapSet = null;
+             spreadDisplay.BeatmapSet.Value = null;
+diff --git a/osu.Game/Screens/Select/PanelBeatmapStandalone.SpreadDisplay.cs b/osu.Game/Screens/Select/PanelBeatmapStandalone.SpreadDisplay.cs
+index 1d538ccacc..aba9ff173b 100644
+--- a/osu.Game/Screens/Select/PanelBeatmapStandalone.SpreadDisplay.cs
++++ b/osu.Game/Screens/Select/PanelBeatmapStandalone.SpreadDisplay.cs
+@@ -2,7 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Linq;
++using System.Collections.Generic;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+@@ -51,6 +51,9 @@ public partial class SpreadDisplay : OsuAnimatedButton
+             private OsuSpriteText countText = null!;
+             private SpriteIcon icon = null!;
+ 
++            private readonly List<double> otherStarDifficulties = new List<double>();
++            private readonly List<FastCircle> circlePool = new List<FastCircle>();
++
+             public SpreadDisplay()
+             {
+                 AutoSizeAxes = Axes.X;
+@@ -155,15 +158,24 @@ private void updateBeatmap()
+                     return;
+                 }
+ 
+-                preceding.Clear();
+-                succeeding.Clear();
++                preceding.Clear(false);
++                succeeding.Clear(false);
++
++                otherStarDifficulties.Clear();
++                var currentBeatmap = Beatmap.Value;
++                var allBeatmaps = currentBeatmap.BeatmapSet!.Beatmaps;
++                var currentRuleset = ruleset.Value;
++                bool showConverted = showConvertedBeatmaps.Value;
++
++                for (int i = 0; i < allBeatmaps.Count; i++)
++                {
++                    var b = allBeatmaps[i];
++                    if (!b.Equals(currentBeatmap) && b.AllowGameplayWithRuleset(currentRuleset, showConverted))
++                        otherStarDifficulties.Add(b.StarRating);
++                }
++
++                otherStarDifficulties.Sort();
+ 
+-                var otherStarDifficulties = Beatmap.Value.BeatmapSet!.Beatmaps
+-                                                   .Except([Beatmap.Value])
+-                                                   .Where(b => b.AllowGameplayWithRuleset(ruleset.Value, showConvertedBeatmaps.Value))
+-                                                   .OrderBy(b => b.StarRating)
+-                                                   .Select(b => b.StarRating)
+-                                                   .ToList();
+                 this.FadeTo(otherStarDifficulties.Count > 0 ? 1 : 0, transition_duration, Easing.OutQuint);
+ 
+                 if (otherStarDifficulties.Count == 0)
+@@ -189,18 +201,33 @@ private void updateBeatmap()
+                     endIndex = Math.Clamp(startIndex + max_difficulties_total, 0, otherStarDifficulties.Count - 1);
+                 }
+ 
++                int circleIndex = 0;
++
+                 for (int i = startIndex; i <= endIndex; i++)
+                 {
+                     double otherStarDifficulty = otherStarDifficulties[i];
+                     var target = otherStarDifficulty < StarDifficulty.Value.Stars ? preceding : succeeding;
+ 
+-                    var circle = new Circle
++                    FastCircle circle;
++
++                    if (circleIndex < circlePool.Count)
+                     {
+-                        Size = new Vector2(5, 10),
+-                        Anchor = Anchor.CentreLeft,
+-                        Origin = Anchor.CentreLeft,
+-                        Colour = colours.ForStarDifficulty(otherStarDifficulty)
+-                    };
++                        circle = circlePool[circleIndex++];
++                    }
++                    else
++                    {
++                        circle = new FastCircle
++                        {
++                            Size = new Vector2(5, 10),
++                            Anchor = Anchor.CentreLeft,
++                            Origin = Anchor.CentreLeft,
++                        };
++                        circlePool.Add(circle);
++                        circleIndex++;
++                    }
++
++                    circle.Alpha = 1;
++                    circle.Colour = colours.ForStarDifficulty(otherStarDifficulty);
+                     target.Add(circle);
+                     target.SetLayoutPosition(circle, (float)otherStarDifficulty);
+                 }
+@@ -228,6 +255,19 @@ private void updateBeatmap()
+                 }
+             }
+ 
++            protected override void Dispose(bool isDisposing)
++            {
++                base.Dispose(isDisposing);
++
++                for (int i = 0; i < circlePool.Count; i++)
++                {
++                    if (circlePool[i].Parent == null)
++                        circlePool[i].Dispose();
++                }
++
++                circlePool.Clear();
++            }
++
+             protected override bool OnMouseDown(MouseDownEvent e)
+             {
+                 if (!Enabled.Value)
+diff --git a/osu.Game/Screens/Select/PanelBeatmapStandalone.cs b/osu.Game/Screens/Select/PanelBeatmapStandalone.cs
+index 267ffee3e3..b1ede2b88f 100644
+--- a/osu.Game/Screens/Select/PanelBeatmapStandalone.cs
++++ b/osu.Game/Screens/Select/PanelBeatmapStandalone.cs
+@@ -224,6 +224,7 @@ protected override void PrepareForUse()
+ 
+             var beatmapSet = beatmap.BeatmapSet!;
+ 
++            scheduledBackgroundRetrieval?.Cancel();
+             scheduledBackgroundRetrieval = Scheduler.AddDelayed(b => beatmapBackground.Beatmap = beatmaps.GetWorkingBeatmap(b), beatmap, 50);
+ 
+             titleText.Text = new RomanisableString(beatmapSet.Metadata.TitleUnicode, beatmapSet.Metadata.Title);
+@@ -243,6 +244,17 @@ protected override void PrepareForUse()
+             updateKeyCount();
+         }
+ 
++        protected override void OnItemCleared()
++        {
++            base.OnItemCleared();
++
++            scheduledBackgroundRetrieval?.Cancel();
++            scheduledBackgroundRetrieval = null;
++            beatmapBackground.CancelPendingLoad();
++            starDifficultyCancellationSource?.Cancel();
++            starDifficultyCancellationSource = null;
++        }
++
+         protected override void FreeAfterUse()
+         {
+             base.FreeAfterUse();
+diff --git a/osu.Game/Screens/Select/PanelSetBackground.cs b/osu.Game/Screens/Select/PanelSetBackground.cs
+index b6c4be7fd6..43353188bd 100644
+--- a/osu.Game/Screens/Select/PanelSetBackground.cs
++++ b/osu.Game/Screens/Select/PanelSetBackground.cs
+@@ -30,6 +30,8 @@ public partial class PanelSetBackground : Container
+ 
+         private CancellationTokenSource? loadCancellation;
+ 
++        private bool pendingLoadCancelled;
++
+         private double timeSinceUnpool;
+ 
+         public WorkingBeatmap? Beatmap
+@@ -37,6 +39,8 @@ public WorkingBeatmap? Beatmap
+             get => working;
+             set
+             {
++                pendingLoadCancelled = false;
++
+                 if (working == null && value == null)
+                     return;
+ 
+@@ -131,10 +135,21 @@ private void load(OverlayColourProvider colourProvider)
+             };
+         }
+ 
++        public void CancelPendingLoad()
++        {
++            pendingLoadCancelled = true;
++
++            if (sprite == null)
++            {
++                loadCancellation?.Cancel();
++                loadCancellation = null;
++            }
++        }
++
+         private void loadContentIfRequired()
+         {
+             // A load is already in progress if the cancellation token is non-null.
+-            if (loadCancellation != null || working == null)
++            if (pendingLoadCancelled || loadCancellation != null || working == null)
+                 return;
+ 
+             if (beatmapCarousel != null)
+diff --git a/osu.Game/Screens/Select/PanelUpdateBeatmapButton.cs b/osu.Game/Screens/Select/PanelUpdateBeatmapButton.cs
+index 9e7263b7b3..47189ab831 100644
+--- a/osu.Game/Screens/Select/PanelUpdateBeatmapButton.cs
++++ b/osu.Game/Screens/Select/PanelUpdateBeatmapButton.cs
+@@ -123,8 +123,13 @@ protected override void LoadComplete()
+ 
+         private void beatmapChanged()
+         {
+-            Alpha = beatmapSet?.AllBeatmapsUpToDate == false ? 1 : 0;
+-            icon.Spin(4000, RotationDirection.Clockwise);
++            bool show = beatmapSet?.AllBeatmapsUpToDate == false;
++            Alpha = show ? 1 : 0;
++
++            if (show)
++                icon.Spin(4000, RotationDirection.Clockwise);
++            else
++                icon.ClearTransforms();
+         }
+ 
+         protected override bool OnHover(HoverEvent e)
+diff --git a/osu.Game/Screens/Select/SongSelect.cs b/osu.Game/Screens/Select/SongSelect.cs
+index 7979ad8314..225891a037 100644
+--- a/osu.Game/Screens/Select/SongSelect.cs
++++ b/osu.Game/Screens/Select/SongSelect.cs
+@@ -414,6 +414,8 @@ protected override void LoadComplete()
+             });
+         }
+ 
++        private float? lastWidescreenBonusWidth;
++
+         protected override void Update()
+         {
+             base.Update();
+@@ -421,14 +423,19 @@ protected override void Update()
+             detailsArea.Height = wedgesContainer.ChildSize.Y - titleWedge.LayoutSize.Y - 4;
+ 
+             // constant adjustment here is manually fine tuned based on requirements.
+-            float widescreenBonusWidth = Math.Max(0, DrawWidth / DrawHeight - 2.14f);
++            float widescreenBonusWidth = DrawHeight > 0 ? Math.Max(0, DrawWidth / DrawHeight - 2.14f) : 0;
+ 
+-            mainGridContainer.ColumnDimensions = new[]
++            if (lastWidescreenBonusWidth != widescreenBonusWidth)
+             {
+-                new Dimension(GridSizeMode.Relative, 0.5f, maxSize: 700 + widescreenBonusWidth * 100),
+-                new Dimension(),
+-                new Dimension(GridSizeMode.Relative, 0.5f, minSize: 500, maxSize: 700 + widescreenBonusWidth * 300),
+-            };
++                lastWidescreenBonusWidth = widescreenBonusWidth;
++
++                mainGridContainer.ColumnDimensions = new[]
++                {
++                    new Dimension(GridSizeMode.Relative, 0.5f, maxSize: 700 + widescreenBonusWidth * 100),
++                    new Dimension(),
++                    new Dimension(GridSizeMode.Relative, 0.5f, minSize: 500, maxSize: 700 + widescreenBonusWidth * 300),
++                };
++            }
+ 
+             if (this.IsCurrentScreen())
+                 updateDebounce();
+@@ -616,13 +623,28 @@ private bool ensureGlobalBeatmapValid()
+             if (IsFiltering)
+                 return false;
+ 
+-            // Refetch to be confident that the current selection is still valid. It may have been deleted or hidden.
+-            var currentBeatmap = beatmaps.GetWorkingBeatmap(Beatmap.Value.BeatmapInfo, true);
+-            bool validSelection = checkBeatmapValidForSelection(currentBeatmap.BeatmapInfo);
++            // Check live Realm state directly without calling `GetWorkingBeatmap(..., refetch: true)`,
++            // which would evict the active `WorkingBeatmap` from cache and trigger duplicate `.osu` decodes.
++            BeatmapInfo currentBeatmapInfo = Beatmap.Value.BeatmapInfo;
++            BeatmapInfo[]? fallbackBeatmaps = null;
++
++            bool validSelection = realm.Run(r =>
++            {
++                BeatmapInfo liveBeatmap = r.Find<BeatmapInfo>(currentBeatmapInfo.ID) ?? currentBeatmapInfo;
++
++                if (checkBeatmapValidForSelection(liveBeatmap))
++                    return true;
++
++                // In the case a difficulty was hidden or removed, prefer selecting another difficulty from the same set.
++                if (!Beatmap.IsDefault && liveBeatmap.BeatmapSet != null && liveBeatmap.BeatmapSet.Beatmaps.Any(checkBeatmapValidForSelection))
++                    fallbackBeatmaps = liveBeatmap.BeatmapSet.Detach().Beatmaps.Where(checkBeatmapValidForSelection).ToArray();
++
++                return false;
++            });
+ 
+             if (validSelection)
+             {
+-                carousel.CurrentBeatmap = currentBeatmap.BeatmapInfo;
++                carousel.CurrentBeatmap = currentBeatmapInfo;
+                 return true;
+             }
+ 
+@@ -635,20 +657,12 @@ private bool ensureGlobalBeatmapValid()
+             }
+ 
+             // If a previous non-default selection became non-valid, it was likely hidden or deleted.
+-            if (!validSelection)
++            if (fallbackBeatmaps != null)
+             {
+-                // In the case a difficulty was hidden or removed, prefer selecting another difficulty from the same set.
+-                var activeSet = currentBeatmap.BeatmapSetInfo;
+-
+-                var validBeatmaps = activeSet.Beatmaps.Where(checkBeatmapValidForSelection).ToArray();
+-
+-                if (validBeatmaps.Any())
+-                {
+-                    var beatmap = difficultyRecommender?.GetRecommendedBeatmap(validBeatmaps) ?? validBeatmaps.First();
+-                    carousel.CurrentBeatmap = beatmap;
+-                    debounceQueueSelection(beatmap);
+-                    return true;
+-                }
++                var beatmap = difficultyRecommender?.GetRecommendedBeatmap(fallbackBeatmaps) ?? fallbackBeatmaps[0];
++                carousel.CurrentBeatmap = beatmap;
++                debounceQueueSelection(beatmap);
++                return true;
+             }
+ 
+             // If all else fails, use the default beatmap.
+diff --git a/osu.Game/Skinning/SkinProvidingContainer.cs b/osu.Game/Skinning/SkinProvidingContainer.cs
+index 0b025f37d5..5390f68eae 100644
+--- a/osu.Game/Skinning/SkinProvidingContainer.cs
++++ b/osu.Game/Skinning/SkinProvidingContainer.cs
+@@ -27,7 +27,64 @@ namespace osu.Game.Skinning
+     /// </remarks>
+     public partial class SkinProvidingContainer : Container, ISkinSource
+     {
+-        public event Action? SourceChanged;
++        private readonly Lock sourceChangedLock = new Lock();
++        private readonly LinkedList<Action> sourceChangedSubscribers = new LinkedList<Action>();
++        // Stores either a single LinkedListNode<Action> or a Stack<LinkedListNode<Action>> for duplicate registrations.
++        private readonly Dictionary<Action, object> sourceChangedNodes = new Dictionary<Action, object>();
++
++        public event Action? SourceChanged
++        {
++            add
++            {
++                if (value == null)
++                    return;
++
++                lock (sourceChangedLock)
++                {
++                    var node = sourceChangedSubscribers.AddLast(value);
++
++                    if (!sourceChangedNodes.TryGetValue(value, out object? existing))
++                    {
++                        sourceChangedNodes[value] = node;
++                    }
++                    else if (existing is LinkedListNode<Action> firstNode)
++                    {
++                        var stack = new Stack<LinkedListNode<Action>>(2);
++                        stack.Push(firstNode);
++                        stack.Push(node);
++                        sourceChangedNodes[value] = stack;
++                    }
++                    else
++                    {
++                        ((Stack<LinkedListNode<Action>>)existing).Push(node);
++                    }
++                }
++            }
++            remove
++            {
++                if (value == null)
++                    return;
++
++                lock (sourceChangedLock)
++                {
++                    if (!sourceChangedNodes.TryGetValue(value, out object? existing))
++                        return;
++
++                    if (existing is LinkedListNode<Action> singleNode)
++                    {
++                        sourceChangedSubscribers.Remove(singleNode);
++                        sourceChangedNodes.Remove(value);
++                        return;
++                    }
++
++                    var stack = (Stack<LinkedListNode<Action>>)existing;
++                    sourceChangedSubscribers.Remove(stack.Pop());
++
++                    if (stack.Count == 0)
++                        sourceChangedNodes.Remove(value);
++                }
++            }
++        }
+ 
+         protected ISkinSource? ParentSource { get; private set; }
+ 
+@@ -227,13 +284,28 @@ protected void TriggerSourceChanged()
+             // Expose to implementations, giving them a chance to react before notifying external consumers.
+             RefreshSources();
+ 
+-            SourceChanged?.Invoke();
++            Action[] snapshot;
++            lock (sourceChangedLock)
++            {
++                if (sourceChangedSubscribers.Count == 0)
++                    return;
++
++                snapshot = new Action[sourceChangedSubscribers.Count];
++                sourceChangedSubscribers.CopyTo(snapshot, 0);
++            }
++
++            for (int i = 0; i < snapshot.Length; i++)
++                snapshot[i]();
+         }
+ 
+         protected override void Dispose(bool isDisposing)
+         {
+             // Must be done before base.Dispose()
+-            SourceChanged = null;
++            lock (sourceChangedLock)
++            {
++                sourceChangedSubscribers.Clear();
++                sourceChangedNodes.Clear();
++            }
+ 
+             base.Dispose(isDisposing);
+ 
