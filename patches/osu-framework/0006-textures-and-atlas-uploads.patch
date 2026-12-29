@@ -1,0 +1,956 @@
+From beb0cce3cf316a97949c2ef4a0e5456021f5e9c5 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:15:00 +0200
+Subject: [PATCH] Textures: direct STBI uploads, configurable atlas sizing, and
+ coalesced atlas padding
+
+- Upload STBI-decoded images directly from StbiImage native memory with finalization safety, skipping intermediate Image<Rgba32> copies, and use the direct STBI decoder on Apple Silicon macOS while validating vImage returns in AppleTextureLoaderStore.
+- Add configurable maxAtlasSize and maxAtlasTextureSize to TextureStore, raise default FontStore atlas pages to 2048 px, expose Texture.HasSameNativeTexture, and coalesce atlas region padding uploads in BackingAtlasTexture.
+---
+ .../Textures/IOSTextureLoaderStore.cs         |   5 +-
+ osu.Framework/Game.cs                         |   2 +-
+ osu.Framework/Graphics/Textures/Texture.cs    |   2 +-
+ .../TextureAtlas.BackingAtlasTexture.cs       | 297 +++++++++++-------
+ .../Graphics/Textures/TextureLoaderStore.cs   |  11 +-
+ .../Graphics/Textures/TextureStore.cs         |  17 +-
+ .../Graphics/Textures/TextureUpload.cs        | 126 ++++++--
+ osu.Framework/IO/Stores/FontStore.cs          |   4 +-
+ .../Platform/Apple/AppleTextureLoaderStore.cs |  82 +++--
+ osu.Framework/Platform/MacOS/MacOSGameHost.cs |   5 +-
+ .../Platform/MacOS/MacOSTextureLoaderStore.cs |   5 +-
+ 11 files changed, 379 insertions(+), 177 deletions(-)
+
+diff --git a/osu.Framework.iOS/Graphics/Textures/IOSTextureLoaderStore.cs b/osu.Framework.iOS/Graphics/Textures/IOSTextureLoaderStore.cs
+index 174cf2193..5ff146c68 100644
+--- a/osu.Framework.iOS/Graphics/Textures/IOSTextureLoaderStore.cs
++++ b/osu.Framework.iOS/Graphics/Textures/IOSTextureLoaderStore.cs
+@@ -4,6 +4,7 @@
+ using System;
+ using System.IO;
+ using Foundation;
++using osu.Framework.Graphics.Textures;
+ using osu.Framework.IO.Stores;
+ using osu.Framework.Platform.Apple;
+ using SixLabors.ImageSharp;
+@@ -18,7 +19,7 @@ public IOSTextureLoaderStore(IResourceStore<byte[]> store)
+         {
+         }
+ 
+-        protected override unsafe Image<TPixel> ImageFromStream<TPixel>(Stream stream)
++        protected override unsafe TextureUpload CreateTextureUpload(Stream stream)
+         {
+             using (new NSAutoreleasePool())
+             {
+@@ -33,7 +34,7 @@ protected override unsafe Image<TPixel> ImageFromStream<TPixel>(Stream stream)
+                     throw new ArgumentException($"{nameof(Image)} could not be created from {nameof(stream)}.");
+ 
+                 var cgImage = new Platform.Apple.Native.CGImage(uiImage.CGImage!.Handle);
+-                return ImageFromCGImage<TPixel>(cgImage);
++                return TextureUploadFromCGImage(cgImage);
+             }
+         }
+     }
+diff --git a/osu.Framework/Game.cs b/osu.Framework/Game.cs
+index f3df45232..1169fc19a 100644
+--- a/osu.Framework/Game.cs
++++ b/osu.Framework/Game.cs
+@@ -200,7 +200,7 @@ private void load(FrameworkConfigManager config)
+             var cacheStorage = Host.CacheStorage.GetStorageForDirectory("fonts");
+ 
+             // base store is for user fonts
+-            Fonts = new FontStore(Host.Renderer, useAtlas: true, cacheStorage: cacheStorage);
++            Fonts = new FontStore(Host.Renderer, useAtlas: true, cacheStorage: cacheStorage, maxAtlasSize: 2048);
+ 
+             // nested store for framework provided fonts.
+             // note that currently this means there could be two async font load operations.
+diff --git a/osu.Framework/Graphics/Textures/Texture.cs b/osu.Framework/Graphics/Textures/Texture.cs
+index c45cd3f6e..fcea75db3 100644
+--- a/osu.Framework/Graphics/Textures/Texture.cs
++++ b/osu.Framework/Graphics/Textures/Texture.cs
+@@ -303,7 +303,7 @@ public virtual RectangleF GetTextureRect(RectangleF? area = null)
+         /// Whether this <see cref="Texture"/> shares the same native texture backing as another.
+         /// </summary>
+         /// <param name="other">The other <see cref="Texture"/>.</param>
+-        internal bool HasSameNativeTexture(Texture other) => NativeTexture == other.NativeTexture;
++        public bool HasSameNativeTexture(Texture other) => NativeTexture == other.NativeTexture;
+ 
+         /// <summary>
+         /// By default, texture uploads are queued for upload at the beginning of each frame, allowing loading them ahead of time.
+diff --git a/osu.Framework/Graphics/Textures/TextureAtlas.BackingAtlasTexture.cs b/osu.Framework/Graphics/Textures/TextureAtlas.BackingAtlasTexture.cs
+index 67e80627e..8730023e5 100644
+--- a/osu.Framework/Graphics/Textures/TextureAtlas.BackingAtlasTexture.cs
++++ b/osu.Framework/Graphics/Textures/TextureAtlas.BackingAtlasTexture.cs
+@@ -31,6 +31,7 @@ private class BackingAtlasTexture : Texture
+ #pragma warning restore IDE0052
+ 
+             private static readonly Color4 initialisation_colour = default;
++            private static readonly Rgba32 initialisation_rgba = new Rgba32(initialisation_colour.R, initialisation_colour.G, initialisation_colour.B, initialisation_colour.A);
+ 
+             public BackingAtlasTexture(IRenderer renderer, int width, int height, bool manualMipmaps, TextureFilteringMode filteringMode = TextureFilteringMode.Linear, int padding = 0)
+                 : this(renderer.CreateTexture(width, height, manualMipmaps, filteringMode, initialisationColour: initialisation_colour))
+@@ -60,12 +61,45 @@ internal override void SetData(ITextureUpload upload, WrapMode wrapModeS, WrapMo
+                 }
+ 
+                 int actualPadding = padding / (1 << upload.Level);
++                if (actualPadding <= 0)
++                {
++                    base.SetData(upload, wrapModeS, wrapModeT, Opacity.Mixed);
++                    return;
++                }
+ 
+                 var data = upload.Data;
++                bool fillOpaqueS = wrapModeS != WrapMode.None;
++                bool fillOpaqueT = wrapModeT != WrapMode.None;
++                bool fillOpaqueCorner = fillOpaqueS && fillOpaqueT;
++
++                // Coalesce small level-0 padded uploads (e.g. font glyphs and UI sprites) into a single GPU upload
++                // instead of issuing up to 9 separate sub-rect uploads.
++                if (upload.Level == 0)
++                {
++                    RectangleI paddedBounds = new RectangleI(
++                        middleBounds.X - actualPadding,
++                        middleBounds.Y - actualPadding,
++                        middleBounds.Width + actualPadding * 2,
++                        middleBounds.Height + actualPadding * 2).Intersect(atlasBounds);
+ 
+-                uploadCornerPadding(data, middleBounds, actualPadding, wrapModeS != WrapMode.None && wrapModeT != WrapMode.None);
+-                uploadHorizontalPadding(data, middleBounds, actualPadding, wrapModeS != WrapMode.None);
+-                uploadVerticalPadding(data, middleBounds, actualPadding, wrapModeT != WrapMode.None);
++                    if ((long)paddedBounds.Width * paddedBounds.Height <= 65536)
++                    {
++                        if (!needsAnyPadding(data, middleBounds.Width, middleBounds.Height, fillOpaqueS, fillOpaqueT))
++                        {
++                            base.SetData(upload, wrapModeS, wrapModeT, Opacity.Mixed);
++                            return;
++                        }
++
++                        var combined = buildCombinedPaddedUpload(data, middleBounds, paddedBounds, fillOpaqueS, fillOpaqueT, fillOpaqueCorner);
++                        upload.Dispose();
++                        base.SetData(combined, wrapModeS, wrapModeT, Opacity.Mixed);
++                        return;
++                    }
++                }
++
++                uploadCornerPadding(data, middleBounds, actualPadding, fillOpaqueCorner);
++                uploadHorizontalPadding(data, middleBounds, actualPadding, fillOpaqueS);
++                uploadVerticalPadding(data, middleBounds, actualPadding, fillOpaqueT);
+ 
+                 // Upload the middle part of the texture
+                 // For a texture atlas, we don't care about opacity, so we avoid
+@@ -73,162 +107,191 @@ internal override void SetData(ITextureUpload upload, WrapMode wrapModeS, WrapMo
+                 base.SetData(upload, wrapModeS, wrapModeT, Opacity.Mixed);
+             }
+ 
+-            private void uploadVerticalPadding(ReadOnlySpan<Rgba32> upload, RectangleI middleBounds, int actualPadding, bool fillOpaque)
++            private static bool needsAnyPadding(ReadOnlySpan<Rgba32> upload, int width, int height, bool fillOpaqueS, bool fillOpaqueT)
+             {
+-                RectangleI[] sideBoundsArray =
+-                {
+-                    new RectangleI(middleBounds.X, middleBounds.Y - actualPadding, middleBounds.Width, actualPadding).Intersect(atlasBounds), // Top
+-                    new RectangleI(middleBounds.X, middleBounds.Y + middleBounds.Height, middleBounds.Width, actualPadding).Intersect(atlasBounds), // Bottom
+-                };
++                int lastRowOffset = (height - 1) * width;
+ 
+-                int[] sideIndices =
++                for (int x = 0; x < width; x++)
+                 {
+-                    0, // Top
+-                    (middleBounds.Height - 1) * middleBounds.Width, // Bottom
+-                };
++                    if (!checkEdge(upload[x], fillOpaqueT) || !checkEdge(upload[lastRowOffset + x], fillOpaqueT))
++                        return true;
++                }
+ 
+-                for (int i = 0; i < 2; ++i)
++                for (int y = 0; y < height; y++)
+                 {
+-                    RectangleI sideBounds = sideBoundsArray[i];
++                    int rowStart = y * width;
++                    if (!checkEdge(upload[rowStart], fillOpaqueS) || !checkEdge(upload[rowStart + width - 1], fillOpaqueS))
++                        return true;
++                }
+ 
+-                    if (!sideBounds.IsEmpty)
+-                    {
+-                        bool allTransparent = true;
+-                        int index = sideIndices[i];
++                return false;
++            }
+ 
+-                        var sideUpload = new MemoryAllocatorTextureUpload(sideBounds.Width, sideBounds.Height) { Bounds = sideBounds };
+-                        var data = sideUpload.RawData;
++            private static MemoryAllocatorTextureUpload buildCombinedPaddedUpload(
++                ReadOnlySpan<Rgba32> src,
++                RectangleI middleBounds,
++                RectangleI paddedBounds,
++                bool fillOpaqueS,
++                bool fillOpaqueT,
++                bool fillOpaqueCorner)
++            {
++                int padW = paddedBounds.Width;
++                int padH = paddedBounds.Height;
++                int midW = middleBounds.Width;
++                int midH = middleBounds.Height;
++                int padLeft = middleBounds.X - paddedBounds.X;
++                int padTop = middleBounds.Y - paddedBounds.Y;
++                int padRight = paddedBounds.Right - middleBounds.Right;
++                int padBottom = paddedBounds.Bottom - middleBounds.Bottom;
++
++                var combined = new MemoryAllocatorTextureUpload(padW, padH) { Bounds = paddedBounds };
++                Span<Rgba32> dst = combined.RawData;
++
++                // Middle rows + left/right horizontal edge padding
++                for (int y = 0; y < midH; y++)
++                {
++                    int srcRow = y * midW;
++                    int dstRow = (padTop + y) * padW;
+ 
+-                        for (int y = 0; y < sideBounds.Height; ++y)
+-                        {
+-                            for (int x = 0; x < sideBounds.Width; ++x)
+-                            {
+-                                Rgba32 pixel = upload[index + x];
+-                                allTransparent &= checkEdgeRGB(pixel);
++                    if (padLeft > 0)
++                    {
++                        Rgba32 leftPixel = makeBorderPixel(src[srcRow], fillOpaqueS);
++                        dst.Slice(dstRow, padLeft).Fill(leftPixel);
++                    }
+ 
+-                                transferBorderPixel(ref data[y * sideBounds.Width + x], pixel, fillOpaque);
+-                            }
+-                        }
++                    src.Slice(srcRow, midW).CopyTo(dst.Slice(dstRow + padLeft, midW));
+ 
+-                        // Only upload padding if the border isn't completely transparent.
+-                        if (!allTransparent)
+-                        {
+-                            // For a texture atlas, we don't care about opacity, so we avoid
+-                            // any computations related to it by assuming it to be mixed.
+-                            base.SetData(sideUpload, WrapMode.None, WrapMode.None, Opacity.Mixed);
+-                        }
++                    if (padRight > 0)
++                    {
++                        Rgba32 rightPixel = makeBorderPixel(src[srcRow + midW - 1], fillOpaqueS);
++                        dst.Slice(dstRow + padLeft + midW, padRight).Fill(rightPixel);
+                     }
+                 }
++
++                if (padTop > 0)
++                    fillPaddingRows(dst[..(padTop * padW)], src[..midW], padLeft, padRight, fillOpaqueT, fillOpaqueCorner);
++
++                if (padBottom > 0)
++                    fillPaddingRows(dst[((padTop + midH) * padW)..], src.Slice((midH - 1) * midW, midW), padLeft, padRight, fillOpaqueT, fillOpaqueCorner);
++
++                return combined;
+             }
+ 
+-            private void uploadHorizontalPadding(ReadOnlySpan<Rgba32> upload, RectangleI middleBounds, int actualPadding, bool fillOpaque)
++            private static void fillPaddingRows(Span<Rgba32> dst, ReadOnlySpan<Rgba32> edge, int padLeft, int padRight, bool fillOpaque, bool fillOpaqueCorner)
+             {
+-                RectangleI[] sideBoundsArray =
+-                {
+-                    new RectangleI(middleBounds.X - actualPadding, middleBounds.Y, actualPadding, middleBounds.Height).Intersect(atlasBounds), // Left
+-                    new RectangleI(middleBounds.X + middleBounds.Width, middleBounds.Y, actualPadding, middleBounds.Height).Intersect(atlasBounds), // Right
+-                };
++                int width = padLeft + edge.Length + padRight;
++                Span<Rgba32> row = dst[..width];
++                row[..padLeft].Fill(makeBorderPixel(edge[0], fillOpaqueCorner));
++                for (int x = 0; x < edge.Length; x++)
++                    row[padLeft + x] = makeBorderPixel(edge[x], fillOpaque);
++                row[(padLeft + edge.Length)..].Fill(makeBorderPixel(edge[^1], fillOpaqueCorner));
++
++                for (int offset = width; offset < dst.Length; offset += width)
++                    row.CopyTo(dst.Slice(offset, width));
++            }
+ 
+-                int[] sideIndices =
+-                {
+-                    0, // Left
+-                    middleBounds.Width - 1, // Right
+-                };
++            private void uploadVerticalPadding(ReadOnlySpan<Rgba32> upload, RectangleI middleBounds, int actualPadding, bool fillOpaque)
++            {
++                uploadVerticalSide(upload, new RectangleI(middleBounds.X, middleBounds.Y - actualPadding, middleBounds.Width, actualPadding).Intersect(atlasBounds), 0, fillOpaque);
++                uploadVerticalSide(upload, new RectangleI(middleBounds.X, middleBounds.Y + middleBounds.Height, middleBounds.Width, actualPadding).Intersect(atlasBounds), (middleBounds.Height - 1) * middleBounds.Width, fillOpaque);
++            }
+ 
+-                for (int i = 0; i < 2; ++i)
+-                {
+-                    RectangleI sideBounds = sideBoundsArray[i];
++            private void uploadVerticalSide(ReadOnlySpan<Rgba32> upload, RectangleI sideBounds, int index, bool fillOpaque)
++            {
++                if (sideBounds.IsEmpty)
++                    return;
+ 
+-                    if (!sideBounds.IsEmpty)
++                bool allTransparent = true;
++                for (int x = 0; x < sideBounds.Width; ++x)
++                {
++                    if (!checkEdge(upload[index + x], fillOpaque))
+                     {
+-                        bool allTransparent = true;
+-                        int index = sideIndices[i];
+-
+-                        var sideUpload = new MemoryAllocatorTextureUpload(sideBounds.Width, sideBounds.Height) { Bounds = sideBounds };
+-                        var data = sideUpload.RawData;
++                        allTransparent = false;
++                        break;
++                    }
++                }
+ 
+-                        int stride = middleBounds.Width;
++                if (allTransparent)
++                    return;
+ 
+-                        for (int y = 0; y < sideBounds.Height; ++y)
+-                        {
+-                            for (int x = 0; x < sideBounds.Width; ++x)
+-                            {
+-                                Rgba32 pixel = upload[index + y * stride];
++                var sideUpload = new MemoryAllocatorTextureUpload(sideBounds.Width, sideBounds.Height) { Bounds = sideBounds };
++                var data = sideUpload.RawData;
+ 
+-                                allTransparent &= checkEdgeRGB(pixel);
++                fillPaddingRows(data, upload.Slice(index, sideBounds.Width), 0, 0, fillOpaque, false);
+ 
+-                                transferBorderPixel(ref data[y * sideBounds.Width + x], pixel, fillOpaque);
+-                            }
+-                        }
++                base.SetData(sideUpload, WrapMode.None, WrapMode.None, Opacity.Mixed);
++            }
+ 
+-                        // Only upload padding if the border isn't completely transparent.
+-                        if (!allTransparent)
+-                        {
+-                            // For a texture atlas, we don't care about opacity, so we avoid
+-                            // any computations related to it by assuming it to be mixed.
+-                            base.SetData(sideUpload, WrapMode.None, WrapMode.None, Opacity.Mixed);
+-                        }
+-                    }
+-                }
++            private void uploadHorizontalPadding(ReadOnlySpan<Rgba32> upload, RectangleI middleBounds, int actualPadding, bool fillOpaque)
++            {
++                uploadHorizontalSide(upload, new RectangleI(middleBounds.X - actualPadding, middleBounds.Y, actualPadding, middleBounds.Height).Intersect(atlasBounds), 0, middleBounds.Width, fillOpaque);
++                uploadHorizontalSide(upload, new RectangleI(middleBounds.X + middleBounds.Width, middleBounds.Y, actualPadding, middleBounds.Height).Intersect(atlasBounds), middleBounds.Width - 1, middleBounds.Width, fillOpaque);
+             }
+ 
+-            private void uploadCornerPadding(ReadOnlySpan<Rgba32> upload, RectangleI middleBounds, int actualPadding, bool fillOpaque)
++            private void uploadHorizontalSide(ReadOnlySpan<Rgba32> upload, RectangleI sideBounds, int index, int stride, bool fillOpaque)
+             {
+-                RectangleI[] cornerBoundsArray =
+-                {
+-                    new RectangleI(middleBounds.X - actualPadding, middleBounds.Y - actualPadding, actualPadding, actualPadding).Intersect(atlasBounds), // TopLeft
+-                    new RectangleI(middleBounds.X + middleBounds.Width, middleBounds.Y - actualPadding, actualPadding, actualPadding).Intersect(atlasBounds), // TopRight
+-                    new RectangleI(middleBounds.X - actualPadding, middleBounds.Y + middleBounds.Height, actualPadding, actualPadding).Intersect(atlasBounds), // BottomLeft
+-                    new RectangleI(middleBounds.X + middleBounds.Width, middleBounds.Y + middleBounds.Height, actualPadding, actualPadding).Intersect(atlasBounds), // BottomRight
+-                };
++                if (sideBounds.IsEmpty)
++                    return;
+ 
+-                int[] cornerIndices =
++                bool allTransparent = true;
++                for (int y = 0; y < sideBounds.Height; ++y)
+                 {
+-                    0, // TopLeft
+-                    middleBounds.Width - 1, // TopRight
+-                    (middleBounds.Height - 1) * middleBounds.Width, // BottomLeft
+-                    (middleBounds.Height - 1) * middleBounds.Width + middleBounds.Width - 1, // BottomRight
+-                };
++                    if (!checkEdge(upload[index + y * stride], fillOpaque))
++                    {
++                        allTransparent = false;
++                        break;
++                    }
++                }
++
++                if (allTransparent)
++                    return;
++
++                var sideUpload = new MemoryAllocatorTextureUpload(sideBounds.Width, sideBounds.Height) { Bounds = sideBounds };
++                var data = sideUpload.RawData;
+ 
+-                for (int i = 0; i < 4; ++i)
++                for (int y = 0; y < sideBounds.Height; ++y)
+                 {
+-                    RectangleI cornerBounds = cornerBoundsArray[i];
+-                    int nCornerPixels = cornerBounds.Width * cornerBounds.Height;
+-                    Rgba32 pixel = upload[cornerIndices[i]];
++                    Rgba32 borderPixel = makeBorderPixel(upload[index + y * stride], fillOpaque);
++                    data.Slice(y * sideBounds.Width, sideBounds.Width).Fill(borderPixel);
++                }
+ 
+-                    // Only upload if we have a non-zero size and if the colour isn't already transparent white
+-                    if (nCornerPixels > 0 && !checkEdgeRGB(pixel))
+-                    {
+-                        var cornerUpload = new MemoryAllocatorTextureUpload(cornerBounds.Width, cornerBounds.Height) { Bounds = cornerBounds };
+-                        var data = cornerUpload.RawData;
++                base.SetData(sideUpload, WrapMode.None, WrapMode.None, Opacity.Mixed);
++            }
+ 
+-                        for (int j = 0; j < nCornerPixels; ++j)
+-                            transferBorderPixel(ref data[j], pixel, fillOpaque);
++            private void uploadCornerPadding(ReadOnlySpan<Rgba32> upload, RectangleI middleBounds, int actualPadding, bool fillOpaque)
++            {
++                uploadCorner(new RectangleI(middleBounds.X - actualPadding, middleBounds.Y - actualPadding, actualPadding, actualPadding).Intersect(atlasBounds), upload[0], fillOpaque);
++                uploadCorner(new RectangleI(middleBounds.X + middleBounds.Width, middleBounds.Y - actualPadding, actualPadding, actualPadding).Intersect(atlasBounds), upload[middleBounds.Width - 1], fillOpaque);
++                uploadCorner(new RectangleI(middleBounds.X - actualPadding, middleBounds.Y + middleBounds.Height, actualPadding, actualPadding).Intersect(atlasBounds), upload[(middleBounds.Height - 1) * middleBounds.Width], fillOpaque);
++                uploadCorner(new RectangleI(middleBounds.X + middleBounds.Width, middleBounds.Y + middleBounds.Height, actualPadding, actualPadding).Intersect(atlasBounds), upload[(middleBounds.Height - 1) * middleBounds.Width + middleBounds.Width - 1], fillOpaque);
++            }
+ 
+-                        // For a texture atlas, we don't care about opacity, so we avoid
+-                        // any computations related to it by assuming it to be mixed.
+-                        base.SetData(cornerUpload, WrapMode.None, WrapMode.None, Opacity.Mixed);
+-                    }
++            private void uploadCorner(RectangleI cornerBounds, Rgba32 pixel, bool fillOpaque)
++            {
++                int nCornerPixels = cornerBounds.Width * cornerBounds.Height;
++
++                // Only upload if we have a non-zero size and the edge pixel differs from the atlas initialisation colour.
++                if (nCornerPixels > 0 && !checkEdge(pixel, fillOpaque))
++                {
++                    var cornerUpload = new MemoryAllocatorTextureUpload(cornerBounds.Width, cornerBounds.Height) { Bounds = cornerBounds };
++                    cornerUpload.RawData.Fill(makeBorderPixel(pixel, fillOpaque));
++                    base.SetData(cornerUpload, WrapMode.None, WrapMode.None, Opacity.Mixed);
+                 }
+             }
+ 
+             [MethodImpl(MethodImplOptions.AggressiveInlining)]
+-            private void transferBorderPixel(ref Rgba32 dest, Rgba32 source, bool fillOpaque)
+-            {
+-                dest.R = source.R;
+-                dest.G = source.G;
+-                dest.B = source.B;
+-                dest.A = fillOpaque ? source.A : (byte)0;
+-            }
++            private static Rgba32 makeBorderPixel(Rgba32 source, bool fillOpaque)
++                => new Rgba32(source.R, source.G, source.B, fillOpaque ? source.A : (byte)0);
+ 
+             /// <summary>
+-            /// Check whether the provided upload edge pixel's RGB components match the initialisation colour.
++            /// Check whether the provided upload edge pixel matches the initialisation colour.
+             /// </summary>
+             [MethodImpl(MethodImplOptions.AggressiveInlining)]
+-            private bool checkEdgeRGB(Rgba32 cornerPixel)
+-                => cornerPixel.R == initialisation_colour.R
+-                   && cornerPixel.G == initialisation_colour.G
+-                   && cornerPixel.B == initialisation_colour.B;
++            private static bool checkEdge(Rgba32 cornerPixel, bool fillOpaque)
++                => cornerPixel.R == initialisation_rgba.R
++                   && cornerPixel.G == initialisation_rgba.G
++                   && cornerPixel.B == initialisation_rgba.B
++                   && (!fillOpaque || cornerPixel.A == initialisation_rgba.A);
+         }
+     }
+ }
+diff --git a/osu.Framework/Graphics/Textures/TextureLoaderStore.cs b/osu.Framework/Graphics/Textures/TextureLoaderStore.cs
+index d719402d5..744c52b1d 100644
+--- a/osu.Framework/Graphics/Textures/TextureLoaderStore.cs
++++ b/osu.Framework/Graphics/Textures/TextureLoaderStore.cs
+@@ -6,6 +6,7 @@
+ using System;
+ using System.Collections.Generic;
+ using System.IO;
++using System.Reflection;
+ using System.Threading;
+ using System.Threading.Tasks;
+ using osu.Framework.IO.Stores;
+@@ -20,12 +21,17 @@ namespace osu.Framework.Graphics.Textures
+     public class TextureLoaderStore : IResourceStore<TextureUpload>
+     {
+         private readonly ResourceStore<byte[]> store;
++        private readonly bool usesDefaultImageFromStream;
+ 
+         public TextureLoaderStore(IResourceStore<byte[]> store)
+         {
+             this.store = new ResourceStore<byte[]>(store);
+             this.store.AddExtension(@"png");
+             this.store.AddExtension(@"jpg");
++
++            Type type = GetType();
++            usesDefaultImageFromStream = type == typeof(TextureLoaderStore)
++                                         || type.GetMethod(nameof(ImageFromStream), BindingFlags.Instance | BindingFlags.NonPublic)?.DeclaringType == typeof(TextureLoaderStore);
+         }
+ 
+         public Task<TextureUpload> GetAsync(string name, CancellationToken cancellationToken = default) =>
+@@ -38,7 +44,7 @@ public TextureUpload Get(string name)
+                 using (var stream = store.GetStream(name))
+                 {
+                     if (stream != null)
+-                        return new TextureUpload(ImageFromStream<Rgba32>(stream));
++                        return CreateTextureUpload(stream);
+                 }
+             }
+             catch
+@@ -48,6 +54,9 @@ public TextureUpload Get(string name)
+             return null;
+         }
+ 
++        protected virtual TextureUpload CreateTextureUpload(Stream stream)
++            => usesDefaultImageFromStream ? new TextureUpload(stream) : new TextureUpload(ImageFromStream<Rgba32>(stream));
++
+         public Stream GetStream(string name) => store.GetStream(name);
+ 
+         protected virtual Image<TPixel> ImageFromStream<TPixel>(Stream stream) where TPixel : unmanaged, IPixel<TPixel>
+diff --git a/osu.Framework/Graphics/Textures/TextureStore.cs b/osu.Framework/Graphics/Textures/TextureStore.cs
+index ceab885a0..906341024 100644
+--- a/osu.Framework/Graphics/Textures/TextureStore.cs
++++ b/osu.Framework/Graphics/Textures/TextureStore.cs
+@@ -34,7 +34,9 @@ public class TextureStore : ITextureStore
+ 
+         protected TextureAtlas Atlas;
+ 
+-        private const int max_atlas_size = 1024;
++        private const int default_max_atlas_size = 1024;
++        private readonly int atlasSize;
++        private readonly int maxAtlasTextureSize;
+ 
+         /// <summary>
+         /// Decides at what resolution multiple this <see cref="TextureStore"/> is providing sprites at.
+@@ -42,7 +44,7 @@ public class TextureStore : ITextureStore
+         /// </summary>
+         public readonly float ScaleAdjust;
+ 
+-        public TextureStore(IRenderer renderer, IResourceStore<TextureUpload> store = null, bool useAtlas = true, TextureFilteringMode filteringMode = TextureFilteringMode.Linear, bool manualMipmaps = false, float scaleAdjust = 2)
++        public TextureStore(IRenderer renderer, IResourceStore<TextureUpload> store = null, bool useAtlas = true, TextureFilteringMode filteringMode = TextureFilteringMode.Linear, bool manualMipmaps = false, float scaleAdjust = 2, int maxAtlasSize = default_max_atlas_size, int maxAtlasTextureSize = 0)
+         {
+             if (store != null)
+                 AddTextureSource(store);
+@@ -50,13 +52,14 @@ public TextureStore(IRenderer renderer, IResourceStore<TextureUpload> store = nu
+             this.renderer = renderer;
+             this.filteringMode = filteringMode;
+             this.manualMipmaps = manualMipmaps;
++            this.maxAtlasTextureSize = maxAtlasTextureSize;
+ 
+             ScaleAdjust = scaleAdjust;
+ 
+             if (useAtlas)
+             {
+-                int size = Math.Min(max_atlas_size, renderer.MaxTextureSize);
+-                Atlas = new TextureAtlas(renderer, size, size, filteringMode: filteringMode, manualMipmaps: manualMipmaps);
++                atlasSize = Math.Min(maxAtlasSize, renderer.MaxTextureSize);
++                Atlas = new TextureAtlas(renderer, atlasSize, atlasSize, filteringMode: filteringMode, manualMipmaps: manualMipmaps);
+             }
+         }
+ 
+@@ -106,10 +109,12 @@ private Texture loadRaw(TextureUpload upload, WrapMode wrapModeS = WrapMode.None
+ 
+             if (Atlas != null)
+             {
+-                if ((tex = Atlas.Add(upload.Width, upload.Height, wrapModeS, wrapModeT)) == null)
++                bool exceedsCap = maxAtlasTextureSize > 0 && (upload.Width > maxAtlasTextureSize || upload.Height > maxAtlasTextureSize);
++
++                if (!exceedsCap && (tex = Atlas.Add(upload.Width, upload.Height, wrapModeS, wrapModeT)) == null)
+                 {
+                     Logger.Log(
+-                        $"Texture requested ({upload.Width}x{upload.Height}) which exceeds {nameof(TextureStore)}'s atlas size ({max_atlas_size}x{max_atlas_size}) - bypassing atlasing. Consider using {nameof(LargeTextureStore)}.",
++                        $"Texture requested ({upload.Width}x{upload.Height}) which exceeds {nameof(TextureStore)}'s atlas size ({atlasSize}x{atlasSize}) - bypassing atlasing. Consider using {nameof(LargeTextureStore)}.",
+                         LoggingTarget.Performance);
+                 }
+             }
+diff --git a/osu.Framework/Graphics/Textures/TextureUpload.cs b/osu.Framework/Graphics/Textures/TextureUpload.cs
+index 54f6e5649..587503f06 100644
+--- a/osu.Framework/Graphics/Textures/TextureUpload.cs
++++ b/osu.Framework/Graphics/Textures/TextureUpload.cs
+@@ -6,6 +6,7 @@
+ using System;
+ using System.IO;
+ using System.Runtime.InteropServices;
++using System.Threading;
+ using JetBrains.Annotations;
+ using osu.Framework.Extensions.ImageExtensions;
+ using osu.Framework.Graphics.Primitives;
+@@ -39,19 +40,48 @@ public class TextureUpload : ITextureUpload
+         /// </summary>
+         public RectangleI Bounds { get; set; }
+ 
+-        public ReadOnlySpan<Rgba32> Data => pixelMemory.Span;
++        public unsafe ReadOnlySpan<Rgba32> Data
++        {
++            get
++            {
++                if (Volatile.Read(ref disposed) != 0)
++                    return ReadOnlySpan<Rgba32>.Empty;
++
++                if (stbiImage != null)
++                    return MemoryMarshal.Cast<byte, Rgba32>(stbiImage.Data);
+ 
+-        public int Width => image?.Width ?? 0;
++                if (alignedNativeBuffer != null)
++                    return new ReadOnlySpan<Rgba32>(alignedNativeBuffer, Width * Height);
+ 
+-        public int Height => image?.Height ?? 0;
++                return pixelMemory.Span;
++            }
++        }
++
++        public int Width { get; }
++
++        public int Height { get; }
+ 
+         /// <summary>
+         /// The backing texture. A handle is kept to avoid early GC.
+         /// </summary>
+         private readonly Image<Rgba32> image;
+ 
++        private readonly StbiImage stbiImage;
++
++        private unsafe Rgba32* alignedNativeBuffer;
++
+         private ReadOnlyPixelMemory<Rgba32> pixelMemory;
+ 
++        /// <summary>
++        /// Create an upload backed directly by an aligned native pixel buffer that will be freed via <see cref="NativeMemory.AlignedFree"/> on disposal.
++        /// </summary>
++        internal unsafe TextureUpload(Rgba32* alignedNativeBuffer, int width, int height)
++        {
++            this.alignedNativeBuffer = alignedNativeBuffer;
++            Width = width;
++            Height = height;
++        }
++
+         /// <summary>
+         /// Create an upload from a <see cref="TextureUpload"/>. This is the preferred method.
+         /// </summary>
+@@ -60,6 +90,11 @@ public TextureUpload(Image<Rgba32> image)
+         {
+             this.image = image;
+             pixelMemory = image.CreateReadOnlyPixelMemory();
++            Width = image.Width;
++            Height = image.Height;
++
++            if (GetType() == typeof(TextureUpload))
++                GC.SuppressFinalize(this);
+         }
+ 
+         /// <summary>
+@@ -69,11 +104,25 @@ public TextureUpload(Image<Rgba32> image)
+         /// </summary>
+         /// <param name="stream">The image content.</param>
+         public TextureUpload(Stream stream)
+-            : this(LoadFromStream<Rgba32>(stream))
+         {
++            if (GetType() == typeof(TextureUpload))
++                GC.SuppressFinalize(this);
++
++            if (tryLoadUsingStbi(stream, out StbiImage loaded))
++            {
++                stbiImage = loaded;
++                Width = loaded.Width;
++                Height = loaded.Height;
++                return;
++            }
++
++            image = Image.Load<Rgba32>(DECODER_OPTIONS, stream);
++            pixelMemory = image.CreateReadOnlyPixelMemory();
++            Width = image.Width;
++            Height = image.Height;
+         }
+ 
+-        private static bool stbiNotFound;
++        private static volatile bool stbiNotFound;
+ 
+         internal static readonly DecoderOptions DECODER_OPTIONS = new DecoderOptions
+         {
+@@ -88,31 +137,50 @@ public TextureUpload(Stream stream)
+ 
+         internal static Image<TPixel> LoadFromStream<TPixel>(Stream stream) where TPixel : unmanaged, IPixel<TPixel>
+         {
+-            if (loadUsingStbi(stream, out Image<TPixel> loadPixelData))
+-                return loadPixelData;
++            if (tryLoadUsingStbi(stream, out StbiImage loaded))
++            {
++                using (loaded)
++                    return Image.LoadPixelData(MemoryMarshal.Cast<byte, TPixel>(loaded.Data), loaded.Width, loaded.Height);
++            }
+ 
+             return Image.Load<TPixel>(DECODER_OPTIONS, stream);
+         }
+ 
+-        private static bool loadUsingStbi<TPixel>(Stream stream, [CanBeNull] out Image<TPixel> image) where TPixel : unmanaged, IPixel<TPixel>
++        private static unsafe bool tryLoadUsingStbi(Stream stream, [CanBeNull] out StbiImage stbiImage)
+         {
+-            image = null;
+-            if (stbiNotFound)
++            stbiImage = null;
++            if (stbiNotFound || !stream.CanSeek)
+                 return false;
+ 
+             long initialPos = stream.Position;
++            long remainingLong = stream.Length - initialPos;
++
++            if (remainingLong <= 0 || remainingLong > int.MaxValue)
++                return false;
++
++            int remaining = (int)remainingLong;
+ 
+             try
+             {
+-                using (var buffer = SixLabors.ImageSharp.Configuration.Default.MemoryAllocator.Allocate<byte>((int)stream.Length))
++                if (stream is MemoryStream memoryStream && memoryStream.TryGetBuffer(out ArraySegment<byte> segment))
+                 {
+-                    stream.ReadExactly(buffer.Memory.Span);
++                    stbiImage = Stbi.LoadFromMemory(segment.AsSpan((int)initialPos, remaining), 4);
++                    stream.Position = stream.Length;
++                    return true;
++                }
+ 
+-                    using (var stbiImage = Stbi.LoadFromMemory(buffer.Memory.Span, 4))
+-                    {
+-                        image = Image.LoadPixelData(MemoryMarshal.Cast<byte, TPixel>(stbiImage.Data), stbiImage.Width, stbiImage.Height);
+-                        return true;
+-                    }
++                byte* buffer = (byte*)NativeMemory.Alloc((nuint)remaining);
++
++                try
++                {
++                    var span = new Span<byte>(buffer, remaining);
++                    stream.ReadExactly(span);
++                    stbiImage = Stbi.LoadFromMemory(span, 4);
++                    return true;
++                }
++                finally
++                {
++                    NativeMemory.Free(buffer);
+                 }
+             }
+             catch (Exception e)
+@@ -132,11 +200,15 @@ private static bool loadUsingStbi<TPixel>(Stream stream, [CanBeNull] out Image<T
+         /// </summary>
+         internal TextureUpload()
+         {
++            if (GetType() == typeof(TextureUpload))
++                GC.SuppressFinalize(this);
+         }
+ 
++        ~TextureUpload() => Dispose(false);
++
+         #region IDisposable Support
+ 
+-        private bool disposed;
++        private int disposed;
+ 
+         public void Dispose()
+         {
+@@ -144,15 +216,23 @@ public void Dispose()
+             GC.SuppressFinalize(this);
+         }
+ 
+-        protected virtual void Dispose(bool isDisposing)
++        protected virtual unsafe void Dispose(bool isDisposing)
+         {
+-            if (disposed)
++            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                 return;
+ 
+-            image?.Dispose();
+-            pixelMemory.Dispose();
++            if (isDisposing)
++            {
++                image?.Dispose();
++                pixelMemory.Dispose();
++                stbiImage?.Dispose();
++            }
+ 
+-            disposed = true;
++            if (alignedNativeBuffer != null)
++            {
++                NativeMemory.AlignedFree(alignedNativeBuffer);
++                alignedNativeBuffer = null;
++            }
+         }
+ 
+         #endregion
+diff --git a/osu.Framework/IO/Stores/FontStore.cs b/osu.Framework/IO/Stores/FontStore.cs
+index 9dde96faf..a1fef414f 100644
+--- a/osu.Framework/IO/Stores/FontStore.cs
++++ b/osu.Framework/IO/Stores/FontStore.cs
+@@ -56,8 +56,8 @@ public FontStore(IRenderer renderer, IResourceStore<TextureUpload> store = null,
+         }
+ 
+         internal FontStore(IRenderer renderer, IResourceStore<TextureUpload> store = null, float scaleAdjust = 100, bool useAtlas = false, Storage cacheStorage = null,
+-                           TextureFilteringMode filteringMode = TextureFilteringMode.Linear)
+-            : base(renderer, store, scaleAdjust: scaleAdjust, useAtlas: useAtlas, filteringMode: filteringMode)
++                           TextureFilteringMode filteringMode = TextureFilteringMode.Linear, int maxAtlasSize = 1024)
++            : base(renderer, store, scaleAdjust: scaleAdjust, useAtlas: useAtlas, filteringMode: filteringMode, maxAtlasSize: maxAtlasSize)
+         {
+             this.cacheStorage = cacheStorage;
+         }
+diff --git a/osu.Framework/Platform/Apple/AppleTextureLoaderStore.cs b/osu.Framework/Platform/Apple/AppleTextureLoaderStore.cs
+index daaf511fb..4d19694a9 100644
+--- a/osu.Framework/Platform/Apple/AppleTextureLoaderStore.cs
++++ b/osu.Framework/Platform/Apple/AppleTextureLoaderStore.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Diagnostics;
+ using System.Runtime.InteropServices;
+ using osu.Framework.Graphics.Textures;
+ using osu.Framework.IO.Stores;
+@@ -16,22 +15,66 @@ namespace osu.Framework.Platform.Apple
+ {
+     internal abstract class AppleTextureLoaderStore : TextureLoaderStore
+     {
++        private static class CachedColorSpace
++        {
++            public static readonly CGColorSpace DeviceRGB = CGColorSpace.CreateDeviceRGB();
++        }
++
+         protected AppleTextureLoaderStore(IResourceStore<byte[]> store)
+             : base(store)
+         {
+         }
+ 
++        internal static unsafe TextureUpload TextureUploadFromCGImage(CGImage cgImage)
++        {
++            var buffer = decodeImage(cgImage);
++            try
++            {
++                nuint rowSize = buffer.Width * 4;
++                if (buffer.BytesPerRow != rowSize)
++                {
++                    // TextureUpload expects tightly packed rows.
++                    for (nuint y = 1; y < buffer.Height; y++)
++                        Buffer.MemoryCopy(buffer.Data + y * buffer.BytesPerRow, buffer.Data + y * rowSize, rowSize, rowSize);
++                }
++
++                return new TextureUpload((Rgba32*)buffer.Data, (int)buffer.Width, (int)buffer.Height);
++            }
++            catch
++            {
++                NativeMemory.AlignedFree(buffer.Data);
++                throw;
++            }
++        }
++
+         internal static unsafe Image<TPixel> ImageFromCGImage<TPixel>(CGImage cgImage)
+             where TPixel : unmanaged, IPixel<TPixel>
+         {
+-            int width = (int)cgImage.Width;
+-            int height = (int)cgImage.Height;
++            var buffer = decodeImage(cgImage);
++            try
++            {
++                var image = new Image<TPixel>((int)buffer.Width, (int)buffer.Height);
++                for (int i = 0; i < image.Height; i++)
++                {
++                    var row = new ReadOnlySpan<TPixel>(buffer.Data + (nuint)i * buffer.BytesPerRow, image.Width);
++                    row.CopyTo(image.DangerousGetPixelRowMemory(i).Span);
++                }
++
++                return image;
++            }
++            finally
++            {
++                NativeMemory.AlignedFree(buffer.Data);
++            }
++        }
+ 
++        private static unsafe vImage_Buffer decodeImage(CGImage cgImage)
++        {
+             var format = new vImage_CGImageFormat
+             {
+                 BitsPerComponent = 8,
+                 BitsPerPixel = 32,
+-                ColorSpace = CGColorSpace.CreateDeviceRGB(),
++                ColorSpace = CachedColorSpace.DeviceRGB,
+                 // notably, macOS & iOS generally use premultiplied alpha when rendering image to pixels via CGBitmapContext or otherwise,
+                 // but vImage offers rendering as straight alpha by specifying Last instead of PremultipliedLast.
+                 BitmapInfo = (CGBitmapInfo)CGImageAlphaInfo.Last,
+@@ -42,28 +85,25 @@ internal static unsafe Image<TPixel> ImageFromCGImage<TPixel>(CGImage cgImage)
+             vImage_Buffer accImage = default;
+ 
+             // perform initial call to retrieve preferred alignment and bytes-per-row values for the given image dimensions.
+-            nuint alignment = (nuint)vImage.Init(&accImage, (uint)height, (uint)width, 32, vImage_Flags.NoAllocate);
+-            Debug.Assert(alignment > 0);
+-
+-            // allocate aligned memory region to contain image pixel data.
+-            nuint bytesPerRow = accImage.BytesPerRow;
+-            nuint bytesCount = bytesPerRow * accImage.Height;
+-            accImage.Data = (byte*)NativeMemory.AlignedAlloc(bytesCount, alignment);
++            long alignmentResult = (long)vImage.Init(&accImage, (uint)cgImage.Height, (uint)cgImage.Width, 32, vImage_Flags.NoAllocate);
++            if (alignmentResult <= 0)
++                throw new InvalidOperationException($"vImageBuffer_Init failed with error {(vImage_Error)alignmentResult}.");
+ 
+-            var result = vImage.InitWithCGImage(&accImage, &format, null, cgImage.Handle, vImage_Flags.NoAllocate);
+-            Debug.Assert(result == vImage_Error.NoError);
++            accImage.Data = (byte*)NativeMemory.AlignedAlloc(accImage.BytesPerRow * accImage.Height, (nuint)alignmentResult);
+ 
+-            var image = new Image<TPixel>(width, height);
++            try
++            {
++                var result = vImage.InitWithCGImage(&accImage, &format, null, cgImage.Handle, vImage_Flags.NoAllocate);
++                if (result != vImage_Error.NoError)
++                    throw new InvalidOperationException($"vImageBuffer_InitWithCGImage failed with error {result}.");
+ 
+-            for (int i = 0; i < height; i++)
++                return accImage;
++            }
++            catch
+             {
+-                var imageRow = image.DangerousGetPixelRowMemory(i);
+-                var dataRow = new ReadOnlySpan<TPixel>(&accImage.Data[(int)bytesPerRow * i], width);
+-                dataRow.CopyTo(imageRow.Span);
++                NativeMemory.AlignedFree(accImage.Data);
++                throw;
+             }
+-
+-            NativeMemory.AlignedFree(accImage.Data);
+-            return image;
+         }
+     }
+ }
+diff --git a/osu.Framework/Platform/MacOS/MacOSGameHost.cs b/osu.Framework/Platform/MacOS/MacOSGameHost.cs
+index 55da66791..a5a46585b 100644
+--- a/osu.Framework/Platform/MacOS/MacOSGameHost.cs
++++ b/osu.Framework/Platform/MacOS/MacOSGameHost.cs
+@@ -7,6 +7,7 @@
+ using System.Collections.Generic;
+ using System.IO;
+ using System.Linq;
++using System.Runtime.InteropServices;
+ using osu.Framework.Graphics.Textures;
+ using osu.Framework.Input;
+ using osu.Framework.Input.Bindings;
+@@ -45,7 +46,9 @@ public override IEnumerable<string> UserStoragePaths
+         protected override ReadableKeyCombinationProvider CreateReadableKeyCombinationProvider() => new MacOSReadableKeyCombinationProvider();
+ 
+         public override IResourceStore<TextureUpload> CreateTextureLoaderStore(IResourceStore<byte[]> underlyingStore)
+-            => new MacOSTextureLoaderStore(underlyingStore);
++            => RuntimeInformation.ProcessArchitecture == Architecture.Arm64
++                ? base.CreateTextureLoaderStore(underlyingStore)
++                : new MacOSTextureLoaderStore(underlyingStore);
+ 
+         public override bool PresentFileExternally(string filename)
+         {
+diff --git a/osu.Framework/Platform/MacOS/MacOSTextureLoaderStore.cs b/osu.Framework/Platform/MacOS/MacOSTextureLoaderStore.cs
+index 17c286b04..42e8b283b 100644
+--- a/osu.Framework/Platform/MacOS/MacOSTextureLoaderStore.cs
++++ b/osu.Framework/Platform/MacOS/MacOSTextureLoaderStore.cs
+@@ -3,6 +3,7 @@
+ 
+ using System;
+ using System.IO;
++using osu.Framework.Graphics.Textures;
+ using osu.Framework.IO.Stores;
+ using osu.Framework.Platform.Apple;
+ using osu.Framework.Platform.Apple.Native;
+@@ -18,7 +19,7 @@ public MacOSTextureLoaderStore(IResourceStore<byte[]> store)
+         {
+         }
+ 
+-        protected override unsafe Image<TPixel> ImageFromStream<TPixel>(Stream stream)
++        protected override unsafe TextureUpload CreateTextureUpload(Stream stream)
+         {
+             using (NSAutoreleasePool.Init())
+             {
+@@ -33,7 +34,7 @@ protected override unsafe Image<TPixel> ImageFromStream<TPixel>(Stream stream)
+                     throw new ArgumentException($"{nameof(Image)} could not be created from {nameof(stream)}.");
+ 
+                 var cgImage = nsImage.CGImage;
+-                return ImageFromCGImage<TPixel>(cgImage);
++                return TextureUploadFromCGImage(cgImage);
+             }
+         }
+     }
