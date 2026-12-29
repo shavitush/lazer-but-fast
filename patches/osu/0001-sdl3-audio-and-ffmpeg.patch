@@ -1,0 +1,1268 @@
+From 0e1dd210c7d52cee1758a4f3afc6e35ab989ee99 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:23:23 +0200
+Subject: [PATCH] Audio: migrate from BASS to SDL3 audio, FFmpeg, and native
+ osu_audio
+
+- Replace ManagedBass usage across AudioFilter, AfToggleSection, AudioCheckUtils, beatmap audio verifier checks, and tests with osu.Framework SDL3/FFmpeg APIs.
+- Remove obsolete BASS-specific settings, MigrateNewAudioDialog, AudioUseExperimentalWasapi, and hardcoded Windows BASS platform offsets in FramedBeatmapClock.
+- Resolve and package target-RID FFmpeg 7.1.1 and osu_audio native libraries on osu.Desktop publish.
+- Replace track adjustments atomically in MusicController.ResetTrackAdjustments.
+---
+ osu.Desktop/osu.Desktop.csproj                | 44 ++++++++++
+ .../Editing/Checks/CheckAudioQualityTest.cs   |  6 --
+ .../Checks/CheckDelayedHitsoundsTest.cs       |  5 --
+ .../Checks/CheckHitsoundsFormatTest.cs        |  6 --
+ .../Editing/Checks/CheckSongFormatTest.cs     |  6 --
+ .../Checks/CheckTooShortAudioFilesTest.cs     |  6 --
+ .../Visual/Audio/TestSceneAudioFilter.cs      |  4 +-
+ .../Visual/Menus/TestSceneIntroIntegrity.cs   |  2 +-
+ .../TestSceneMigrateAudioDialog.cs            | 39 ---------
+ osu.Game/Audio/Effects/AudioFilter.cs         | 85 ++++++-------------
+ osu.Game/Beatmaps/FramedBeatmapClock.cs       | 54 +-----------
+ .../Configuration/MigrateNewAudioDialog.cs    | 69 ---------------
+ osu.Game/Localisation/AudioSettingsStrings.cs | 10 ---
+ osu.Game/OsuGame.cs                           | 19 -----
+ osu.Game/Overlays/AfToggleSection.cs          | 26 +++---
+ osu.Game/Overlays/MusicController.cs          | 13 ++-
+ .../Sections/Audio/AudioDevicesSettings.cs    | 71 ++--------------
+ .../Rulesets/Edit/Checks/CheckAudioQuality.cs |  4 +-
+ .../Edit/Checks/CheckHitsoundsFormat.cs       | 15 +---
+ .../Rulesets/Edit/Checks/CheckSongFormat.cs   | 15 +---
+ .../Edit/Checks/CheckTooShortAudioFiles.cs    | 13 +--
+ .../Edit/Checks/Components/AudioCheckUtils.cs | 35 +++-----
+ .../Rulesets/UI/FrameStabilityContainer.cs    | 15 ++--
+ .../Screens/Play/FailAnimationContainer.cs    |  4 +-
+ osu.Game/Screens/Play/PlayerLoader.cs         |  4 +-
+ osu.Game/Screens/Play/ReplayFailIndicator.cs  |  4 +-
+ 26 files changed, 133 insertions(+), 441 deletions(-)
+ delete mode 100644 osu.Game.Tests/Visual/UserInterface/TestSceneMigrateAudioDialog.cs
+ delete mode 100644 osu.Game/Configuration/MigrateNewAudioDialog.cs
+
+diff --git a/osu.Desktop/osu.Desktop.csproj b/osu.Desktop/osu.Desktop.csproj
+index 6c5130953d..6821c847a1 100644
+--- a/osu.Desktop/osu.Desktop.csproj
++++ b/osu.Desktop/osu.Desktop.csproj
+@@ -42,4 +42,48 @@
+   <ItemGroup Label="Windows Icons">
+     <Content Include="*.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+   </ItemGroup>
++  <!-- ProjectReference builds of osu.Framework do not inherit RuntimeIdentifier during cross-RID publish. -->
++  <Target Name="_ResolveCrossRidNativeLibs" AfterTargets="ComputeFilesToPublish" Condition="'$(RuntimeIdentifier)' != ''">
++    <PropertyGroup>
++      <_TargetNativeLibsRid>$(RuntimeIdentifier)</_TargetNativeLibsRid>
++      <_FFmpegCrossRidDir Condition="'$(FFmpegNativeDir)' != ''">$(FFmpegNativeDir)</_FFmpegCrossRidDir>
++      <_FFmpegCrossRidDir Condition="'$(_FFmpegCrossRidDir)' == ''">$(MSBuildThisFileDirectory)..\..\osu-framework\osu.Framework.NativeLibs\obj\ffmpeg-native\$(_TargetNativeLibsRid)</_FFmpegCrossRidDir>
++      <_FFmpegEnsureScript>$(MSBuildThisFileDirectory)..\..\osu-framework\osu.Framework.NativeLibs\scripts\ffmpeg\ensure-ffmpeg.sh</_FFmpegEnsureScript>
++      <_OsuAudioCrossRidDir Condition="'$(OsuAudioNativeDir)' != ''">$(OsuAudioNativeDir)</_OsuAudioCrossRidDir>
++      <_OsuAudioCrossRidDir Condition="'$(_OsuAudioCrossRidDir)' == ''">$(MSBuildThisFileDirectory)..\..\osu-framework\osu.Framework.NativeLibs\obj\osu-audio-native\$(_TargetNativeLibsRid)</_OsuAudioCrossRidDir>
++      <_OsuAudioEnsureScript>$(MSBuildThisFileDirectory)..\..\osu-framework\osu.Framework.NativeLibs\scripts\audio\ensure-osu-audio.sh</_OsuAudioEnsureScript>
++      <_CrossFFmpegLib1 Condition="$(_TargetNativeLibsRid.StartsWith('linux'))">libavcodec.so.61</_CrossFFmpegLib1>
++      <_CrossFFmpegLib2 Condition="$(_TargetNativeLibsRid.StartsWith('linux'))">libavformat.so.61</_CrossFFmpegLib2>
++      <_CrossFFmpegLib3 Condition="$(_TargetNativeLibsRid.StartsWith('linux'))">libavutil.so.59</_CrossFFmpegLib3>
++      <_CrossFFmpegLib4 Condition="$(_TargetNativeLibsRid.StartsWith('linux'))">libswscale.so.8</_CrossFFmpegLib4>
++      <_CrossOsuAudioLib Condition="$(_TargetNativeLibsRid.StartsWith('linux'))">libosu_audio.so</_CrossOsuAudioLib>
++      <_CrossFFmpegLib1 Condition="$(_TargetNativeLibsRid.StartsWith('win'))">avcodec-61.dll</_CrossFFmpegLib1>
++      <_CrossFFmpegLib2 Condition="$(_TargetNativeLibsRid.StartsWith('win'))">avformat-61.dll</_CrossFFmpegLib2>
++      <_CrossFFmpegLib3 Condition="$(_TargetNativeLibsRid.StartsWith('win'))">avutil-59.dll</_CrossFFmpegLib3>
++      <_CrossFFmpegLib4 Condition="$(_TargetNativeLibsRid.StartsWith('win'))">swscale-8.dll</_CrossFFmpegLib4>
++      <_CrossOsuAudioLib Condition="$(_TargetNativeLibsRid.StartsWith('win'))">osu_audio.dll</_CrossOsuAudioLib>
++      <_CrossFFmpegLib1 Condition="$(_TargetNativeLibsRid.StartsWith('osx'))">libavcodec.61.dylib</_CrossFFmpegLib1>
++      <_CrossFFmpegLib2 Condition="$(_TargetNativeLibsRid.StartsWith('osx'))">libavformat.61.dylib</_CrossFFmpegLib2>
++      <_CrossFFmpegLib3 Condition="$(_TargetNativeLibsRid.StartsWith('osx'))">libavutil.59.dylib</_CrossFFmpegLib3>
++      <_CrossFFmpegLib4 Condition="$(_TargetNativeLibsRid.StartsWith('osx'))">libswscale.8.dylib</_CrossFFmpegLib4>
++      <_CrossOsuAudioLib Condition="$(_TargetNativeLibsRid.StartsWith('osx'))">libosu_audio.dylib</_CrossOsuAudioLib>
++    </PropertyGroup>
++    <Exec Command="bash &quot;$(_FFmpegEnsureScript)&quot; &quot;$(_TargetNativeLibsRid)&quot; &quot;$(_FFmpegCrossRidDir)&quot;"
++          Condition="'$(_CrossFFmpegLib1)' != '' and (!Exists('$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib1)') or !Exists('$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib2)') or !Exists('$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib3)') or !Exists('$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib4)') or ('$(FFmpegNativeDir)' == '' and !Exists('$(_FFmpegCrossRidDir)/.ffmpeg-7.1.1')))" />
++    <Exec Command="bash &quot;$(_OsuAudioEnsureScript)&quot; &quot;$(_TargetNativeLibsRid)&quot; &quot;$(_OsuAudioCrossRidDir)&quot;"
++          Condition="'$(_CrossOsuAudioLib)' != '' and ('$(OsuAudioNativeDir)' == '' or !Exists('$(_OsuAudioCrossRidDir)/$(_CrossOsuAudioLib)'))" />
++    <ItemGroup Condition="'$(_CrossFFmpegLib1)' != ''">
++      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
++                             Condition="$([System.String]::Copy('%(ResolvedFileToPublish.FullPath)').Contains('ffmpeg-native')) or '%(ResolvedFileToPublish.RelativePath)' == '$(_CrossFFmpegLib1)' or '%(ResolvedFileToPublish.RelativePath)' == '$(_CrossFFmpegLib2)' or '%(ResolvedFileToPublish.RelativePath)' == '$(_CrossFFmpegLib3)' or '%(ResolvedFileToPublish.RelativePath)' == '$(_CrossFFmpegLib4)'" />
++      <ResolvedFileToPublish Include="$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib1)" RelativePath="$(_CrossFFmpegLib1)" CopyToPublishDirectory="PreserveNewest" />
++      <ResolvedFileToPublish Include="$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib2)" RelativePath="$(_CrossFFmpegLib2)" CopyToPublishDirectory="PreserveNewest" />
++      <ResolvedFileToPublish Include="$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib3)" RelativePath="$(_CrossFFmpegLib3)" CopyToPublishDirectory="PreserveNewest" />
++      <ResolvedFileToPublish Include="$(_FFmpegCrossRidDir)/$(_CrossFFmpegLib4)" RelativePath="$(_CrossFFmpegLib4)" CopyToPublishDirectory="PreserveNewest" />
++    </ItemGroup>
++    <ItemGroup Condition="'$(_CrossOsuAudioLib)' != ''">
++      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
++                             Condition="$([System.String]::Copy('%(ResolvedFileToPublish.FullPath)').Contains('osu-audio-native')) or '%(ResolvedFileToPublish.RelativePath)' == '$(_CrossOsuAudioLib)'" />
++      <ResolvedFileToPublish Include="$(_OsuAudioCrossRidDir)/$(_CrossOsuAudioLib)" RelativePath="$(_CrossOsuAudioLib)" CopyToPublishDirectory="PreserveNewest" />
++    </ItemGroup>
++  </Target>
+ </Project>
+diff --git a/osu.Game.Tests/Editing/Checks/CheckAudioQualityTest.cs b/osu.Game.Tests/Editing/Checks/CheckAudioQualityTest.cs
+index c2a712b580..3d1007b096 100644
+--- a/osu.Game.Tests/Editing/Checks/CheckAudioQualityTest.cs
++++ b/osu.Game.Tests/Editing/Checks/CheckAudioQualityTest.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Linq;
+-using ManagedBass;
+ using Moq;
+ using NUnit.Framework;
+ using osu.Framework.Audio.Track;
+@@ -13,7 +12,6 @@
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Tests.Resources;
+ using osu.Game.Tests.Visual;
+-using osuTK.Audio;
+ 
+ namespace osu.Game.Tests.Editing.Checks
+ {
+@@ -34,10 +32,6 @@ public void Setup()
+                     Metadata = new BeatmapMetadata()
+                 }
+             };
+-
+-            // 0 = No output device. This still allows decoding.
+-            if (!Bass.Init(0) && Bass.LastError != Errors.Already)
+-                throw new AudioException("Could not initialize Bass.");
+         }
+ 
+         [Test]
+diff --git a/osu.Game.Tests/Editing/Checks/CheckDelayedHitsoundsTest.cs b/osu.Game.Tests/Editing/Checks/CheckDelayedHitsoundsTest.cs
+index 1cc89587a2..dec2cecef2 100644
+--- a/osu.Game.Tests/Editing/Checks/CheckDelayedHitsoundsTest.cs
++++ b/osu.Game.Tests/Editing/Checks/CheckDelayedHitsoundsTest.cs
+@@ -3,7 +3,6 @@
+ 
+ using System.IO;
+ using System.Linq;
+-using ManagedBass;
+ using Moq;
+ using NUnit.Framework;
+ using NUnit.Framework.Legacy;
+@@ -14,7 +13,6 @@
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Tests.Beatmaps;
+ using osu.Game.Tests.Resources;
+-using osuTK.Audio;
+ 
+ namespace osu.Game.Tests.Editing.Checks
+ {
+@@ -41,9 +39,6 @@ public void SetUp()
+                     }
+                 }
+             };
+-
+-            if (!Bass.Init(0) && Bass.LastError != Errors.Already)
+-                throw new AudioException("Could not initialize Bass.");
+         }
+ 
+         [Test]
+diff --git a/osu.Game.Tests/Editing/Checks/CheckHitsoundsFormatTest.cs b/osu.Game.Tests/Editing/Checks/CheckHitsoundsFormatTest.cs
+index 0a6e045592..f9e2ac8989 100644
+--- a/osu.Game.Tests/Editing/Checks/CheckHitsoundsFormatTest.cs
++++ b/osu.Game.Tests/Editing/Checks/CheckHitsoundsFormatTest.cs
+@@ -3,7 +3,6 @@
+ 
+ using System.IO;
+ using System.Linq;
+-using ManagedBass;
+ using Moq;
+ using NUnit.Framework;
+ using osu.Game.Beatmaps;
+@@ -12,7 +11,6 @@
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Tests.Beatmaps;
+ using osu.Game.Tests.Resources;
+-using osuTK.Audio;
+ 
+ namespace osu.Game.Tests.Editing.Checks
+ {
+@@ -37,10 +35,6 @@ public void Setup()
+                     }
+                 }
+             };
+-
+-            // 0 = No output device. This still allows decoding.
+-            if (!Bass.Init(0) && Bass.LastError != Errors.Already)
+-                throw new AudioException("Could not initialize Bass.");
+         }
+ 
+         [Test]
+diff --git a/osu.Game.Tests/Editing/Checks/CheckSongFormatTest.cs b/osu.Game.Tests/Editing/Checks/CheckSongFormatTest.cs
+index aab634a47f..87855a54e0 100644
+--- a/osu.Game.Tests/Editing/Checks/CheckSongFormatTest.cs
++++ b/osu.Game.Tests/Editing/Checks/CheckSongFormatTest.cs
+@@ -3,7 +3,6 @@
+ 
+ using System.IO;
+ using System.Linq;
+-using ManagedBass;
+ using Moq;
+ using NUnit.Framework;
+ using osu.Game.Beatmaps;
+@@ -12,7 +11,6 @@
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Tests.Beatmaps;
+ using osu.Game.Tests.Resources;
+-using osuTK.Audio;
+ 
+ namespace osu.Game.Tests.Editing.Checks
+ {
+@@ -37,10 +35,6 @@ public void Setup()
+                     }
+                 }
+             };
+-
+-            // 0 = No output device. This still allows decoding.
+-            if (!Bass.Init(0) && Bass.LastError != Errors.Already)
+-                throw new AudioException("Could not initialize Bass.");
+         }
+ 
+         [Test]
+diff --git a/osu.Game.Tests/Editing/Checks/CheckTooShortAudioFilesTest.cs b/osu.Game.Tests/Editing/Checks/CheckTooShortAudioFilesTest.cs
+index 5ff786825b..0432d25ac5 100644
+--- a/osu.Game.Tests/Editing/Checks/CheckTooShortAudioFilesTest.cs
++++ b/osu.Game.Tests/Editing/Checks/CheckTooShortAudioFilesTest.cs
+@@ -4,7 +4,6 @@
+ using System.Diagnostics;
+ using System.IO;
+ using System.Linq;
+-using ManagedBass;
+ using Moq;
+ using NUnit.Framework;
+ using NUnit.Framework.Legacy;
+@@ -14,7 +13,6 @@
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Tests.Beatmaps;
+ using osu.Game.Tests.Resources;
+-using osuTK.Audio;
+ 
+ namespace osu.Game.Tests.Editing.Checks
+ {
+@@ -38,10 +36,6 @@ public void Setup()
+                     }
+                 }
+             };
+-
+-            // 0 = No output device. This still allows decoding.
+-            if (!Bass.Init(0) && Bass.LastError != Errors.Already)
+-                throw new AudioException("Could not initialize Bass.");
+         }
+ 
+         [Test]
+diff --git a/osu.Game.Tests/Visual/Audio/TestSceneAudioFilter.cs b/osu.Game.Tests/Visual/Audio/TestSceneAudioFilter.cs
+index d96c19a13e..0045d738ad 100644
+--- a/osu.Game.Tests/Visual/Audio/TestSceneAudioFilter.cs
++++ b/osu.Game.Tests/Visual/Audio/TestSceneAudioFilter.cs
+@@ -3,11 +3,11 @@
+ 
+ #nullable disable
+ 
+-using ManagedBass.Fx;
+ using NUnit.Framework;
+ using osu.Framework.Allocation;
+ using osu.Framework.Audio;
+ using osu.Framework.Audio.Track;
++using osu.Framework.Audio.Mixing.Effects;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+@@ -45,7 +45,7 @@ private void load(AudioManager audio)
+                 Children = new Drawable[]
+                 {
+                     lowPassFilter = new AudioFilter(audio.TrackMixer),
+-                    highPassFilter = new AudioFilter(audio.TrackMixer, BQFType.HighPass),
++                    highPassFilter = new AudioFilter(audio.TrackMixer, BiquadFilterType.HighPass),
+                     lowPassText = new OsuSpriteText
+                     {
+                         Padding = new MarginPadding(20),
+diff --git a/osu.Game.Tests/Visual/Menus/TestSceneIntroIntegrity.cs b/osu.Game.Tests/Visual/Menus/TestSceneIntroIntegrity.cs
+index a5590c79ae..a98eb2136b 100644
+--- a/osu.Game.Tests/Visual/Menus/TestSceneIntroIntegrity.cs
++++ b/osu.Game.Tests/Visual/Menus/TestSceneIntroIntegrity.cs
+@@ -28,7 +28,7 @@ public virtual void TestDeletedFilesRestored()
+             RestartIntro();
+             WaitForMenu();
+ 
+-            AddUntilStep("ensure track is not virtual", () => Intro.Beatmap.Value.Track is TrackBass);
++            AddUntilStep("ensure track is not virtual", () => Intro.Beatmap.Value.Track is AudioTrack);
+         }
+ 
+         protected override bool IntroReliesOnTrack => true;
+diff --git a/osu.Game.Tests/Visual/UserInterface/TestSceneMigrateAudioDialog.cs b/osu.Game.Tests/Visual/UserInterface/TestSceneMigrateAudioDialog.cs
+deleted file mode 100644
+index ef0f24385a..0000000000
+--- a/osu.Game.Tests/Visual/UserInterface/TestSceneMigrateAudioDialog.cs
++++ /dev/null
+@@ -1,39 +0,0 @@
+-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+-// See the LICENCE file in the repository root for full licence text.
+-
+-using NUnit.Framework;
+-using osu.Framework.Testing;
+-using osu.Game.Configuration;
+-using osu.Game.Overlays;
+-
+-namespace osu.Game.Tests.Visual.UserInterface
+-{
+-    public partial class TestSceneMigrateAudioDialog : OsuManualInputManagerTestScene
+-    {
+-        private DialogOverlay overlay = null!;
+-
+-        [SetUpSteps]
+-        public void SetUpSteps()
+-        {
+-            AddStep("create dialog overlay", () => Child = overlay = new DialogOverlay());
+-        }
+-
+-        [Test]
+-        public void TestWasUsing()
+-        {
+-            AddStep("create dialog", () =>
+-            {
+-                overlay.Push(new MigrateNewAudioDialog(true));
+-            });
+-        }
+-
+-        [Test]
+-        public void TestNotUsing()
+-        {
+-            AddStep("create dialog", () =>
+-            {
+-                overlay.Push(new MigrateNewAudioDialog(false));
+-            });
+-        }
+-    }
+-}
+diff --git a/osu.Game/Audio/Effects/AudioFilter.cs b/osu.Game/Audio/Effects/AudioFilter.cs
+index 8db457ae67..611723e5c0 100644
+--- a/osu.Game/Audio/Effects/AudioFilter.cs
++++ b/osu.Game/Audio/Effects/AudioFilter.cs
+@@ -1,8 +1,8 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
+-using ManagedBass.Fx;
+ using osu.Framework.Audio.Mixing;
++using osu.Framework.Audio.Mixing.Effects;
+ using osu.Framework.Graphics;
+ 
+ namespace osu.Game.Audio.Effects
+@@ -11,9 +11,8 @@ public partial class AudioFilter : Component, ITransformableFilter
+     {
+         /// <summary>
+         /// The maximum cutoff frequency that can be used with a low-pass filter.
+-        /// This is equal to nyquist - 1hz.
+         /// </summary>
+-        public const int MAX_LOWPASS_CUTOFF = 22049; // nyquist - 1hz
++        public const int MAX_LOWPASS_CUTOFF = 22049;
+ 
+         /// <summary>
+         /// Whether this filter is currently attached to the audio track and thus applying an adjustment.
+@@ -21,8 +20,7 @@ public partial class AudioFilter : Component, ITransformableFilter
+         public bool IsAttached { get; private set; }
+ 
+         private readonly AudioMixer mixer;
+-        private readonly BQFParameters filter;
+-        private readonly BQFType type;
++        private readonly BiquadFilterEffect filter;
+ 
+         private int cutoff;
+ 
+@@ -43,81 +41,46 @@ public int Cutoff
+         }
+ 
+         /// <summary>
+-        /// A Component that implements a BASS FX BiQuad Filter Effect.
++        /// A Component that implements a BiQuad Filter Effect.
+         /// </summary>
+         /// <param name="mixer">The mixer this effect should be applied to.</param>
+         /// <param name="type">The type of filter (e.g. LowPass, HighPass, etc)</param>
+-        public AudioFilter(AudioMixer mixer, BQFType type = BQFType.LowPass)
++        public AudioFilter(AudioMixer mixer, BiquadFilterType type = BiquadFilterType.LowPass)
+         {
+             this.mixer = mixer;
+-            this.type = type;
+ 
+-            filter = new BQFParameters
++            filter = new BiquadFilterEffect
+             {
+-                lFilter = type,
+-                fBandwidth = 0,
+-                // This allows fCenter to go up to 22049hz (nyquist - 1hz) without overflowing and causing weird filter behaviour (see: https://www.un4seen.com/forum/?topic=19542.0)
+-                fQ = 0.7f
++                FilterType = type,
++                Q = 0.7f
+             };
+ 
+-            cutoff = getInitialCutoff(type);
+-
+-            updateFilter();
+-        }
+-
+-        private int getInitialCutoff(BQFType type)
+-        {
+-            switch (type)
++            cutoff = type switch
+             {
+-                case BQFType.HighPass:
+-                    return 1;
+-
+-                case BQFType.LowPass:
+-                    return MAX_LOWPASS_CUTOFF;
++                BiquadFilterType.HighPass => 1,
++                BiquadFilterType.LowPass => MAX_LOWPASS_CUTOFF,
++                _ => 500
++            };
+ 
+-                default:
+-                    return 500; // A default that should ensure audio remains audible for other filters.
+-            }
++            updateFilter();
+         }
+ 
+         private void updateFilter()
+         {
+-            switch (type)
++            if ((filter.FilterType == BiquadFilterType.LowPass && Cutoff >= MAX_LOWPASS_CUTOFF)
++                || (filter.FilterType == BiquadFilterType.HighPass && Cutoff <= 1))
+             {
+-                case BQFType.LowPass:
+-                    // Workaround for weird behaviour when rapidly setting fCenter of a low-pass filter to nyquist - 1hz.
+-                    if (Cutoff >= MAX_LOWPASS_CUTOFF)
+-                    {
+-                        ensureDetached();
+-                        return;
+-                    }
+-
+-                    break;
+-
+-                // Workaround for weird behaviour when rapidly setting fCenter of a high-pass filter to 1hz.
+-                case BQFType.HighPass:
+-                    if (Cutoff <= 1)
+-                    {
+-                        ensureDetached();
+-                        return;
+-                    }
+-
+-                    break;
++                ensureDetached();
++                return;
+             }
+ 
+-            ensureAttached();
+-
+-            filter.fCenter = Cutoff;
+-            mixer.UpdateEffect(filter);
+-        }
++            filter.CenterFrequency = Cutoff;
+ 
+-        private void ensureAttached()
+-        {
+-            if (IsAttached)
+-                return;
+-
+-            mixer.AddEffect(filter);
+-            IsAttached = true;
++            if (!IsAttached)
++            {
++                mixer.AddEffect(filter);
++                IsAttached = true;
++            }
+         }
+ 
+         private void ensureDetached()
+diff --git a/osu.Game/Beatmaps/FramedBeatmapClock.cs b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+index 37b635b3a1..221b0948ee 100644
+--- a/osu.Game/Beatmaps/FramedBeatmapClock.cs
++++ b/osu.Game/Beatmaps/FramedBeatmapClock.cs
+@@ -4,9 +4,7 @@
+ using System;
+ using System.Diagnostics;
+ using System.Linq;
+-using osu.Framework;
+ using osu.Framework.Allocation;
+-using osu.Framework.Audio;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Timing;
+@@ -20,7 +18,7 @@ namespace osu.Game.Beatmaps
+     /// A clock intended to be the single source-of-truth for beatmap timing.
+     ///
+     /// It provides some functionality:
+-    ///  - Optionally applies (and tracks changes of) online, beatmap, user, and platform offsets (see ctor argument applyOffsets).
++    ///  - Optionally applies (and tracks changes of) online, beatmap, and user offsets (see ctor argument applyOffsets).
+     ///  - Adjusts <see cref="Seek"/> operations to account for any applied offsets, seeking in raw "beatmap" time values.
+     ///  - Exposes track length.
+     ///  - Allows changing the source to a new track (for cases like editor track updating).
+@@ -29,7 +27,6 @@ public partial class FramedBeatmapClock : Component, IFrameBasedClock, IAdjustab
+     {
+         private readonly bool applyOffsets;
+ 
+-        private readonly OffsetCorrectionClock? platformOffsetClock;
+         private readonly OffsetCorrectionClock? onlineOffsetClock;
+         private readonly OffsetCorrectionClock? userGlobalOffsetClock;
+         private readonly FramedOffsetClock? userBeatmapOffsetClock;
+@@ -52,11 +49,6 @@ public partial class FramedBeatmapClock : Component, IFrameBasedClock, IAdjustab
+         [Resolved]
+         private IBindable<WorkingBeatmap> beatmap { get; set; } = null!;
+ 
+-        [Resolved]
+-        private AudioManager audioManager { get; set; } = null!;
+-
+-        private Bindable<bool> experimentalAudio = null!;
+-
+         /// <summary>
+         /// Store seek target for any <see cref="Seek"/> performed before <see cref="LoadState.Loaded"/>.
+         /// </summary>
+@@ -84,9 +76,7 @@ public FramedBeatmapClock(bool applyOffsets, bool requireDecoupling, IClock? sou
+ 
+             if (applyOffsets)
+             {
+-                platformOffsetClock = new OffsetCorrectionClock(interpolatedTrack);
+-
+-                onlineOffsetClock = new OffsetCorrectionClock(platformOffsetClock);
++                onlineOffsetClock = new OffsetCorrectionClock(interpolatedTrack);
+ 
+                 // User global offset (set in settings) should also be applied.
+                 userGlobalOffsetClock = new OffsetCorrectionClock(onlineOffsetClock);
+@@ -113,9 +103,6 @@ protected override void LoadComplete()
+                 userAudioOffset = config.GetBindable<double>(OsuSetting.AudioOffset);
+                 userAudioOffset.BindValueChanged(offset => userGlobalOffsetClock.Offset = offset.NewValue, true);
+ 
+-                experimentalAudio = audioManager.UseExperimentalWasapi.GetBoundCopy();
+-                experimentalAudio.BindValueChanged(_ => updatePlatformOffset(), true);
+-
+                 // TODO: this doesn't update when using ChangeSource() to change beatmap.
+                 beatmapOffsetSubscription = realm.RegisterForNotifications(
+                     r => r.All<BeatmapInfo>().Where(b => b.ID == beatmap.Value.BeatmapInfo.ID),
+@@ -139,39 +126,6 @@ protected override void LoadComplete()
+             }
+         }
+ 
+-        /// <summary>
+-        /// Audio timings in general with newer BASS versions don't match stable.
+-        /// This only seems to be required on windows. We need to eventually figure out why, with a bit of luck.
+-        /// </summary>
+-        public const double WINDOWS_BASE_AUDIO_OFFSET = 15;
+-
+-        /// <summary>
+-        /// An additional offset applied to account for experimental mode being much better.
+-        /// </summary>
+-        public const double WINDOWS_EXPERIMENTAL_AUDIO_OFFSET = -25;
+-
+-        private void updatePlatformOffset()
+-        {
+-            if (!applyOffsets)
+-                return;
+-
+-            Debug.Assert(platformOffsetClock != null);
+-
+-            switch (RuntimeInfo.OS)
+-            {
+-                case RuntimeInfo.Platform.Windows:
+-                    platformOffsetClock.Offset = WINDOWS_BASE_AUDIO_OFFSET;
+-
+-                    if (audioManager.UseExperimentalWasapi.Value)
+-                        platformOffsetClock.Offset += WINDOWS_EXPERIMENTAL_AUDIO_OFFSET;
+-                    return;
+-
+-                default:
+-                    platformOffsetClock.Offset = 0;
+-                    break;
+-            }
+-        }
+-
+         protected override void Update()
+         {
+             base.Update();
+@@ -192,9 +146,8 @@ public double TotalAppliedOffset
+                 Debug.Assert(userGlobalOffsetClock != null);
+                 Debug.Assert(userBeatmapOffsetClock != null);
+                 Debug.Assert(onlineOffsetClock != null);
+-                Debug.Assert(platformOffsetClock != null);
+ 
+-                return userGlobalOffsetClock.RateAdjustedOffset + userBeatmapOffsetClock.Offset + onlineOffsetClock.RateAdjustedOffset + platformOffsetClock.RateAdjustedOffset;
++                return userGlobalOffsetClock.RateAdjustedOffset + userBeatmapOffsetClock.Offset + onlineOffsetClock.RateAdjustedOffset;
+             }
+         }
+ 
+@@ -274,7 +227,6 @@ public string GetSnapshot()
+         {
+             return
+                 $"originalSource: {output(Source)}\n" +
+-                $"platformOffsetClock: {output(platformOffsetClock)}\n" +
+                 $"onlineOffsetClock: {output(onlineOffsetClock)}\n" +
+                 $"userGlobalOffsetClock: {output(userGlobalOffsetClock)}\n" +
+                 $"userBeatmapOffsetClock: {output(userBeatmapOffsetClock)}\n" +
+diff --git a/osu.Game/Configuration/MigrateNewAudioDialog.cs b/osu.Game/Configuration/MigrateNewAudioDialog.cs
+deleted file mode 100644
+index f138801a6c..0000000000
+--- a/osu.Game/Configuration/MigrateNewAudioDialog.cs
++++ /dev/null
+@@ -1,69 +0,0 @@
+-// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+-// See the LICENCE file in the repository root for full licence text.
+-
+-using osu.Framework.Allocation;
+-using osu.Framework.Graphics;
+-using osu.Framework.Graphics.Containers;
+-using osu.Framework.Graphics.Sprites;
+-using osu.Game.Localisation;
+-using osu.Game.Overlays;
+-using osu.Game.Overlays.Dialog;
+-using osu.Game.Overlays.Settings.Sections.Audio;
+-
+-namespace osu.Game.Configuration
+-{
+-    public partial class MigrateNewAudioDialog : PopupDialog
+-    {
+-        [Cached]
+-        private OverlayColourProvider colourProvider = new OverlayColourProvider(OverlayColourScheme.Purple);
+-
+-        public MigrateNewAudioDialog(bool wasAlreadyUsing)
+-        {
+-            Icon = FontAwesome.Regular.Bell;
+-
+-            if (wasAlreadyUsing)
+-            {
+-                HeaderText = @"New audio engine is now default!";
+-                BodyText =
+-                    $"""
+-                     We recently added a new "Experimental Audio" backend for Windows users to reduce hitsound latency. Due to overwhelmingly positive feedback, this is now the default mode.
+-
+-                     As you were already using this engine, your audio offset has been adjusted to account for an internal offset change (no intervention required).
+-
+-                     If you have any issues, you can switch back to the legacy engine from settings via the "{AudioSettingsStrings.LegacyAudioLabel}" checkbox.
+-                     """;
+-            }
+-            else
+-            {
+-                HeaderText = @"New audio engine has been enabled";
+-                BodyText =
+-                    $"""
+-                     We recently added a new "Experimental Audio" backend for Windows users to reduce hitsound latency. Due to overwhelmingly positive feedback, this is now the default mode.
+-
+-                     If you have any issues, you can switch back to the legacy engine below, or at any time in settings via the "{AudioSettingsStrings.LegacyAudioLabel}" checkbox.
+-                     """;
+-
+-                MainContent.Add(new Container
+-                {
+-                    Margin = new MarginPadding { Top = 20 },
+-                    Anchor = Anchor.Centre,
+-                    Origin = Anchor.Centre,
+-                    Width = 400,
+-                    AutoSizeAxes = Axes.Y,
+-                    Children = new Drawable[]
+-                    {
+-                        new LegacyAudioCheckbox(),
+-                    }
+-                });
+-            }
+-
+-            Buttons = new PopupDialogButton[]
+-            {
+-                new PopupDialogOkButton
+-                {
+-                    Text = BeatmapOverlayStrings.UserContentConfirmButtonText,
+-                },
+-            };
+-        }
+-    }
+-}
+diff --git a/osu.Game/Localisation/AudioSettingsStrings.cs b/osu.Game/Localisation/AudioSettingsStrings.cs
+index 89d416c9de..de10bf437a 100644
+--- a/osu.Game/Localisation/AudioSettingsStrings.cs
++++ b/osu.Game/Localisation/AudioSettingsStrings.cs
+@@ -104,16 +104,6 @@ public static class AudioSettingsStrings
+         /// </summary>
+         public static LocalisableString AdjustBeatmapOffsetAutomaticallyTooltip => new TranslatableString(getKey(@"adjust_beatmap_offset_automatically_tooltip"), @"If enabled, the offset suggested from last play on a beatmap is automatically applied.");
+ 
+-        /// <summary>
+-        /// "Use legacy audio mode"
+-        /// </summary>
+-        public static LocalisableString LegacyAudioLabel => new TranslatableString(getKey(@"legacy_audio_label"), @"Use legacy audio mode");
+-
+-        /// <summary>
+-        /// "Use this if you are experiencing audio issues. Note that audio latency will be higher when this is toggled on."
+-        /// </summary>
+-        public static LocalisableString LegacyAudioTooltip => new TranslatableString(getKey(@"legacy_audio_tooltip"), @"Use this if you are experiencing audio issues. Note that audio latency will be higher when this is toggled on.");
+-
+         private static string getKey(string key) => $@"{prefix}:{key}";
+     }
+ }
+diff --git a/osu.Game/OsuGame.cs b/osu.Game/OsuGame.cs
+index 9bef35b0ae..59148a69c7 100644
+--- a/osu.Game/OsuGame.cs
++++ b/osu.Game/OsuGame.cs
+@@ -1067,7 +1067,6 @@ protected override IDictionary<FrameworkSetting, object> GetFrameworkConfigDefau
+                 { FrameworkSetting.VolumeUniversal, 0.6 },
+                 { FrameworkSetting.VolumeMusic, 0.6 },
+                 { FrameworkSetting.VolumeEffect, 0.6 },
+-                { FrameworkSetting.AudioUseExperimentalWasapi, true },
+             };
+         }
+ 
+@@ -1396,24 +1395,6 @@ private void applyConfigMigrations()
+                     penHandler.Sensitivity.Value = mouseHandler.Sensitivity.Value;
+             }
+ 
+-            if (combined < 20260521 && RuntimeInfo.OS == RuntimeInfo.Platform.Windows)
+-            {
+-                bool wasAlreadyUsing = Audio.UseExperimentalWasapi.Value;
+-
+-                // see application of FramedBeatmapClock.WINDOWS_EXPERIMENTAL_AUDIO_OFFSET in FramedBeatmapClock.
+-                // this basically undoes this new offset assuming that users which have been using this setting for a while
+-                // already have had things tuned.
+-                if (wasAlreadyUsing)
+-                    LocalConfig.SetValue(OsuSetting.AudioOffset, LocalConfig.Get<double>(OsuSetting.AudioOffset) - FramedBeatmapClock.WINDOWS_EXPERIMENTAL_AUDIO_OFFSET);
+-
+-                Audio.UseExperimentalWasapi.Value = true;
+-
+-                // TODO: can be removed 20270101.
+-                // leave the migration but just stop telling users about it. if they haven't been playing for this long they are more likely
+-                // to setup offset again, or even have different hardware.
+-                dialogOverlay.Push(new MigrateNewAudioDialog(wasAlreadyUsing));
+-            }
+-
+             if (combined < 20260728)
+             {
+ #pragma warning disable CS0612 // Type or member is obsolete (MenuParallax exists solely to make this migration work, it should not be used anywhere else)
+diff --git a/osu.Game/Overlays/AfToggleSection.cs b/osu.Game/Overlays/AfToggleSection.cs
+index b9aaa0f64e..913346c3f5 100644
+--- a/osu.Game/Overlays/AfToggleSection.cs
++++ b/osu.Game/Overlays/AfToggleSection.cs
+@@ -4,9 +4,9 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Linq;
+-using ManagedBass.Fx;
+ using osu.Framework.Allocation;
+ using osu.Framework.Audio;
++using osu.Framework.Audio.Mixing.Effects;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Sprites;
+@@ -66,9 +66,9 @@ public partial class ToggleSettings : SettingsSubsection
+ 
+             private GlobalActionContainer target = null!;
+ 
+-            private AutoWahParameters autoWahParameters = null!;
+-            private ChorusParameters chorusParameters = null!;
+-            private PhaserParameters phaserParameters = null!;
++            private AutoWahEffect autoWahEffect = null!;
++            private ChorusEffect chorusEffect = null!;
++            private PhaserEffect phaserEffect = null!;
+             private Bindable<double> balanceAdjustment = null!;
+ 
+             private Sprite? dvdLogo;
+@@ -86,9 +86,9 @@ public partial class ToggleSettings : SettingsSubsection
+             [BackgroundDependencyLoader]
+             private void load()
+             {
+-                autoWahParameters = new AutoWahParameters { fDryMix = 0.5f, fWetMix = 0.5f };
+-                chorusParameters = new ChorusParameters { fDryMix = 0.5f, fWetMix = 0.5f };
+-                phaserParameters = new PhaserParameters { fDryMix = 0.5f, fWetMix = 0.5f };
++                autoWahEffect = new AutoWahEffect { DryMix = 0.5f, WetMix = 0.5f };
++                chorusEffect = new ChorusEffect { DryMix = 0.5f, WetMix = 0.5f };
++                phaserEffect = new PhaserEffect { DryMix = 0.5f, WetMix = 0.5f };
+                 balanceAdjustment = new Bindable<double>(1);
+ 
+                 audio = game.Audio;
+@@ -268,23 +268,23 @@ private void reset()
+                     val =>
+                     {
+                         if (val.NewValue)
+-                            audio.TrackMixer.AddEffect(chorusParameters);
++                            audio.TrackMixer.AddEffect(chorusEffect);
+                         else
+-                            audio.TrackMixer.RemoveEffect(chorusParameters);
++                            audio.TrackMixer.RemoveEffect(chorusEffect);
+                     },
+                     val =>
+                     {
+                         if (val.NewValue)
+-                            audio.TrackMixer.AddEffect(autoWahParameters);
++                            audio.TrackMixer.AddEffect(autoWahEffect);
+                         else
+-                            audio.TrackMixer.RemoveEffect(autoWahParameters);
++                            audio.TrackMixer.RemoveEffect(autoWahEffect);
+                     },
+                     val =>
+                     {
+                         if (val.NewValue)
+-                            audio.TrackMixer.AddEffect(phaserParameters);
++                            audio.TrackMixer.AddEffect(phaserEffect);
+                         else
+-                            audio.TrackMixer.RemoveEffect(phaserParameters);
++                            audio.TrackMixer.RemoveEffect(phaserEffect);
+                     },
+ 
+                     // game blinks at you
+diff --git a/osu.Game/Overlays/MusicController.cs b/osu.Game/Overlays/MusicController.cs
+index 9c67122920..6dc7e60970 100644
+--- a/osu.Game/Overlays/MusicController.cs
++++ b/osu.Game/Overlays/MusicController.cs
+@@ -577,19 +577,18 @@ public bool ApplyModTrackAdjustments
+         /// </remarks>
+         public void ResetTrackAdjustments()
+         {
+-            // todo: we probably want a helper method rather than this.
+-            CurrentTrack.RemoveAllAdjustments(AdjustableProperty.Balance);
+-            CurrentTrack.RemoveAllAdjustments(AdjustableProperty.Frequency);
+-            CurrentTrack.RemoveAllAdjustments(AdjustableProperty.Tempo);
+-            CurrentTrack.RemoveAllAdjustments(AdjustableProperty.Volume);
++            AudioAdjustments? nextAdjustments = null;
+ 
+             if (applyModTrackAdjustments)
+             {
+-                CurrentTrack.BindAdjustments(modTrackAdjustments = new AudioAdjustments());
++                nextAdjustments = new AudioAdjustments();
+ 
+                 foreach (var mod in mods.Value.OfType<IApplicableToTrack>())
+-                    mod.ApplyToTrack(modTrackAdjustments);
++                    mod.ApplyToTrack(nextAdjustments);
+             }
++
++            modTrackAdjustments = nextAdjustments;
++            CurrentTrack.ReplaceAllAdjustments(nextAdjustments);
+         }
+     }
+ 
+diff --git a/osu.Game/Overlays/Settings/Sections/Audio/AudioDevicesSettings.cs b/osu.Game/Overlays/Settings/Sections/Audio/AudioDevicesSettings.cs
+index 13019459fd..bf3b5582d3 100644
+--- a/osu.Game/Overlays/Settings/Sections/Audio/AudioDevicesSettings.cs
++++ b/osu.Game/Overlays/Settings/Sections/Audio/AudioDevicesSettings.cs
+@@ -4,10 +4,7 @@
+ using osu.Framework.Allocation;
+ using osu.Framework.Audio;
+ using osu.Framework.Graphics;
+-using System.Collections.Generic;
+ using System.Linq;
+-using osu.Framework;
+-using osu.Framework.Bindables;
+ using osu.Framework.Extensions.ObjectExtensions;
+ using osu.Framework.Localisation;
+ using osu.Game.Graphics.UserInterfaceV2;
+@@ -24,8 +21,6 @@ public partial class AudioDevicesSettings : SettingsSubsection
+ 
+         private AudioDeviceDropdown dropdown = null!;
+ 
+-        private FormCheckBox? legacyAudio;
+-
+         [BackgroundDependencyLoader]
+         private void load()
+         {
+@@ -40,16 +35,6 @@ private void load()
+                 },
+             };
+ 
+-            if (RuntimeInfo.OS == RuntimeInfo.Platform.Windows)
+-            {
+-                Add(new SettingsItemV2(legacyAudio = new LegacyAudioCheckbox())
+-                {
+-                    Keywords = new[] { "wasapi", "latency", "exclusive", "legacy", "experimental" },
+-                });
+-
+-                legacyAudio.Current.ValueChanged += _ => onDeviceChanged(string.Empty);
+-            }
+-
+             audio.OnNewDevice += onDeviceChanged;
+             audio.OnLostDevice += onDeviceChanged;
+             dropdown.Current = audio.AudioDevice;
+@@ -61,24 +46,11 @@ private void load()
+ 
+         private void updateItems()
+         {
+-            var deviceItems = new List<string> { string.Empty };
+-            deviceItems.AddRange(audio.AudioDeviceNames);
+-
+-            string preferredDeviceName = audio.AudioDevice.Value;
+-            if (deviceItems.All(kv => kv != preferredDeviceName))
+-                deviceItems.Add(preferredDeviceName);
+-
+-            // The option dropdown for audio device selection lists all audio
+-            // device names. Dropdowns, however, may not have multiple identical
+-            // keys. Thus, we remove duplicate audio device names from
+-            // the dropdown. BASS does not give us a simple mechanism to select
+-            // specific audio devices in such a case anyways. Such
+-            // functionality would require involved OS-specific code.
+-            dropdown.Items = deviceItems
+-                             // Dropdown doesn't like null items. Somehow we are seeing some arrive here (see https://github.com/ppy/osu/issues/21271)
+-                             .Where(i => i.IsNotNull())
+-                             .Distinct()
+-                             .ToList();
++            dropdown.Items = audio.AudioDeviceNames.Prepend(string.Empty)
++                                  .Append(audio.AudioDevice.Value)
++                                  .Where(name => name.IsNotNull())
++                                  .Distinct()
++                                  .ToList();
+         }
+ 
+         protected override void Dispose(bool isDisposing)
+@@ -98,37 +70,4 @@ protected override LocalisableString GenerateItemText(string item)
+                 => string.IsNullOrEmpty(item) ? CommonStrings.Default : base.GenerateItemText(item);
+         }
+     }
+-
+-    public partial class LegacyAudioCheckbox : FormCheckBox
+-    {
+-        private Bindable<bool> configExperimentalAudio = null!;
+-
+-        public LegacyAudioCheckbox()
+-        {
+-            Caption = AudioSettingsStrings.LegacyAudioLabel;
+-            HintText = AudioSettingsStrings.LegacyAudioTooltip;
+-        }
+-
+-        [BackgroundDependencyLoader]
+-        private void load(AudioManager audio)
+-        {
+-            configExperimentalAudio = audio.UseExperimentalWasapi.GetBoundCopy();
+-        }
+-
+-        protected override void LoadComplete()
+-        {
+-            base.LoadComplete();
+-
+-            // Manual two-way binding because we're inverting what the framework exposes.
+-            Current.ValueChanged += legacy =>
+-            {
+-                configExperimentalAudio.Value = !legacy.NewValue;
+-            };
+-
+-            configExperimentalAudio.BindValueChanged(experimental =>
+-            {
+-                Current.Value = !experimental.NewValue;
+-            }, true);
+-        }
+-    }
+ }
+diff --git a/osu.Game/Rulesets/Edit/Checks/CheckAudioQuality.cs b/osu.Game/Rulesets/Edit/Checks/CheckAudioQuality.cs
+index 26021716a0..c9cc853c80 100644
+--- a/osu.Game/Rulesets/Edit/Checks/CheckAudioQuality.cs
++++ b/osu.Game/Rulesets/Edit/Checks/CheckAudioQuality.cs
+@@ -2,7 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using ManagedBass;
++using osu.Framework.Audio.Decoding;
+ using osu.Game.Rulesets.Edit.Checks.Components;
+ 
+ namespace osu.Game.Rulesets.Edit.Checks
+@@ -41,7 +41,7 @@ public IEnumerable<Issue> Run(BeatmapVerifierContext context)
+             {
+                 // Determine max bitrate based on audio format
+                 var audioFormat = AudioCheckUtils.GetAudioFormatFromFile(context, audioFile);
+-                int upperBitrateLimit = audioFormat.HasFlag(ChannelType.OGG) ? max_bitrate_ogg : max_bitrate_default;
++                int upperBitrateLimit = audioFormat == AudioFormat.Ogg ? max_bitrate_ogg : max_bitrate_default;
+ 
+                 if (track.Bitrate.Value > upperBitrateLimit)
+                     yield return new IssueTemplateTooHighBitrate(this).Create(track.Bitrate.Value, upperBitrateLimit);
+diff --git a/osu.Game/Rulesets/Edit/Checks/CheckHitsoundsFormat.cs b/osu.Game/Rulesets/Edit/Checks/CheckHitsoundsFormat.cs
+index d28de45fe9..999ec80d77 100644
+--- a/osu.Game/Rulesets/Edit/Checks/CheckHitsoundsFormat.cs
++++ b/osu.Game/Rulesets/Edit/Checks/CheckHitsoundsFormat.cs
+@@ -3,8 +3,7 @@
+ 
+ using System.Collections.Generic;
+ using System.IO;
+-using ManagedBass;
+-using osu.Framework.Audio.Callbacks;
++using osu.Framework.Audio.Decoding;
+ using osu.Game.Beatmaps;
+ using osu.Game.Extensions;
+ using osu.Game.Models;
+@@ -50,23 +49,17 @@ public IEnumerable<Issue> Run(BeatmapVerifierContext context)
+                     if (!AudioCheckUtils.HasAudioExtension(file.Filename) || !probablyHasAudioData(data))
+                         continue;
+ 
+-                    var fileCallbacks = new FileCallbacks(new DataStreamFileProcedures(data));
+-                    int decodeStream = Bass.CreateStream(StreamSystem.NoBuffer, BassFlags.Decode, fileCallbacks.Callbacks, fileCallbacks.Handle);
++                    var audioFormat = AudioCheckUtils.GetAudioFormat(data);
+ 
+-                    // If the format is not supported by BASS
+-                    if (decodeStream == 0)
++                    if (audioFormat == AudioFormat.Unknown)
+                     {
+                         yield return new IssueTemplateFormatUnsupported(this).Create(file.Filename);
+ 
+                         continue;
+                     }
+ 
+-                    var audioInfo = Bass.ChannelGetInfo(decodeStream);
+-
+-                    if ((audioInfo.ChannelType & ChannelType.Wave) == 0 && audioInfo.ChannelType != ChannelType.OGG)
++                    if (audioFormat is not (AudioFormat.Wave or AudioFormat.Ogg))
+                         yield return new IssueTemplateIncorrectFormat(this).Create(file.Filename);
+-
+-                    Bass.StreamFree(decodeStream);
+                 }
+             }
+         }
+diff --git a/osu.Game/Rulesets/Edit/Checks/CheckSongFormat.cs b/osu.Game/Rulesets/Edit/Checks/CheckSongFormat.cs
+index 3f3b95d95b..28faff065f 100644
+--- a/osu.Game/Rulesets/Edit/Checks/CheckSongFormat.cs
++++ b/osu.Game/Rulesets/Edit/Checks/CheckSongFormat.cs
+@@ -2,8 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System.Collections.Generic;
+-using System.Linq;
+-using ManagedBass;
++using osu.Framework.Audio.Decoding;
+ using osu.Game.Beatmaps;
+ using osu.Game.Rulesets.Edit.Checks.Components;
+ 
+@@ -19,31 +18,23 @@ public class CheckSongFormat : ICheck
+             new IssueTemplateIncorrectFormat(this),
+         };
+ 
+-        private IEnumerable<ChannelType> allowedFormats => new[]
+-        {
+-            ChannelType.MP3,
+-            ChannelType.OGG,
+-        };
+-
+         public IEnumerable<Issue> Run(BeatmapVerifierContext context)
+         {
+             var beatmapSet = context.CurrentDifficulty.Playable.BeatmapInfo.BeatmapSet;
+             var audioFile = beatmapSet?.GetFile(context.CurrentDifficulty.Playable.Metadata.AudioFile);
+ 
+-            if (beatmapSet == null) yield break;
+             if (audioFile == null) yield break;
+ 
+             var audioFormat = AudioCheckUtils.GetAudioFormatFromFile(context, context.CurrentDifficulty.Playable.Metadata.AudioFile);
+ 
+-            // If the format is not supported by BASS
+-            if (audioFormat == 0)
++            if (audioFormat == AudioFormat.Unknown)
+             {
+                 yield return new IssueTemplateFormatUnsupported(this).Create(audioFile.Filename);
+ 
+                 yield break;
+             }
+ 
+-            if (!allowedFormats.Contains(audioFormat))
++            if (audioFormat is not (AudioFormat.Mp3 or AudioFormat.Ogg))
+                 yield return new IssueTemplateIncorrectFormat(this).Create(audioFile.Filename);
+         }
+ 
+diff --git a/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs b/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs
+index 563e18848b..a98835ddb5 100644
+--- a/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs
++++ b/osu.Game/Rulesets/Edit/Checks/CheckTooShortAudioFiles.cs
+@@ -3,8 +3,7 @@
+ 
+ using System.Collections.Generic;
+ using System.IO;
+-using ManagedBass;
+-using osu.Framework.Audio.Callbacks;
++using osu.Framework.Audio.Decoding;
+ using osu.Game.Extensions;
+ using osu.Game.Rulesets.Edit.Checks.Components;
+ 
+@@ -31,16 +30,10 @@ public IEnumerable<Issue> Run(BeatmapVerifierContext context)
+                 {
+                     using (Stream data = context.CurrentDifficulty.Working.GetStream(file.File.GetStoragePath()))
+                     {
+-                        if (data == null)
++                        if (data == null || !AudioDecoder.TryProbe(data, out var metadata))
+                             continue;
+ 
+-                        var fileCallbacks = new FileCallbacks(new DataStreamFileProcedures(data));
+-                        int decodeStream = Bass.CreateStream(StreamSystem.NoBuffer, BassFlags.Decode | BassFlags.Prescan, fileCallbacks.Callbacks, fileCallbacks.Handle);
+-
+-                        if (decodeStream == 0) continue;
+-
+-                        long length = Bass.ChannelGetLength(decodeStream);
+-                        double ms = Bass.ChannelBytes2Seconds(decodeStream, length) * 1000;
++                        double ms = metadata.DurationMs;
+ 
+                         // Extremely short audio files do not play on some soundcards, resulting in nothing being heard in-game for some users.
+                         if (ms > 0 && ms < ms_threshold)
+diff --git a/osu.Game/Rulesets/Edit/Checks/Components/AudioCheckUtils.cs b/osu.Game/Rulesets/Edit/Checks/Components/AudioCheckUtils.cs
+index 746f2bf256..6f2504de3f 100644
+--- a/osu.Game/Rulesets/Edit/Checks/Components/AudioCheckUtils.cs
++++ b/osu.Game/Rulesets/Edit/Checks/Components/AudioCheckUtils.cs
+@@ -3,8 +3,7 @@
+ 
+ using System.IO;
+ using System.Linq;
+-using ManagedBass;
+-using osu.Framework.Audio.Callbacks;
++using osu.Framework.Audio.Decoding;
+ using osu.Game.Beatmaps;
+ using osu.Game.Extensions;
+ using osu.Game.Utils;
+@@ -16,26 +15,14 @@ public static class AudioCheckUtils
+         public static bool HasAudioExtension(string filename) => SupportedExtensions.AUDIO_EXTENSIONS.Contains(Path.GetExtension(filename).ToLowerInvariant());
+ 
+         /// <summary>
+-        /// Gets the audio format (ChannelType) from a stream using BASS.
++        /// Gets the audio format from a stream.
+         /// </summary>
+         /// <param name="data">The audio file stream.</param>
+-        /// <returns>The ChannelType of the audio, or <see cref="ChannelType.Unknown"/> if detection fails.</returns>
+-        public static ChannelType GetAudioFormat(Stream data)
++        /// <returns>The <see cref="AudioFormat"/> of the audio, or <see cref="AudioFormat.Unknown"/> if detection fails.</returns>
++        public static AudioFormat GetAudioFormat(Stream data)
+         {
+-            if (data.Length <= 0)
+-                return ChannelType.Unknown;
+-
+-            using (var fileCallbacks = new FileCallbacks(new DataStreamFileProcedures(data)))
+-            {
+-                int decodeStream = Bass.CreateStream(StreamSystem.NoBuffer, BassFlags.Decode, fileCallbacks.Callbacks, fileCallbacks.Handle);
+-                if (decodeStream == 0)
+-                    return ChannelType.Unknown;
+-
+-                var audioInfo = Bass.ChannelGetInfo(decodeStream);
+-                Bass.StreamFree(decodeStream);
+-
+-                return audioInfo.ChannelType;
+-            }
++            AudioDecoder.TryProbeFormat(data, out var format);
++            return format;
+         }
+ 
+         /// <summary>
+@@ -43,17 +30,17 @@ public static ChannelType GetAudioFormat(Stream data)
+         /// </summary>
+         /// <param name="context">The beatmap verifier context.</param>
+         /// <param name="filename">The filename to check.</param>
+-        /// <returns>The ChannelType of the audio file, or <see cref="ChannelType.Unknown"/> if detection fails.</returns>
+-        public static ChannelType GetAudioFormatFromFile(BeatmapVerifierContext context, string filename)
++        /// <returns>The <see cref="AudioFormat"/> of the audio file, or <see cref="AudioFormat.Unknown"/> if detection fails.</returns>
++        public static AudioFormat GetAudioFormatFromFile(BeatmapVerifierContext context, string filename)
+         {
+             var beatmapSet = context.CurrentDifficulty.Playable.BeatmapInfo.BeatmapSet;
+             var audioFile = beatmapSet?.GetFile(filename);
+ 
+-            if (beatmapSet == null || audioFile == null)
+-                return ChannelType.Unknown;
++            if (audioFile == null)
++                return AudioFormat.Unknown;
+ 
+             using (Stream data = context.CurrentDifficulty.Working.GetStream(audioFile.File.GetStoragePath()))
+-                return GetAudioFormat(data);
++                return data != null ? GetAudioFormat(data) : AudioFormat.Unknown;
+         }
+     }
+ }
+diff --git a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
+index 990c1c839b..c137972fac 100644
+--- a/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
++++ b/osu.Game/Rulesets/UI/FrameStabilityContainer.cs
+@@ -26,7 +26,7 @@ public sealed partial class FrameStabilityContainer : Container, IHasReplayHandl
+     {
+         public ReplayInputHandler? ReplayInputHandler { get; set; }
+ 
+-        private int invalidBassTimeLogCount;
++        private int invalidAudioTimeLogCount;
+ 
+         /// <summary>
+         /// The number of CPU milliseconds to spend at most during seek catch-up.
+@@ -160,18 +160,15 @@ private void updateClock()
+             // TODO: replace IsDebugBuild with a framework flag which asserts we are in a test scene, interactively or otherwise.
+             bool allowReferenceClockSeeks = hasReplayAttached || DebugUtils.IsNUnitRunning || DebugUtils.IsDebugBuild || !FrameStablePlayback;
+ 
+-            // This is a hotfix for ongoing bass issues we are trying to resolve (see https://www.un4seen.com/forum/?topic=20482.msg145474#msg145474)
+-            //
+-            // In testing this triggers *very* rarely even when set to super low values (10 ms). The cases we're worried about involve multi-second jumps.
+-            // A difference of more than 500 ms seems like a sane number we should never exceed.
++            // Guard against unexpected multi-second audio clock jumps during gameplay.
+             //
+             // Double-checking against the parent clock ensures we don't accidentally freeze time when the game stutters due to a long running frame.
+             if (!allowReferenceClockSeeks && Math.Abs(proposedTime - referenceClock.CurrentTime) > 500 && game?.Clock.ElapsedFrameTime <= 500)
+             {
+-                if (invalidBassTimeLogCount < 10)
++                if (invalidAudioTimeLogCount < 10)
+                 {
+-                    invalidBassTimeLogCount++;
+-                    Logger.Log("Ignoring likely invalid time value provided by BASS during gameplay");
++                    invalidAudioTimeLogCount++;
++                    Logger.Log("Ignoring likely invalid time value provided by audio clock during gameplay");
+                     Logger.Log($"- provided: {referenceClock.CurrentTime:N2}");
+                     Logger.Log($"- expected: {proposedTime:N2}");
+                 }
+@@ -180,7 +177,7 @@ private void updateClock()
+                 return;
+             }
+ 
+-            invalidBassTimeLogCount = 0;
++            invalidAudioTimeLogCount = 0;
+ 
+             // if the proposed time is the same as the current time, assume that the clock will continue progressing in the same direction as previously.
+             // this avoids spurious flips in direction from -1 to 1 during rewinds.
+diff --git a/osu.Game/Screens/Play/FailAnimationContainer.cs b/osu.Game/Screens/Play/FailAnimationContainer.cs
+index ebb0d77726..303d46fcf0 100644
+--- a/osu.Game/Screens/Play/FailAnimationContainer.cs
++++ b/osu.Game/Screens/Play/FailAnimationContainer.cs
+@@ -3,10 +3,10 @@
+ 
+ using System;
+ using System.Collections.Generic;
+-using ManagedBass.Fx;
+ using osu.Framework.Allocation;
+ using osu.Framework.Audio;
+ using osu.Framework.Audio.Track;
++using osu.Framework.Audio.Mixing.Effects;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.Color4Extensions;
+ using osu.Framework.Graphics;
+@@ -86,7 +86,7 @@ private void load(AudioManager audio, IBindable<WorkingBeatmap> beatmap)
+                     Children = new Drawable[]
+                     {
+                         failLowPassFilter = new AudioFilter(audio.TrackMixer),
+-                        failHighPassFilter = new AudioFilter(audio.TrackMixer, BQFType.HighPass),
++                        failHighPassFilter = new AudioFilter(audio.TrackMixer, BiquadFilterType.HighPass),
+                     },
+                 },
+                 Content,
+diff --git a/osu.Game/Screens/Play/PlayerLoader.cs b/osu.Game/Screens/Play/PlayerLoader.cs
+index 119101da0e..56a12641d1 100644
+--- a/osu.Game/Screens/Play/PlayerLoader.cs
++++ b/osu.Game/Screens/Play/PlayerLoader.cs
+@@ -4,9 +4,9 @@
+ using System;
+ using System.Diagnostics;
+ using System.Threading.Tasks;
+-using ManagedBass.Fx;
+ using osu.Framework.Allocation;
+ using osu.Framework.Audio;
++using osu.Framework.Audio.Mixing.Effects;
+ using osu.Framework.Bindables;
+ using osu.Framework.Development;
+ using osu.Framework.Graphics;
+@@ -631,7 +631,7 @@ private void contentIn(double delayBeforeSideDisplays = 0)
+             AddRangeInternal(new[]
+             {
+                 lowPassFilter = new AudioFilter(audioManager.TrackMixer),
+-                highPassFilter = new AudioFilter(audioManager.TrackMixer, BQFType.HighPass),
++                highPassFilter = new AudioFilter(audioManager.TrackMixer, BiquadFilterType.HighPass),
+             });
+ 
+             lowPassFilter.CutoffTo(1000, 650, Easing.OutQuint);
+diff --git a/osu.Game/Screens/Play/ReplayFailIndicator.cs b/osu.Game/Screens/Play/ReplayFailIndicator.cs
+index 769a84dce4..b33f75b86b 100644
+--- a/osu.Game/Screens/Play/ReplayFailIndicator.cs
++++ b/osu.Game/Screens/Play/ReplayFailIndicator.cs
+@@ -2,10 +2,10 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using ManagedBass.Fx;
+ using osu.Framework.Allocation;
+ using osu.Framework.Audio;
+ using osu.Framework.Audio.Track;
++using osu.Framework.Audio.Mixing.Effects;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+@@ -63,7 +63,7 @@ private void load(OsuColour colours, AudioManager audio, IBindable<WorkingBeatma
+             {
+                 failSample = new SkinnableSound(new SampleInfo(@"Gameplay/failsound")),
+                 failLowPassFilter = new AudioFilter(audio.TrackMixer),
+-                failHighPassFilter = new AudioFilter(audio.TrackMixer, BQFType.HighPass),
++                failHighPassFilter = new AudioFilter(audio.TrackMixer, BiquadFilterType.HighPass),
+                 content = new Container
+                 {
+                     Anchor = Anchor.Centre,
