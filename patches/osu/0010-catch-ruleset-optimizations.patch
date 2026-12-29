@@ -1,0 +1,571 @@
+From 7214975c9a35f07f1374e6bdafeb84ed0b897edb Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:03 +0200
+Subject: [PATCH] Catch: pre-bake Argon blob textures and cut catcher and
+ JuiceStream allocations
+
+Add ArgonBlobTextureCache to pre-bake Argon fruit, droplet, and explosion sprites instead of running per-drawable SDF blob shaders, and cut allocations in ArgonCatcher, CatcherTrailDisplay, and JuiceStream.
+---
+ .../Objects/JuiceStream.cs                    |   7 +-
+ .../Skinning/Argon/ArgonBlobTextureCache.cs   | 211 ++++++++++++++++++
+ .../Skinning/Argon/ArgonCatcher.cs            |   6 +-
+ .../Skinning/Argon/ArgonDropletPiece.cs       |  32 +--
+ .../Skinning/Argon/ArgonFruitPiece.cs         |  38 ++--
+ .../Skinning/Argon/ArgonHitExplosion.cs       |  13 --
+ .../UI/CatcherTrailDisplay.cs                 |  14 +-
+ 7 files changed, 262 insertions(+), 59 deletions(-)
+ create mode 100644 osu.Game.Rulesets.Catch/Skinning/Argon/ArgonBlobTextureCache.cs
+
+diff --git a/osu.Game.Rulesets.Catch/Objects/JuiceStream.cs b/osu.Game.Rulesets.Catch/Objects/JuiceStream.cs
+index 9e7e0b6042..33d26c41ce 100644
+--- a/osu.Game.Rulesets.Catch/Objects/JuiceStream.cs
++++ b/osu.Game.Rulesets.Catch/Objects/JuiceStream.cs
+@@ -154,12 +154,7 @@ public double Duration
+         public SliderPath Path
+         {
+             get => path;
+-            set
+-            {
+-                path.ControlPoints.Clear();
+-                path.ControlPoints.AddRange(value.ControlPoints.Select(c => new PathControlPoint(c.Position, c.Type)));
+-                path.ExpectedDistance.Value = value.ExpectedDistance.Value;
+-            }
++            set => path.CopyFrom(value);
+         }
+ 
+         public double Distance => Path.Distance;
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonBlobTextureCache.cs b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonBlobTextureCache.cs
+new file mode 100644
+index 0000000000..8d1b81a4d3
+--- /dev/null
++++ b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonBlobTextureCache.cs
+@@ -0,0 +1,211 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Runtime.CompilerServices;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Textures;
++using SixLabors.ImageSharp;
++using SixLabors.ImageSharp.PixelFormats;
++
++namespace osu.Game.Rulesets.Catch.Skinning.Argon
++{
++    /// <summary>
++    /// Pre-bakes deterministic circular noise blob sprites and a crisp centre circle into a shared
++    /// per-renderer <see cref="TextureAtlas"/>, replacing per-instance <c>CircularBlob</c> shader UBO draws
++    /// with batched standard textured quads.
++    /// </summary>
++    internal static class ArgonBlobTextureCache
++    {
++        public const int SEED_VARIANT_COUNT = 6;
++
++        private const int blob_texture_size = 112;
++        private const int circle_texture_size = 64;
++        private const float default_frequency = 1.5f;
++        private const float default_amplitude = 0.3f;
++        private const float half_pi = MathF.PI * 0.5f;
++        private const float two_pi = MathF.PI * 2f;
++
++        private static readonly ConditionalWeakTable<IRenderer, RendererCache> caches = new ConditionalWeakTable<IRenderer, RendererCache>();
++
++        public static Texture GetBlob(IRenderer renderer, float innerRadius, int seedVariant)
++        {
++            var cache = caches.GetValue(renderer, static r => new RendererCache(r));
++            int radiusKey = (int)MathF.Round(innerRadius * 1000f);
++            int variant = (int)((uint)seedVariant % SEED_VARIANT_COUNT);
++            return cache.GetOrBakeBlob(radiusKey, innerRadius, variant);
++        }
++
++        public static Texture GetCentreCircle(IRenderer renderer)
++        {
++            var cache = caches.GetValue(renderer, static r => new RendererCache(r));
++            return cache.GetOrBakeCentreCircle();
++        }
++
++        private sealed class RendererCache
++        {
++            private readonly IRenderer renderer;
++            private readonly TextureAtlas atlas;
++            private readonly Dictionary<(int RadiusKey, int Variant), Texture> blobs = new Dictionary<(int, int), Texture>();
++            private readonly object cacheLock = new object();
++            private Texture? centreCircle;
++
++            public RendererCache(IRenderer renderer)
++            {
++                this.renderer = renderer;
++                int atlasSize = Math.Min(1024, renderer.MaxTextureSize);
++                atlas = new TextureAtlas(renderer, atlasSize, atlasSize);
++            }
++
++            public Texture GetOrBakeCentreCircle()
++            {
++                lock (cacheLock)
++                {
++                    if (centreCircle != null)
++                        return centreCircle;
++
++                    var image = new Image<Rgba32>(circle_texture_size, circle_texture_size);
++                    float centre = (circle_texture_size - 1) * 0.5f;
++                    float radius = circle_texture_size * 0.5f - 1.5f;
++
++                    image.ProcessPixelRows(accessor =>
++                    {
++                        for (int y = 0; y < circle_texture_size; y++)
++                        {
++                            Span<Rgba32> row = accessor.GetRowSpan(y);
++                            float dy = y - centre;
++
++                            for (int x = 0; x < circle_texture_size; x++)
++                            {
++                                float dx = x - centre;
++                                float dist = MathF.Sqrt(dx * dx + dy * dy);
++                                float alpha = Math.Clamp(radius - dist + 0.5f, 0f, 1f);
++                                byte a = (byte)MathF.Round(alpha * 255f);
++                                row[x] = new Rgba32(255, 255, 255, a);
++                            }
++                        }
++                    });
++
++                    Texture tex = atlas.Add(circle_texture_size, circle_texture_size)
++                                  ?? renderer.CreateTexture(circle_texture_size, circle_texture_size);
++                    tex.SetData(new TextureUpload(image));
++                    centreCircle = tex;
++                    return tex;
++                }
++            }
++
++            public Texture GetOrBakeBlob(int radiusKey, float innerRadius, int variant)
++            {
++                var key = (radiusKey, variant);
++
++                lock (cacheLock)
++                {
++                    if (blobs.TryGetValue(key, out Texture? existing))
++                        return existing;
++
++                    var rand = new Random(10007 * (variant + 1) + 7919);
++                    float noiseX = (float)(rand.NextDouble() * 1000.0);
++                    float noiseY = (float)(rand.NextDouble() * 1000.0);
++
++                    Image<Rgba32> image = bakeBlobImage(innerRadius, noiseX, noiseY);
++                    Texture tex = atlas.Add(blob_texture_size, blob_texture_size)
++                                  ?? renderer.CreateTexture(blob_texture_size, blob_texture_size);
++                    tex.SetData(new TextureUpload(image));
++                    blobs[key] = tex;
++                    return tex;
++                }
++            }
++        }
++
++        private static Image<Rgba32> bakeBlobImage(float innerRadius, float noisePosX, float noisePosY)
++        {
++            const int size = blob_texture_size;
++            const float invSize = 1f / size;
++            const float texelSize = 1.5f / size;
++            const float complexity = (default_frequency + default_amplitude) * 0.5f + 1.0f;
++            int pointCount = (int)MathF.Ceiling(5.0f * complexity);
++            const float searchRange = 0.1f * complexity;
++            float pathRadius = innerRadius * 0.25f;
++
++            var image = new Image<Rgba32>(size, size);
++
++            image.ProcessPixelRows(accessor =>
++            {
++                for (int y = 0; y < size; y++)
++                {
++                    Span<Rgba32> row = accessor.GetRowSpan(y);
++                    float py = (y + 0.5f) * invSize;
++
++                    for (int x = 0; x < size; x++)
++                    {
++                        float px = (x + 0.5f) * invSize;
++
++                        float pixelAngle = MathF.Atan2(0.5f - py, 0.5f - px) - half_pi;
++                        if (pixelAngle < 0f)
++                            pixelAngle += two_pi;
++
++                        float shortestDistance = 1f;
++                        float startAngle = pixelAngle - searchRange * 0.5f;
++
++                        for (int i = 0; i < pointCount; i++)
++                        {
++                            float angle = startAngle + searchRange * i / pointCount;
++                            (float sinA, float cosA) = MathF.SinCos(angle - half_pi);
++
++                            float noiseValue = noise(noisePosX + cosA * default_frequency, noisePosY + sinA * default_frequency);
++                            float r = 0.5f - pathRadius - texelSize - noiseValue * 0.5f * default_amplitude;
++                            float posX = 0.5f + cosA * r;
++                            float posY = 0.5f + sinA * r;
++
++                            float dx = px - posX;
++                            float dy = py - posY;
++                            float dist = MathF.Sqrt(dx * dx + dy * dy);
++                            if (dist < shortestDistance)
++                                shortestDistance = dist;
++                        }
++
++                        float alpha = smoothstep(texelSize, 0f, shortestDistance - pathRadius);
++                        byte a = (byte)MathF.Round(alpha * 255f);
++                        row[x] = new Rgba32(255, 255, 255, a);
++                    }
++                }
++            });
++
++            return image;
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static float smoothstep(float edge0, float edge1, float x)
++        {
++            float t = Math.Clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
++            return t * t * (3f - 2f * t);
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static float random(float x, float y)
++        {
++            float s = MathF.Sin(x * 12.9898f + y * 78.233f) * 43758.5453123f;
++            return s - MathF.Floor(s);
++        }
++
++        [MethodImpl(MethodImplOptions.AggressiveInlining)]
++        private static float noise(float x, float y)
++        {
++            float ix = MathF.Floor(x);
++            float iy = MathF.Floor(y);
++            float fx = x - ix;
++            float fy = y - iy;
++
++            float a = random(ix, iy);
++            float b = random(ix + 1f, iy);
++            float c = random(ix, iy + 1f);
++            float d = random(ix + 1f, iy + 1f);
++
++            float ux = fx * fx * (3f - 2f * fx);
++            float uy = fy * fy * (3f - 2f * fy);
++
++            return a + (b - a) * ux + (c - a) * uy * (1f - ux) + (d - b) * ux * uy;
++        }
++    }
++}
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonCatcher.cs b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonCatcher.cs
+index 5a788a26fb..4214721a83 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonCatcher.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonCatcher.cs
+@@ -31,7 +31,7 @@ private void load()
+                     Height = 10,
+                     Children = new Drawable[]
+                     {
+-                        new Circle
++                        new FastCircle
+                         {
+                             RelativeSizeAxes = Axes.Both,
+                             Anchor = Anchor.Centre,
+@@ -50,7 +50,7 @@ private void load()
+                             Width = 20,
+                             Height = 1.8f,
+                         },
+-                        new Circle
++                        new FastCircle
+                         {
+                             Name = "bumper left",
+                             Anchor = Anchor.CentreLeft,
+@@ -71,7 +71,7 @@ private void load()
+                             Width = 20,
+                             Height = 1.8f,
+                         },
+-                        new Circle
++                        new FastCircle
+                         {
+                             Name = "bumper right",
+                             Anchor = Anchor.CentreRight,
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonDropletPiece.cs b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonDropletPiece.cs
+index 38fe7916f5..3b51432ab5 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonDropletPiece.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonDropletPiece.cs
+@@ -4,8 +4,8 @@
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+-using osu.Framework.Graphics.Shapes;
+-using osu.Framework.Graphics.UserInterface;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Sprites;
+ using osu.Framework.Utils;
+ using osu.Game.Rulesets.Catch.Skinning.Default;
+ using osu.Game.Rulesets.Catch.UI;
+@@ -24,21 +24,23 @@ internal partial class ArgonDropletPiece : CatchHitObjectPiece
+         private float rotationRandomness;
+ 
+         [BackgroundDependencyLoader]
+-        private void load()
++        private void load(IRenderer renderer)
+         {
+             RelativeSizeAxes = Axes.Both;
+ 
+             const float droplet_scale_down = 0.7f;
+ 
+-            int largeBlobSeed = RNG.Next();
++            var largeBlob = ArgonBlobTextureCache.GetBlob(renderer, 0.5f, RNG.Next(ArgonBlobTextureCache.SEED_VARIANT_COUNT));
++            float baseRotation = RNG.NextSingle(0, 360);
+ 
+-            InternalChildren = new[]
++            InternalChildren = new Drawable[]
+             {
+-                new Circle
++                new Sprite
+                 {
+                     Anchor = Anchor.Centre,
+                     Origin = Anchor.Centre,
+                     Size = new Vector2(20),
++                    Texture = ArgonBlobTextureCache.GetCentreCircle(renderer),
+                 },
+                 layers = new Container
+                 {
+@@ -48,30 +50,30 @@ private void load()
+                     RelativeSizeAxes = Axes.Both,
+                     Children = new Drawable[]
+                     {
+-                        new CircularBlob
++                        new Sprite
+                         {
+                             Anchor = Anchor.Centre,
+                             Origin = Anchor.Centre,
+                             RelativeSizeAxes = Axes.Both,
+                             Blending = BlendingParameters.Additive,
+-                            InnerRadius = 0.5f,
+                             Alpha = 0.15f,
+-                            Seed = largeBlobSeed
++                            Rotation = baseRotation,
++                            Texture = largeBlob,
+                         },
+-                        new CircularBlob
++                        new Sprite
+                         {
+                             Anchor = Anchor.Centre,
+                             Origin = Anchor.Centre,
+                             RelativeSizeAxes = Axes.Both,
+                             Blending = BlendingParameters.Additive,
+-                            InnerRadius = 0.4f,
+                             Alpha = 0.5f,
+                             Scale = new Vector2(0.7f),
+-                            Seed = RNG.Next()
++                            Rotation = RNG.NextSingle(0, 360),
++                            Texture = ArgonBlobTextureCache.GetBlob(renderer, 0.4f, RNG.Next(ArgonBlobTextureCache.SEED_VARIANT_COUNT)),
+                         },
+                     }
+                 },
+-                hyperBorderPiece = new CircularBlob
++                hyperBorderPiece = new Sprite
+                 {
+                     Scale = new Vector2(droplet_scale_down),
+                     Anchor = Anchor.Centre,
+@@ -79,9 +81,9 @@ private void load()
+                     Colour = Catcher.DEFAULT_HYPER_DASH_COLOUR,
+                     RelativeSizeAxes = Axes.Both,
+                     Blending = BlendingParameters.Additive,
+-                    InnerRadius = 0.5f,
+                     Alpha = 0.15f,
+-                    Seed = largeBlobSeed
++                    Rotation = baseRotation,
++                    Texture = largeBlob,
+                 },
+             };
+         }
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonFruitPiece.cs b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonFruitPiece.cs
+index 4b5319e859..3ff9ed6dc8 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonFruitPiece.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonFruitPiece.cs
+@@ -4,8 +4,8 @@
+ using osu.Framework.Allocation;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+-using osu.Framework.Graphics.Shapes;
+-using osu.Framework.Graphics.UserInterface;
++using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Sprites;
+ using osu.Framework.Utils;
+ using osu.Game.Rulesets.Catch.Skinning.Default;
+ using osu.Game.Rulesets.Catch.UI;
+@@ -24,67 +24,69 @@ internal partial class ArgonFruitPiece : CatchHitObjectPiece
+         private float rotationRandomness;
+ 
+         [BackgroundDependencyLoader]
+-        private void load()
++        private void load(IRenderer renderer)
+         {
+             RelativeSizeAxes = Axes.Both;
+ 
+-            int largeBlobSeed = RNG.Next();
++            int largeBlobSeed = RNG.Next(ArgonBlobTextureCache.SEED_VARIANT_COUNT);
++            float baseRotation = RNG.NextSingle(0, 360);
+ 
+-            InternalChildren = new[]
++            InternalChildren = new Drawable[]
+             {
+-                new Circle
++                new Sprite
+                 {
+                     Anchor = Anchor.Centre,
+                     Origin = Anchor.Centre,
+                     Size = new Vector2(20),
++                    Texture = ArgonBlobTextureCache.GetCentreCircle(renderer),
+                 },
+                 layers = new Container
+                 {
+                     RelativeSizeAxes = Axes.Both,
+                     Children = new Drawable[]
+                     {
+-                        new CircularBlob
++                        new Sprite
+                         {
+                             Anchor = Anchor.Centre,
+                             Origin = Anchor.Centre,
+                             RelativeSizeAxes = Axes.Both,
+                             Blending = BlendingParameters.Additive,
+                             Alpha = 0.15f,
+-                            InnerRadius = 0.5f,
+                             Size = new Vector2(1.1f),
+-                            Seed = largeBlobSeed,
++                            Rotation = baseRotation,
++                            Texture = ArgonBlobTextureCache.GetBlob(renderer, 0.5f, largeBlobSeed),
+                         },
+-                        new CircularBlob
++                        new Sprite
+                         {
+                             Anchor = Anchor.Centre,
+                             Origin = Anchor.Centre,
+                             RelativeSizeAxes = Axes.Both,
+                             Blending = BlendingParameters.Additive,
+-                            InnerRadius = 0.2f,
+                             Alpha = 0.5f,
+-                            Seed = RNG.Next(),
++                            Rotation = RNG.NextSingle(0, 360),
++                            Texture = ArgonBlobTextureCache.GetBlob(renderer, 0.2f, RNG.Next(ArgonBlobTextureCache.SEED_VARIANT_COUNT)),
+                         },
+-                        new CircularBlob
++                        new Sprite
+                         {
+                             Anchor = Anchor.Centre,
+                             Origin = Anchor.Centre,
+                             RelativeSizeAxes = Axes.Both,
+                             Blending = BlendingParameters.Additive,
+-                            InnerRadius = 0.05f,
+-                            Seed = RNG.Next(),
++                            Rotation = RNG.NextSingle(0, 360),
++                            Texture = ArgonBlobTextureCache.GetBlob(renderer, 0.05f, RNG.Next(ArgonBlobTextureCache.SEED_VARIANT_COUNT)),
+                         },
+                     }
+                 },
+-                hyperBorderPiece = new CircularBlob
++                hyperBorderPiece = new Sprite
+                 {
+                     Anchor = Anchor.Centre,
+                     Origin = Anchor.Centre,
+                     Colour = Catcher.DEFAULT_HYPER_DASH_COLOUR,
+                     RelativeSizeAxes = Axes.Both,
+                     Blending = BlendingParameters.Additive,
+-                    InnerRadius = 0.08f,
+                     Size = new Vector2(1.15f),
+-                    Seed = largeBlobSeed
++                    Rotation = baseRotation,
++                    Texture = ArgonBlobTextureCache.GetBlob(renderer, 0.08f, largeBlobSeed),
+                 },
+             };
+         }
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonHitExplosion.cs b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonHitExplosion.cs
+index a3c0c8c108..45a73fd20b 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonHitExplosion.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Argon/ArgonHitExplosion.cs
+@@ -7,7 +7,6 @@
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Effects;
+-using osu.Framework.Graphics.Shapes;
+ using osu.Framework.Utils;
+ using osu.Game.Rulesets.Catch.Objects;
+ using osu.Game.Rulesets.Catch.UI;
+@@ -44,12 +43,6 @@ private void load()
+                     RelativeSizeAxes = Axes.Both,
+                     Masking = true,
+                     Width = 0.1f,
+-                    Child = new Box
+-                    {
+-                        AlwaysPresent = true,
+-                        Alpha = 0,
+-                        RelativeSizeAxes = Axes.Both,
+-                    },
+                 },
+                 largeFaint = new Container
+                 {
+@@ -57,12 +50,6 @@ private void load()
+                     Origin = Anchor.Centre,
+                     RelativeSizeAxes = Axes.Both,
+                     Masking = true,
+-                    Child = new Box
+-                    {
+-                        AlwaysPresent = true,
+-                        Alpha = 0,
+-                        RelativeSizeAxes = Axes.Both,
+-                    },
+                 },
+             };
+ 
+diff --git a/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs b/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs
+index 6b888be961..5496de289d 100644
+--- a/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs
++++ b/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs
+@@ -2,7 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Linq;
++using System.Collections.Generic;
+ using osu.Framework.Allocation;
+ using osu.Framework.Extensions.ObjectExtensions;
+ using osu.Framework.Graphics;
+@@ -36,6 +36,7 @@ public partial class CatcherTrailDisplay : PooledDrawableWithLifetimeContainer<C
+         protected override bool RemoveRewoundEntry => true;
+ 
+         private readonly DrawablePool<CatcherTrail> trailPool;
++        private readonly List<CatcherTrailEntry> scratchEntries = new List<CatcherTrailEntry>();
+ 
+         private readonly Container<CatcherTrail> dashTrails;
+         private readonly Container<CatcherTrail> hyperDashTrails;
+@@ -50,7 +51,7 @@ public CatcherTrailDisplay()
+ 
+             InternalChildren = new Drawable[]
+             {
+-                trailPool = new DrawablePool<CatcherTrail>(30),
++                trailPool = new DrawablePool<CatcherTrail>(64),
+                 dashTrails = new Container<CatcherTrail> { RelativeSizeAxes = Axes.Both },
+                 hyperDashTrails = new Container<CatcherTrail> { RelativeSizeAxes = Axes.Both, Colour = Catcher.DEFAULT_HYPER_DASH_COLOUR },
+                 hyperDashAfterImages = new Container<CatcherTrail> { RelativeSizeAxes = Axes.Both, Colour = Catcher.DEFAULT_HYPER_DASH_COLOUR },
+@@ -63,17 +64,22 @@ public CatcherTrailDisplay()
+         /// <param name="scale">The new body scale of the Catcher</param>
+         public void UpdateCatcherTrailsScale(Vector2 scale)
+         {
+-            var oldEntries = Entries.ToList();
++            scratchEntries.Clear();
++            foreach (var entry in Entries)
++                scratchEntries.Add(entry);
+ 
+             Clear();
+ 
+-            foreach (var oldEntry in oldEntries)
++            for (int i = 0; i < scratchEntries.Count; i++)
+             {
++                var oldEntry = scratchEntries[i];
+                 // use magnitude of the new scale while preserving the sign of the old one in the X direction.
+                 // the end effect is preserving the direction in which the trail sprites face, which is important.
+                 var targetScale = new Vector2(Math.Abs(scale.X) * Math.Sign(oldEntry.Scale.X), Math.Abs(scale.Y));
+                 Add(new CatcherTrailEntry(oldEntry.LifetimeStart, oldEntry.CatcherState, oldEntry.Position, targetScale, oldEntry.Animation));
+             }
++
++            scratchEntries.Clear();
+         }
+ 
+         protected override void LoadComplete()
