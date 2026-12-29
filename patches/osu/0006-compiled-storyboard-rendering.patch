@@ -1,23 +1,22 @@
-From 4671344b6707b754fa60652a642652530f4805fc Mon Sep 17 00:00:00 2001
+From 76ab916b6d5ac41e414d7deaa99a6351c01a9b37 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 20:39:26 +0200
-Subject: [PATCH] Storyboards: compile sprite timelines and render via bulk
- quad batches
+Date: Wed, 30 Dec 2026 01:24:02 +0200
+Subject: [PATCH] Storyboards: compiled sprite timelines, shared atlasing, and
+ bulk quad rendering
 
-- Add StoryboardTimeline and StoryboardTimelineEvaluator to compile contiguous runs of StoryboardSprite and StoryboardAnimation elements into immutable flat arrays with folded constants, folded loops, sorted lifetime events, peak concurrency sizing, and terminal zero-alpha/zero-scale tail retirement.
-- Add CompiledStoryboardSpriteBatch to render each compiled run through a single Drawable and DrawNode with pre-sized draw-thread scratch buffers, bitset lifetime tracking, persistent zero-allocation worker evaluation for large active batches, adjacent texture/blend run coalescing, and IRenderer.DrawTexturedQuads submission.
-- Enable compiled rendering by default in DrawableStoryboard and DrawableStoryboardLayer while preserving exact painter order around fallback drawables for triggers, videos, samples, custom subclasses, and ambiguous overlapping loops.
-- Add TestSceneCompiledStoryboard covering compilation guards, animation frame boundaries, masking and skin updates, gradient colours, and differential parity against DrawableStoryboardSprite.
+- Compile contiguous storyboard sprites and animations into immutable flat timelines with folded constants, loops, sorted lifetime events, and invisible-tail retirement.
+- Pack compiled storyboard sprites into shared TextureAtlas pages in DrawableStoryboard and evaluate active batches on persistent zero-allocation workers.
+- Submit coalesced texture and blend runs via IRenderer.DrawTexturedAtlasQuads.
 ---
  .../Gameplay/TestSceneCompiledStoryboard.cs   |  522 ++++++++
  .../TestSceneDrawableStoryboardSprite.cs      |    2 +
  .../Gameplay/TestSceneStoryboardCommands.cs   |    2 +
- .../CompiledStoryboardSpriteBatch.cs          | 1106 +++++++++++++++++
- .../Drawables/DrawableStoryboard.cs           |    9 +-
+ .../CompiledStoryboardSpriteBatch.cs          | 1153 +++++++++++++++++
+ .../Drawables/DrawableStoryboard.cs           |   26 +-
  .../Drawables/DrawableStoryboardLayer.cs      |   31 +-
  .../Drawables/StoryboardTimeline.cs           | 1090 ++++++++++++++++
  .../Drawables/StoryboardTimelineEvaluator.cs  |  384 ++++++
- 8 files changed, 3144 insertions(+), 2 deletions(-)
+ 8 files changed, 3204 insertions(+), 6 deletions(-)
  create mode 100644 osu.Game.Tests/Gameplay/TestSceneCompiledStoryboard.cs
  create mode 100644 osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs
  create mode 100644 osu.Game/Storyboards/Drawables/StoryboardTimeline.cs
@@ -579,10 +578,10 @@ index 6ee54a66cb..01675eadc7 100644
                  {
 diff --git a/osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs b/osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs
 new file mode 100644
-index 0000000000..d3a4ca46a9
+index 0000000000..b0754b494d
 --- /dev/null
 +++ b/osu.Game/Storyboards/Drawables/CompiledStoryboardSpriteBatch.cs
-@@ -0,0 +1,1106 @@
+@@ -0,0 +1,1153 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
@@ -780,12 +779,41 @@ index 0000000000..d3a4ca46a9
 +            public readonly Texture? Texture;
 +            public readonly float DisplayWidth;
 +            public readonly float DisplayHeight;
++            public readonly RectangleF CoordRect;
++            public readonly Vector4 TexRect;
 +
 +            public ResolvedTexture(Texture? texture)
 +            {
 +                Texture = texture;
 +                DisplayWidth = texture?.DisplayWidth ?? 0;
 +                DisplayHeight = texture?.DisplayHeight ?? 0;
++
++                if (texture != null)
++                {
++                    RectangleF coordRect = texture.GetTextureRect();
++                    RectangleF texRect = coordRect;
++
++                    if (texture.WrapModeS == WrapMode.ClampToEdge || texture.WrapModeT == WrapMode.ClampToEdge)
++                    {
++                        Vector2 inflationVector = Vector2.Zero;
++                        const int mipmap_padding_requirement = (1 << IRenderer.MAX_MIPMAP_LEVELS) / 2;
++
++                        if (texture.WrapModeS == WrapMode.ClampToEdge && texture.Width > 0)
++                            inflationVector.X = mipmap_padding_requirement / (float)texture.Width * coordRect.Width;
++                        if (texture.WrapModeT == WrapMode.ClampToEdge && texture.Height > 0)
++                            inflationVector.Y = mipmap_padding_requirement / (float)texture.Height * coordRect.Height;
++
++                        texRect = texRect.Inflate(inflationVector);
++                    }
++
++                    CoordRect = coordRect;
++                    TexRect = new Vector4(texRect.Left, texRect.Top, texRect.Right, texRect.Bottom);
++                }
++                else
++                {
++                    CoordRect = default;
++                    TexRect = default;
++                }
 +            }
 +        }
 +
@@ -827,48 +855,49 @@ index 0000000000..d3a4ca46a9
 +
 +        private sealed class QuadRunSlice
 +        {
-+            public readonly TexturedQuad2D[] Quads;
++            public readonly TexturedAtlasQuad2D[] Quads;
 +            public readonly QuadRun[] Runs;
 +            public int RunCount;
 +
 +            public QuadRunSlice(int capacity)
 +            {
-+                Quads = new TexturedQuad2D[capacity];
++                Quads = new TexturedAtlasQuad2D[capacity];
 +                Runs = new QuadRun[capacity];
 +            }
 +        }
 +
 +        /// <summary>
 +        /// Persistent, zero-allocation background workers for evaluating large compiled storyboard batches in parallel.
-+        /// Uses a cache-line-padded generation counter with adaptive spinning: stays warm during high-FPS bursts and parks cleanly when idle.
++        /// Uses per-worker cache-line-padded generation counters with a short spin before parking on a monitor.
 +        /// </summary>
 +        private static class WorkerPool
 +        {
 +            // Total concurrent workers including the calling draw thread.
 +            public static readonly int MaxWorkers = Environment.ProcessorCount <= 2
 +                ? 1
-+                : Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
++                : OperatingSystem.IsAndroid()
++                    ? Math.Clamp(Environment.ProcessorCount / 2, 2, 3)
++                    : Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
 +
-+            private static readonly long burst_gap_threshold_ticks = Stopwatch.Frequency / 500; // 2.0 ms
-+            private static readonly long burst_spin_ticks = (Stopwatch.Frequency * 3) / 2000;   // 1.5 ms
-+            private static readonly long idle_spin_ticks = Stopwatch.Frequency / 20000;         // 0.05 ms
++            private const int max_idle_spin_iterations = 32;
 +
 +            private static readonly object dispatch_lock = new object();
-+            private static readonly object park_lock = new object();
++            private static readonly WorkerSlot[] worker_slots;
 +            private static Exception? workerException;
 +
-+            private static PaddedLong jobGeneration;
 +            private static PaddedInt remainingWorkers;
-+            private static PaddedInt parkedWorkers;
-+
 +            private static CompiledStoryboardDrawState? currentTarget;
 +
 +            static WorkerPool()
 +            {
 +                int bgCount = MaxWorkers - 1;
++                worker_slots = new WorkerSlot[bgCount];
++
 +                for (int i = 0; i < bgCount; i++)
 +                {
 +                    int workerIndex = i + 1;
++                    worker_slots[i] = new WorkerSlot();
++
 +                    var thread = new Thread(workerLoop)
 +                    {
 +                        IsBackground = true,
@@ -878,26 +907,21 @@ index 0000000000..d3a4ca46a9
 +                }
 +            }
 +
-+            public static void Run(CompiledStoryboardDrawState state)
++            public static void Run(CompiledStoryboardDrawState state, int workerCount)
 +            {
++                int bgCount = workerCount - 1;
++
 +                lock (dispatch_lock)
 +                {
 +                    if (currentTarget != null)
 +                        throw new InvalidOperationException("Storyboard worker dispatch cannot be nested.");
 +
-+                    // Every generation uses all workers. No worker can miss a job or observe the
-+                    // next target until its slice is complete and it has decremented the counter.
++                    // Only signal the active background workers for this frame so excess threads stay parked.
 +                    currentTarget = state;
-+                    remainingWorkers.Value = MaxWorkers - 1;
-+                    Volatile.Write(ref jobGeneration.Value, jobGeneration.Value + 1);
++                    remainingWorkers.Value = bgCount;
 +
-+                    // Pair with the parkedWorkers increment before the generation read in workerLoop.
-+                    Interlocked.MemoryBarrier();
-+                    if (Volatile.Read(ref parkedWorkers.Value) > 0)
-+                    {
-+                        lock (park_lock)
-+                            Monitor.PulseAll(park_lock);
-+                    }
++                    for (int i = 0; i < bgCount; i++)
++                        worker_slots[i].Signal();
 +
 +                    Exception? failure;
 +                    try
@@ -909,7 +933,7 @@ index 0000000000..d3a4ca46a9
 +                        int spins = 0;
 +                        while (Volatile.Read(ref remainingWorkers.Value) != 0)
 +                        {
-+                            if (spins++ < 16000)
++                            if (spins++ < 256)
 +                                Thread.SpinWait(4);
 +                            else
 +                                Thread.Yield();
@@ -928,50 +952,13 @@ index 0000000000..d3a4ca46a9
 +            private static void workerLoop(object? arg)
 +            {
 +                int workerIndex = (int)arg!;
++                WorkerSlot slot = worker_slots[workerIndex - 1];
 +                long lastGen = 0;
-+                long lastWorkDoneTs = 0;
-+                bool inBurst = false;
 +
 +                while (true)
 +                {
-+                    long gen = Volatile.Read(ref jobGeneration.Value);
-+                    if (gen == lastGen)
-+                    {
-+                        long spinBudget = inBurst ? burst_spin_ticks : idle_spin_ticks;
-+                        long spinStart = Stopwatch.GetTimestamp();
-+                        int iter = 0;
-+
-+                        while ((gen = Volatile.Read(ref jobGeneration.Value)) == lastGen)
-+                        {
-+                            Thread.SpinWait(4);
-+                            if ((++iter & 63) == 0 && Stopwatch.GetTimestamp() - spinStart >= spinBudget)
-+                                break;
-+                        }
-+
-+                        if (gen == lastGen)
-+                        {
-+                            inBurst = false;
-+
-+                            lock (park_lock)
-+                            {
-+                                Interlocked.Increment(ref parkedWorkers.Value);
-+                                try
-+                                {
-+                                    while ((gen = Volatile.Read(ref jobGeneration.Value)) == lastGen)
-+                                        Monitor.Wait(park_lock);
-+                                }
-+                                finally
-+                                {
-+                                    Interlocked.Decrement(ref parkedWorkers.Value);
-+                                }
-+                            }
-+                        }
-+                    }
-+
++                    long gen = slot.WaitForNextGeneration(lastGen);
 +                    lastGen = gen;
-+
-+                    long now = Stopwatch.GetTimestamp();
-+                    inBurst = lastWorkDoneTs != 0 && now - lastWorkDoneTs <= burst_gap_threshold_ticks;
 +
 +                    try
 +                    {
@@ -984,8 +971,59 @@ index 0000000000..d3a4ca46a9
 +                    finally
 +                    {
 +                        Interlocked.Decrement(ref remainingWorkers.Value);
-+                        lastWorkDoneTs = Stopwatch.GetTimestamp();
 +                    }
++                }
++            }
++
++            private sealed class WorkerSlot
++            {
++                private readonly object parkLock = new object();
++                private PaddedLong jobGeneration;
++                private PaddedInt parked;
++
++                public void Signal()
++                {
++                    Volatile.Write(ref jobGeneration.Value, jobGeneration.Value + 1);
++
++                    // Pair with the parked store before the generation check in WaitForNextGeneration.
++                    Interlocked.MemoryBarrier();
++                    if (Volatile.Read(ref parked.Value) != 0)
++                    {
++                        lock (parkLock)
++                            Monitor.Pulse(parkLock);
++                    }
++                }
++
++                public long WaitForNextGeneration(long lastGen)
++                {
++                    long gen = Volatile.Read(ref jobGeneration.Value);
++                    if (gen != lastGen)
++                        return gen;
++
++                    for (int iter = 0; iter < max_idle_spin_iterations; iter++)
++                    {
++                        Thread.SpinWait(4);
++                        gen = Volatile.Read(ref jobGeneration.Value);
++                        if (gen != lastGen)
++                            return gen;
++                    }
++
++                    lock (parkLock)
++                    {
++                        Volatile.Write(ref parked.Value, 1);
++                        Interlocked.MemoryBarrier();
++                        try
++                        {
++                            while ((gen = Volatile.Read(ref jobGeneration.Value)) == lastGen)
++                                Monitor.Wait(parkLock);
++                        }
++                        finally
++                        {
++                            Volatile.Write(ref parked.Value, 0);
++                        }
++                    }
++
++                    return gen;
 +                }
 +            }
 +
@@ -1064,11 +1102,11 @@ index 0000000000..d3a4ca46a9
 +                sliceStarts = new int[workerCount];
 +                sliceEnds = new int[workerCount];
 +
-+                int perWorkerCap = (peak + workerCount - 1) / workerCount;
-+                int slice0Cap = workerCount > 1 ? Math.Max(perWorkerCap, Math.Min(peak, PARALLEL_THRESHOLD)) : peak;
++                int perWorkerCap = (peak + 1) / 2;
++                int slice0Cap = workerCount > 1 ? Math.Max(perWorkerCap, PARALLEL_THRESHOLD) : peak;
 +                slices[0] = new QuadRunSlice(slice0Cap);
 +                for (int w = 1; w < workerCount; w++)
-+                    slices[w] = new QuadRunSlice(perWorkerCap);
++                    slices[w] = new QuadRunSlice((peak + w) / (w + 1));
 +            }
 +
 +            public void Draw(
@@ -1108,7 +1146,10 @@ index 0000000000..d3a4ca46a9
 +                evalUseMaskBounds = useMaskBounds;
 +                evalTextures = textureTable;
 +
-+                int sliceCount = activeCount >= PARALLEL_THRESHOLD ? slices.Length : 1;
++                const int min_sprites_per_worker = 512;
++                int sliceCount = activeCount >= PARALLEL_THRESHOLD
++                    ? Math.Min(slices.Length, Math.Max(2, activeCount / min_sprites_per_worker))
++                    : 1;
 +                if (hasSingleParentColour)
 +                {
 +                    if (sliceCount == 1)
@@ -1127,7 +1168,7 @@ index 0000000000..d3a4ca46a9
 +                            sliceEnds[w] = Math.Min(s + chunk, activeCount);
 +                        }
 +
-+                        WorkerPool.Run(this);
++                        WorkerPool.Run(this, sliceCount);
 +                    }
 +                }
 +
@@ -1292,7 +1333,7 @@ index 0000000000..d3a4ca46a9
 +                int[] indices = activeIndices;
 +                Color4[] palette = tintedPalette;
 +                ResolvedTextureEntry[] textures = evalTextures;
-+                TexturedQuad2D[] outQuads = slice.Quads;
++                TexturedAtlasQuad2D[] outQuads = slice.Quads;
 +                QuadRun[] outRuns = slice.Runs;
 +
 +                double time = evalTime;
@@ -1329,7 +1370,7 @@ index 0000000000..d3a4ca46a9
 +
 +                    int blendIdx = evaluateBlendingIndex(in elem, time);
 +
-+                    if (runTexture != null && (!ReferenceEquals(tex, runTexture) || blendIdx != runBlendIdx))
++                    if (runTexture != null && (!sameBatchTexture(tex, runTexture) || blendIdx != runBlendIdx))
 +                    {
 +                        outRuns[runCount++] = new QuadRun(runTexture, runBlendIdx, runStart, quadCount - runStart);
 +                        runStart = quadCount;
@@ -1346,6 +1387,11 @@ index 0000000000..d3a4ca46a9
 +                slice.RunCount = runCount;
 +            }
 +
++            [MethodImpl(MethodImplOptions.AggressiveInlining)]
++            private static bool sameBatchTexture(Texture a, Texture b)
++                => ReferenceEquals(a, b)
++                   || (a.WrapModeS == b.WrapModeS && a.WrapModeT == b.WrapModeT && a.HasSameNativeTexture(b));
++
 +            private void submitSliceRuns(IRenderer renderer, int sliceCount, in BlendingParameters parentBlending)
 +            {
 +                BlendingParameters[] blendPalette = timeline.BlendingPalette;
@@ -1359,7 +1405,7 @@ index 0000000000..d3a4ca46a9
 +                        continue;
 +
 +                    QuadRun[] runs = slice.Runs;
-+                    TexturedQuad2D[] quads = slice.Quads;
++                    TexturedAtlasQuad2D[] quads = slice.Quads;
 +
 +                    for (int r = 0; r < runCount; r++)
 +                    {
@@ -1376,7 +1422,7 @@ index 0000000000..d3a4ca46a9
 +                            activeBlending = resolvedBlend;
 +                        }
 +
-+                        renderer.DrawTexturedQuads(run.Texture, quads.AsSpan(run.Start, run.Count));
++                        renderer.DrawTexturedAtlasQuads(run.Texture, quads.AsSpan(run.Start, run.Count));
 +                    }
 +                }
 +            }
@@ -1400,7 +1446,7 @@ index 0000000000..d3a4ca46a9
 +                float maskBottom = evalMaskBounds.Bottom + Precision.FLOAT_EPSILON;
 +
 +                BlendingParameters activeBlending = parentBlending;
-+                TexturedQuad2D quad = default;
++                TexturedAtlasQuad2D quad = default;
 +
 +                for (int i = 0; i < count; i++)
 +                {
@@ -1450,7 +1496,7 @@ index 0000000000..d3a4ca46a9
 +                float parentAlpha,
 +                bool parentIsWhite,
 +                ResolvedTextureEntry[] textures,
-+                ref TexturedQuad2D quad)
++                ref TexturedAtlasQuad2D quad)
 +            {
 +                TrackMask mask = elem.AnimatedTracks;
 +
@@ -1626,7 +1672,7 @@ index 0000000000..d3a4ca46a9
 +
 +                colour.A *= parentAlpha * alpha;
 +
-+                quad = new TexturedQuad2D(tl, tr, br, bl, colour);
++                quad = new TexturedAtlasQuad2D(tl, tr, br, bl, colour, resolvedTex.CoordRect, resolvedTex.TexRect);
 +                return tex;
 +            }
 +
@@ -1690,7 +1736,7 @@ index 0000000000..d3a4ca46a9
 +    }
 +}
 diff --git a/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs b/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs
-index b40f586fa7..3e5449a4ff 100644
+index b40f586fa7..9e752a07e9 100644
 --- a/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs
 +++ b/osu.Game/Storyboards/Drawables/DrawableStoryboard.cs
 @@ -42,6 +42,11 @@ public partial class DrawableStoryboard : Container<DrawableStoryboardLayer>
@@ -1705,7 +1751,29 @@ index b40f586fa7..3e5449a4ff 100644
          private double? lastEventEndTime;
  
          [Cached(typeof(IReadOnlyList<Mod>))]
-@@ -102,7 +107,9 @@ private void load(IGameplayClock? clock, CancellationToken? cancellationToken, G
+@@ -54,6 +59,7 @@ public partial class DrawableStoryboard : Container<DrawableStoryboardLayer>
+         private RealmAccess realm { get; set; } = null!;
+ 
+         private DependencyContainer dependencies = null!;
++        private TextureStore? textureStore;
+ 
+         private BindableNumber<double> health = null!;
+         private readonly BindableBool passing = new BindableBool(true);
+@@ -93,16 +99,19 @@ private void load(IGameplayClock? clock, CancellationToken? cancellationToken, G
+             if (clock != null)
+                 Clock = clock;
+ 
+-            dependencies.CacheAs(typeof(TextureStore),
+-                new TextureStore(host.Renderer, host.CreateTextureLoaderStore(
+-                    CreateResourceLookupStore()
+-                ), false, scaleAdjust: 1));
++            textureStore = new TextureStore(host.Renderer, host.CreateTextureLoaderStore(
++                CreateResourceLookupStore()
++            ), useAtlas: true, scaleAdjust: 1, maxAtlasSize: 2048, maxAtlasTextureSize: 256);
++
++            dependencies.CacheAs(typeof(TextureStore), textureStore);
+ 
+             foreach (var layer in Storyboard.Layers)
              {
                  cancellationToken?.ThrowIfCancellationRequested();
  
@@ -1716,6 +1784,20 @@ index b40f586fa7..3e5449a4ff 100644
              }
  
              lastEventEndTime = Storyboard.LatestEventTime;
+@@ -133,6 +142,13 @@ protected override void Update()
+             hasStoryboardEnded.Value = lastEventEndTime == null || Time.Current >= lastEventEndTime;
+         }
+ 
++        protected override void Dispose(bool isDisposing)
++        {
++            base.Dispose(isDisposing);
++
++            textureStore?.Dispose();
++        }
++
+         public DrawableStoryboardLayer OverlayLayer => Children.Single(layer => layer.Name == "Overlay");
+ 
+         private void updateLayerVisibility()
 diff --git a/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs b/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs
 index 40842fe7ed..2d6bf941b4 100644
 --- a/osu.Game/Storyboards/Drawables/DrawableStoryboardLayer.cs
@@ -3264,6 +3346,3 @@ index 0000000000..c23b7791e3
 +        }
 +    }
 +}
--- 
-2.56.1
-
