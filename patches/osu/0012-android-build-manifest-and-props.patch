@@ -1,0 +1,89 @@
+From 8401c197d7e0ed0e639c79ecd8c39b3cb2f2e55c Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 01:24:13 +0200
+Subject: [PATCH] Android: wire local framework, Vulkan manifest requirements,
+ profiling, and props
+
+- Reference local patched osu.Framework.Android in osu.Android.props, strip linux-* NuGet glibc fallbacks, and clean up redundant Shaderc exclusions.
+- Declare required Vulkan 1.0 feature, android:appCategory="game", profileable shell access, and parameterized ${applicationId}.fileprovider in AndroidManifest.xml.
+- Support optional AndroidEnvironmentFile overrides in osu.Android.csproj.
+---
+ osu.Android.props               | 15 +++++++++++++--
+ osu.Android/AndroidManifest.xml |  5 ++++-
+ osu.Android/osu.Android.csproj  |  3 +++
+ 3 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/osu.Android.props b/osu.Android.props
+index c8c69ca527..0bf6d02001 100644
+--- a/osu.Android.props
++++ b/osu.Android.props
+@@ -1,7 +1,7 @@
+ ﻿<Project>
+   <PropertyGroup>
+     <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
+-    <RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>
++    <RuntimeIdentifiers Condition="'$(RuntimeIdentifier)' == '' and '$(RuntimeIdentifiers)' == ''">android-arm64</RuntimeIdentifiers>
+     <AndroidPackageFormat>apk</AndroidPackageFormat>
+     <MandroidI18n>CJK;Mideast;Rare;West;Other;</MandroidI18n>
+     <!-- NullabilityInfoContextSupport is disabled by default for Android -->
+@@ -15,7 +15,9 @@
+     <NoWarn>$(NoWarn);XA1040</NoWarn>
+   </PropertyGroup>
+   <ItemGroup>
+-    <PackageReference Include="ppy.osu.Framework.Android" Version="2026.1222.0" />
++    <ProjectReference Include="$(MSBuildThisFileDirectory)..\osu-framework\osu.Framework.Android\osu.Framework.Android.csproj" />
++    <!-- The Android build supplies its own libshaderc_shared.so. -->
++    <PackageReference Include="Silk.NET.Shaderc.Native" Version="2.23.0" ExcludeAssets="all" />
+   </ItemGroup>
+   <PropertyGroup>
+     <!-- Fody does not handle Android build well, and warns when unchanged.
+@@ -40,4 +42,13 @@
+       </ReferencePath>
+     </ItemGroup>
+   </Target>
++  <!-- Android runtime fallback can select Linux libraries that depend on glibc. -->
++  <Target Name="_StripLinuxFallbackNativeLibraries"
++          BeforeTargets="_BuildApkEmbed;_BuildApkFastDev">
++    <ItemGroup>
++      <AndroidNativeLibrary Remove="@(AndroidNativeLibrary)" Condition="$([System.String]::Copy('%(FullPath)').Replace('\', '/').Contains('/runtimes/linux-'))" />
++      <FrameworkNativeLibrary Remove="@(FrameworkNativeLibrary)" Condition="$([System.String]::Copy('%(FullPath)').Replace('\', '/').Contains('/runtimes/linux-'))" />
++      <_AdditionalNativeLibraryReferences Remove="@(_AdditionalNativeLibraryReferences)" Condition="$([System.String]::Copy('%(FullPath)').Replace('\', '/').Contains('/runtimes/linux-'))" />
++    </ItemGroup>
++  </Target>
+ </Project>
+diff --git a/osu.Android/AndroidManifest.xml b/osu.Android/AndroidManifest.xml
+index 7a6e8231e1..971da5c879 100644
+--- a/osu.Android/AndroidManifest.xml
++++ b/osu.Android/AndroidManifest.xml
+@@ -1,13 +1,16 @@
+ ﻿<?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="sh.ppy.osulazer" android:installLocation="auto">
+ 	<uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
++	<uses-feature android:name="android.hardware.vulkan.version" android:version="0x400000" android:required="true" />
+ 	<application android:allowBackup="true"
++				 android:appCategory="game"
+ 				 android:supportsRtl="true"
+ 				 android:label="osu!"
+ 				 android:icon="@mipmap/ic_launcher"
+ 				 android:roundIcon="@mipmap/ic_launcher">
++        <profileable android:shell="true" />
+         <provider android:name="androidx.core.content.FileProvider"
+-                  android:authorities="sh.ppy.osulazer.fileprovider"
++                  android:authorities="${applicationId}.fileprovider"
+                   android:grantUriPermissions="true"
+                   android:exported="false">
+             <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+diff --git a/osu.Android/osu.Android.csproj b/osu.Android/osu.Android.csproj
+index 1fe19b466d..76a977770b 100644
+--- a/osu.Android/osu.Android.csproj
++++ b/osu.Android/osu.Android.csproj
+@@ -9,6 +9,9 @@
+     <ApplicationVersion Condition=" '$(ApplicationVersion)' == '' ">1</ApplicationVersion>
+     <ApplicationDisplayVersion Condition=" '$(ApplicationDisplayVersion)' == '' ">$(Version)</ApplicationDisplayVersion>
+   </PropertyGroup>
++  <ItemGroup>
++    <AndroidEnvironment Include="$(AndroidEnvironmentFile)" Condition="'$(AndroidEnvironmentFile)' != ''" />
++  </ItemGroup>
+   <ItemGroup>
+     <ProjectReference Include="..\osu.Game.Rulesets.Catch\osu.Game.Rulesets.Catch.csproj" />
+     <ProjectReference Include="..\osu.Game.Rulesets.Mania\osu.Game.Rulesets.Mania.csproj" />
