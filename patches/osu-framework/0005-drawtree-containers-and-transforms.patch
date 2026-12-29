@@ -1,0 +1,3253 @@
+From 2c805309bb287107190db9b7045383b503cd7f26 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:14:00 +0200
+Subject: [PATCH] Graphics: optimize draw tree flattening, containers, layout
+ invalidation, transforms, and paths
+
+- Pack built-in Drawable layout state into a bitmask, decouple DrawSize from pure DrawInfo invalidation, cache per-type virtual override flags, split non-DrawSize child invalidation loops, re-enable CompositeDrawable draw-node flattening, and propagate SubTreeMaskingDirty across skipped hidden composites.
+- Replace LINQ and per-frame allocations in FlowContainer, BufferedContainer, GridContainer, OverlayContainer, CursorEffectContainer, and TooltipContainer, and append prioritised KeyBindingContainer instances without O(N) list removal.
+- Return struct enumerators and compact finished transforms in one O(N) pass in Transformable and TargetGroupingTransformTracker, shrink PathDrawNode initial quad batch size from 9000 to 512, version Path segments, and reuse thread-local scratch buffers in PathApproximator.
+---
+ .../Containers/TestSceneCompositeDrawable.cs  |   1 -
+ .../Graphics/Containers/BufferedContainer.cs  |  24 +-
+ .../Graphics/Containers/CircularContainer.cs  |   4 +-
+ .../Containers/CompositeDrawable.DrawNode.cs  |  49 +-
+ .../Graphics/Containers/CompositeDrawable.cs  | 431 ++++++++++++++----
+ .../Graphics/Containers/FillFlowContainer.cs  |  77 +++-
+ .../Graphics/Containers/FlowContainer.cs      | 190 +++++++-
+ .../Graphics/Containers/GridContainer.cs      |  75 ++-
+ .../Graphics/Containers/OverlayContainer.cs   |  21 +
+ .../Graphics/Cursor/CursorEffectContainer.cs  |   9 +-
+ .../Graphics/Cursor/TooltipContainer.cs       |  44 +-
+ osu.Framework/Graphics/DrawInfo.cs            |  55 ++-
+ osu.Framework/Graphics/DrawNode.cs            |   4 +-
+ .../Graphics/Drawable.ProxyDrawable.cs        |   6 +
+ osu.Framework/Graphics/Drawable.cs            | 399 ++++++++++++++--
+ osu.Framework/Graphics/Lines/Path.DrawNode.cs |  17 +-
+ osu.Framework/Graphics/Lines/Path.cs          |  17 +-
+ .../TargetGroupingTransformTracker.cs         | 147 +++++-
+ .../Graphics/Transforms/Transformable.cs      |  32 +-
+ .../Input/Bindings/KeyBindingContainer.cs     |  28 +-
+ osu.Framework/Utils/PathApproximator.cs       | 264 +++++++----
+ 21 files changed, 1511 insertions(+), 383 deletions(-)
+
+diff --git a/osu.Framework.Tests/Visual/Containers/TestSceneCompositeDrawable.cs b/osu.Framework.Tests/Visual/Containers/TestSceneCompositeDrawable.cs
+index 7e6317ded..4d980e405 100644
+--- a/osu.Framework.Tests/Visual/Containers/TestSceneCompositeDrawable.cs
++++ b/osu.Framework.Tests/Visual/Containers/TestSceneCompositeDrawable.cs
+@@ -90,7 +90,6 @@ public void TestClearTransformsOnDelayedAutoSize()
+         }
+ 
+         [Test]
+-        [Ignore("Disabled for performance reasons, see https://github.com/ppy/osu-framework/blob/86ab98475238c0773dfede8965091f0e53074408/osu.Framework/Graphics/Containers/CompositeDrawable.cs#L252-L256")]
+         public void TestFlattening()
+         {
+             DrawNodeInspectingContainer container = null;
+diff --git a/osu.Framework/Graphics/Containers/BufferedContainer.cs b/osu.Framework/Graphics/Containers/BufferedContainer.cs
+index 23f1056ac..d26016ecf 100644
+--- a/osu.Framework/Graphics/Containers/BufferedContainer.cs
++++ b/osu.Framework/Graphics/Containers/BufferedContainer.cs
+@@ -117,7 +117,7 @@ public ColourInfo EffectColour
+                     return;
+ 
+                 effectColour = value;
+-                Invalidate(Invalidation.DrawNode);
++                invalidateBlitOnly();
+             }
+         }
+ 
+@@ -137,7 +137,7 @@ public BlendingParameters EffectBlending
+                     return;
+ 
+                 effectBlending = value;
+-                Invalidate(Invalidation.DrawNode);
++                invalidateBlitOnly();
+             }
+         }
+ 
+@@ -156,7 +156,7 @@ public EffectPlacement EffectPlacement
+                     return;
+ 
+                 effectPlacement = value;
+-                Invalidate(Invalidation.DrawNode);
++                invalidateBlitOnly();
+             }
+         }
+ 
+@@ -305,11 +305,27 @@ public override bool UpdateSubTreeMasking()
+         // We actually only care about Invalidation.MiscGeometry | Invalidation.DrawInfo
+         private readonly LayoutValue screenSpaceSizeBacking = new LayoutValue(Invalidation.Presence | Invalidation.RequiredParentSizeToFit | Invalidation.DrawInfo);
+ 
++        private bool suppressVersionIncrement;
++
++        private void invalidateBlitOnly()
++        {
++            suppressVersionIncrement = true;
++
++            try
++            {
++                Invalidate(Invalidation.DrawNode);
++            }
++            finally
++            {
++                suppressVersionIncrement = false;
++            }
++        }
++
+         protected override bool OnInvalidate(Invalidation invalidation, InvalidationSource source)
+         {
+             bool result = base.OnInvalidate(invalidation, source);
+ 
+-            if ((invalidation & Invalidation.DrawNode) > 0)
++            if ((invalidation & Invalidation.DrawNode) > 0 && !suppressVersionIncrement)
+             {
+                 ++updateVersion;
+                 result = true;
+diff --git a/osu.Framework/Graphics/Containers/CircularContainer.cs b/osu.Framework/Graphics/Containers/CircularContainer.cs
+index 231b958f2..0389d2bca 100644
+--- a/osu.Framework/Graphics/Containers/CircularContainer.cs
++++ b/osu.Framework/Graphics/Containers/CircularContainer.cs
+@@ -2,6 +2,7 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using osuTK;
+ 
+ namespace osu.Framework.Graphics.Containers
+ {
+@@ -16,7 +17,8 @@ internal override DrawNode GenerateDrawNodeSubtree(ulong frame, int treeIndex, b
+         {
+             // this shouldn't have to be done here, but it's the only place it works correctly.
+             // see https://github.com/ppy/osu-framework/pull/1666
+-            CornerRadius = Math.Min(DrawSize.X, DrawSize.Y) / 2f;
++            Vector2 drawSize = DrawSize;
++            CornerRadius = Math.Min(drawSize.X, drawSize.Y) / 2f;
+ 
+             return base.GenerateDrawNodeSubtree(frame, treeIndex, forceNewDrawNode);
+         }
+diff --git a/osu.Framework/Graphics/Containers/CompositeDrawable.DrawNode.cs b/osu.Framework/Graphics/Containers/CompositeDrawable.DrawNode.cs
+index 14c39cbae..392a9287a 100644
+--- a/osu.Framework/Graphics/Containers/CompositeDrawable.DrawNode.cs
++++ b/osu.Framework/Graphics/Containers/CompositeDrawable.DrawNode.cs
+@@ -72,27 +72,44 @@ public CompositeDrawableDrawNode(CompositeDrawable source)
+ 
+             public override void ApplyState()
+             {
+-                base.ApplyState();
++                if (!Source.Masking)
++                {
++                    if (Source.BorderThickness != 0.0f || Source.EdgeEffect.Type != EdgeEffectType.None)
++                        throw new InvalidOperationException("Can not have border effects/edge effects if masking is disabled.");
+ 
+-                if (!Source.Masking && (Source.BorderThickness != 0.0f || Source.EdgeEffect.Type != EdgeEffectType.None))
+-                    throw new InvalidOperationException("Can not have border effects/edge effects if masking is disabled.");
++                    if (GetType() == typeof(CompositeDrawableDrawNode))
++                    {
++                        InvalidationID = Source.InvalidationID;
++                        maskingInfo = null;
++                        edgeEffect = default;
++                        screenSpaceMaskingQuad = null;
++                        Shader = Source.Shader;
++                        forceLocalVertexBatch = Source.ForceLocalVertexBatch;
++                        sourceChildrenCount = Source.internalChildren.Count;
++                        return;
++                    }
++
++                    base.ApplyState();
++                    maskingInfo = null;
++                }
++                else
++                {
++                    base.ApplyState();
+ 
+-                Vector3 scale = DrawInfo.MatrixInverse.ExtractScale();
+-                float blendRange = Source.MaskingSmoothness * (scale.X + scale.Y) / 2;
++                    Vector3 scale = DrawInfo.MatrixInverse.ExtractScale();
++                    float blendRange = Source.MaskingSmoothness * (scale.X + scale.Y) / 2;
+ 
+-                // Calculate a shrunk rectangle which is free from corner radius/smoothing/border effects
+-                float shrinkage = Source.CornerRadius - Source.CornerRadius * cos_45 + blendRange + Source.borderThickness;
++                    // Calculate a shrunk rectangle which is free from corner radius/smoothing/border effects
++                    float shrinkage = Source.CornerRadius - Source.CornerRadius * cos_45 + blendRange + Source.borderThickness;
+ 
+-                // Normalise to handle negative sizes, and clamp the shrinkage to prevent size from going negative.
+-                RectangleF shrunkDrawRectangle = Source.DrawRectangle.Normalize();
+-                shrunkDrawRectangle = shrunkDrawRectangle.Shrink(new Vector2(Math.Min(shrunkDrawRectangle.Width / 2, shrinkage), Math.Min(shrunkDrawRectangle.Height / 2, shrinkage)));
++                    // Normalise to handle negative sizes, and clamp the shrinkage to prevent size from going negative.
++                    RectangleF normalizedDrawRect = Source.DrawRectangle.Normalize();
++                    RectangleF shrunkDrawRectangle = normalizedDrawRect.Shrink(new Vector2(Math.Min(normalizedDrawRect.Width / 2, shrinkage), Math.Min(normalizedDrawRect.Height / 2, shrinkage)));
+ 
+-                maskingInfo = !Source.Masking
+-                    ? null
+-                    : new MaskingInfo
++                    maskingInfo = new MaskingInfo
+                     {
+                         ScreenSpaceAABB = Source.ScreenSpaceDrawQuad.AABB,
+-                        MaskingRect = Source.DrawRectangle.Normalize(),
++                        MaskingRect = normalizedDrawRect,
+                         ConservativeScreenSpaceQuad = Quad.FromRectangle(shrunkDrawRectangle) * DrawInfo.Matrix,
+                         ToMaskingSpace = DrawInfo.MatrixInverse,
+                         CornerRadius = Source.effectiveCornerRadius,
+@@ -105,6 +122,7 @@ public override void ApplyState()
+                         BlendRange = blendRange,
+                         AlphaExponent = 1,
+                     };
++                }
+ 
+                 edgeEffect = Source.EdgeEffect;
+                 screenSpaceMaskingQuad = null;
+@@ -170,6 +188,9 @@ private void updateQuadBatch(IRenderer renderer)
+                 if (Children == null)
+                     return;
+ 
++                if (renderer.UsesDirectVertexStream && !forceLocalVertexBatch)
++                    return;
++
+                 if (quadBatch == null && mayHaveOwnVertexBatch(sourceChildrenCount))
+                     quadBatch = renderer.CreateQuadBatch<TexturedVertex2D>(100, 1000);
+             }
+diff --git a/osu.Framework/Graphics/Containers/CompositeDrawable.cs b/osu.Framework/Graphics/Containers/CompositeDrawable.cs
+index ec33d1a11..d61d5b50d 100644
+--- a/osu.Framework/Graphics/Containers/CompositeDrawable.cs
++++ b/osu.Framework/Graphics/Containers/CompositeDrawable.cs
+@@ -8,6 +8,7 @@
+ using System;
+ using System.Diagnostics;
+ using System.Linq;
++using System.Runtime.CompilerServices;
+ using System.Runtime.ExceptionServices;
+ using System.Threading;
+ using osuTK;
+@@ -49,16 +50,15 @@ public abstract partial class CompositeDrawable : Drawable
+         /// </summary>
+         protected CompositeDrawable()
+         {
++            IsComposite = true;
++
+             var childComparer = new ChildComparer(this);
+ 
+             internalChildren = new SortedList<Drawable>(childComparer);
+             aliveInternalChildren = new SortedList<Drawable>(childComparer);
+ 
+-            // Validate initially. Done before the layout is added below to prevent a callback to this composite.
+-            childrenSizeDependencies.Validate();
+-
+-            AddLayout(childrenSizeDependencies);
+-            AddLayout(childMaskingBoundsBacking);
++            // Validate childrenSizeDependencies initially without triggering ValidateSuperTree.
++            validBuiltInLayouts = BuiltInLayout.ChildrenSizeDependencies;
+         }
+ 
+         /// <summary>
+@@ -249,12 +249,6 @@ private void loadComponents<TLoadable>(List<TLoadable> components, IReadOnlyDepe
+         [BackgroundDependencyLoader(true)]
+         private void load(ShaderManager shaders, CancellationToken? cancellation)
+         {
+-            // TODO: The following code is more correct, but leads to a performance degradation. Needs further investigation as to why this is the case.
+-            // Also, see disabled tests in `TestSceneCompositeDrawable`.
+-            //
+-            // hasCustomDrawNode = GetType().GetMethod(nameof(CreateDrawNode), BindingFlags.Instance | BindingFlags.NonPublic)?.DeclaringType != typeof(CompositeDrawable);
+-            hasCustomDrawNode = GetType().GetMethod(nameof(CreateDrawNode))?.DeclaringType != typeof(CompositeDrawable);
+-
+             Shader ??= shaders?.Load(VertexShaderDescriptor.TEXTURE_2, FragmentShaderDescriptor.TEXTURE);
+ 
+             // We are in a potentially async context, so let's aggressively load all our children
+@@ -515,6 +509,10 @@ protected internal virtual bool RemoveInternal(Drawable drawable, bool disposeIm
+ 
+                 drawable.Parent = null;
+                 drawable.IsAlive = false;
++                allChildrenStaticAlive = false;
++                MarkSubTreeMaskingDirty();
++                if (ThreadSafety.IsUpdateThread)
++                    UpdateThreadInputQueueVersion++;
+ 
+                 if (AutoSizeAxes != Axes.None)
+                     Invalidate(Invalidation.RequiredParentSizeToFit, InvalidationSource.Child);
+@@ -560,6 +558,10 @@ protected internal virtual void ClearInternal(bool disposeChildren = true)
+ 
+             internalChildren.Clear();
+             aliveInternalChildren.Clear();
++            allChildrenStaticAlive = false;
++            MarkSubTreeMaskingDirty();
++            if (ThreadSafety.IsUpdateThread)
++                UpdateThreadInputQueueVersion++;
+             RequestsNonPositionalInputSubTree = RequestsNonPositionalInput;
+             RequestsPositionalInputSubTree = RequestsPositionalInput;
+ 
+@@ -607,6 +609,10 @@ protected virtual void AddInternal(Drawable drawable)
+             }
+ 
+             internalChildren.Add(drawable);
++            allChildrenStaticAlive = false;
++            MarkSubTreeMaskingDirty();
++            if (ThreadSafety.IsUpdateThread)
++                UpdateThreadInputQueueVersion++;
+ 
+             if (AutoSizeAxes != Axes.None)
+                 Invalidate(Invalidation.RequiredParentSizeToFit, InvalidationSource.Child);
+@@ -713,6 +719,10 @@ protected virtual bool UpdateChildrenLife()
+             return true;
+         }
+ 
++        private bool allChildrenStaticAlive;
++
++        internal void NotifyChildLifetimeChanged() => allChildrenStaticAlive = false;
++
+         /// <summary>
+         /// Checks whether the alive state of any child has changed and processes it. This will add or remove
+         /// children from <see cref="aliveInternalChildren"/> depending on their alive states.
+@@ -721,19 +731,38 @@ protected virtual bool UpdateChildrenLife()
+         /// <returns>Whether any child's alive state has changed.</returns>
+         protected virtual bool CheckChildrenLife()
+         {
++            var children = internalChildren;
++            if (children.Count == 0)
++                return false;
++
++            if (allChildrenStaticAlive)
++                return false;
++
+             bool anyAliveChanged = false;
++            bool allStatic = true;
+ 
+-            for (int i = 0; i < internalChildren.Count; i++)
++            for (int i = 0; i < children.Count; i++)
+             {
+-                var state = checkChildLife(internalChildren[i]);
++                Drawable child = children[i];
++
++                if (child.IsAliveAndShouldRemainAlive(out bool isStaticInfinite))
++                {
++                    allStatic &= isStaticInfinite;
++                    continue;
++                }
++
++                var state = checkChildLife(child);
+ 
+                 anyAliveChanged |= state.HasFlagFast(ChildLifeStateChange.MadeAlive) || state.HasFlagFast(ChildLifeStateChange.MadeDead);
+ 
+                 if (state.HasFlagFast(ChildLifeStateChange.Removed))
+                     i--;
++                else
++                    allStatic &= child.IsAliveAndStaticInfiniteLifetime();
+             }
+ 
+-            FrameStatistics.Add(StatisticsCounterType.CCL, internalChildren.Count);
++            allChildrenStaticAlive = allStatic;
++            FrameStatistics.Add(StatisticsCounterType.CCL, children.Count);
+ 
+             return anyAliveChanged;
+         }
+@@ -818,6 +847,9 @@ protected void MakeChildAlive(Drawable child)
+ 
+             aliveInternalChildren.Add(child);
+             child.IsAlive = true;
++            MarkSubTreeMaskingDirty();
++            if (ThreadSafety.IsUpdateThread)
++                UpdateThreadInputQueueVersion++;
+ 
+             ChildBecameAlive?.Invoke(child);
+ 
+@@ -842,6 +874,10 @@ protected bool MakeChildDead(Drawable child)
+             {
+                 aliveInternalChildren.Remove(child);
+                 child.IsAlive = false;
++                allChildrenStaticAlive = false;
++                MarkSubTreeMaskingDirty();
++                if (ThreadSafety.IsUpdateThread)
++                    UpdateThreadInputQueueVersion++;
+ 
+                 ChildDied?.Invoke(child);
+             }
+@@ -906,7 +942,7 @@ internal override void UpdateClock(IFrameBasedClock clock)
+         /// If the return value is false, then children are not updated and
+         /// <see cref="UpdateAfterChildren"/> is not called.
+         /// </summary>
+-        protected virtual bool RequiresChildrenUpdate => !IsMaskedAway || !childrenSizeDependencies.IsValid;
++        protected virtual bool RequiresChildrenUpdate => !IsMaskedAway || !ChildrenSizeDependenciesIsValid;
+ 
+         public override bool UpdateSubTree()
+         {
+@@ -919,7 +955,7 @@ public override bool UpdateSubTree()
+ 
+             // If we are not present then there is never a reason to check
+             // for children, as they should never affect our present status.
+-            if (!IsPresent || !RequiresChildrenUpdate) return false;
++            if (!IsPresentFast || !RequiresChildrenUpdate) return false;
+ 
+             UpdateAfterChildrenLife();
+ 
+@@ -959,6 +995,16 @@ private void updateChild(Drawable c)
+             c.UpdateSubTree();
+         }
+ 
++        internal bool SubTreeMaskingDirty = true;
++        private RectangleF lastPassedChildMaskingBounds;
++        private bool hasLastPassedChildMaskingBounds;
++
++        internal void InvalidateCachedChildMaskingBounds()
++        {
++            hasLastPassedChildMaskingBounds = false;
++            MarkSubTreeMaskingDirty();
++        }
++
+         /// <summary>
+         /// Updates all masking calculations for this <see cref="CompositeDrawable"/> and its <see cref="AliveInternalChildren"/>.
+         /// This occurs post-<see cref="UpdateSubTree"/> to ensure that all <see cref="Drawable"/> updates have taken place.
+@@ -972,26 +1018,89 @@ public override bool UpdateSubTreeMasking()
+             if (IsMaskedAway)
+                 return true;
+ 
+-            if (aliveInternalChildren.Count == 0)
+-                return true;
++            updateChildrenSubTreeMasking();
++            return true;
++        }
++
++        private bool updateChildrenSubTreeMasking()
++        {
++            var children = aliveInternalChildren;
++            int count = children.Count;
+ 
+-            if (RequiresChildrenUpdate)
++            if (count == 0)
+             {
+-                for (int i = 0; i < aliveInternalChildren.Count; i++)
+-                    aliveInternalChildren[i].UpdateSubTreeMasking();
++                SubTreeMaskingDirty = false;
++                hasLastPassedChildMaskingBounds = false;
++                return false;
+             }
+ 
+-            return true;
+-        }
++            bool hasCustomRequiresUpdate = (OverrideFlags & TypeOverrideFlags.HasCustomRequiresChildrenUpdate) != 0;
++            if (hasCustomRequiresUpdate && !RequiresChildrenUpdate)
++                return true;
+ 
+-        protected override bool ComputeIsMaskedAway(RectangleF maskingBounds)
+-        {
+-            if (!CanBeFlattened)
+-                return base.ComputeIsMaskedAway(maskingBounds);
++            RectangleF childMaskingBounds = ChildMaskingBounds;
++
++            if (!SubTreeMaskingDirty && hasLastPassedChildMaskingBounds && lastPassedChildMaskingBounds == childMaskingBounds)
++                return false;
+ 
+-            // The masking check is overly expensive (requires creation of ScreenSpaceDrawQuad)
+-            // when only few children exist.
+-            return aliveInternalChildren.Count >= amount_children_required_for_masking_check && base.ComputeIsMaskedAway(maskingBounds);
++            bool anyChildNeedsRecheck = hasCustomRequiresUpdate;
++
++            for (int i = 0; i < count; i++)
++            {
++                Drawable child = children[i];
++                TypeOverrideFlags childFlags = child.OverrideFlags;
++
++                if ((childFlags & TypeOverrideFlags.HasCustomUpdateSubTreeMasking) != 0)
++                {
++                    child.UpdateSubTreeMasking();
++                    anyChildNeedsRecheck = true;
++                    continue;
++                }
++
++                if ((childFlags & (TypeOverrideFlags.HasCustomIsPresent | TypeOverrideFlags.HasCustomComputeIsMaskedAway)) != 0)
++                    anyChildNeedsRecheck = true;
++
++                if (!child.IsPresentFast)
++                {
++                    if (child.IsComposite)
++                    {
++                        var skipped = Unsafe.As<CompositeDrawable>(child);
++                        skipped.hasLastPassedChildMaskingBounds = false;
++                        skipped.SubTreeMaskingDirty = false;
++                    }
++                    continue;
++                }
++
++                if (!child.HasProxy && (childFlags & TypeOverrideFlags.HasCustomComputeMaskingBounds) == 0)
++                {
++                    child.UpdateMasking(in childMaskingBounds);
++                }
++                else
++                {
++                    anyChildNeedsRecheck = true;
++                    RectangleF maskingBounds = child.ComputeMaskingBounds();
++                    child.UpdateMasking(in maskingBounds);
++                }
++
++                if (child.IsComposite)
++                {
++                    var compositeChild = Unsafe.As<CompositeDrawable>(child);
++                    if (!child.IsMaskedAway)
++                    {
++                        anyChildNeedsRecheck |= compositeChild.updateChildrenSubTreeMasking();
++                    }
++                    else
++                    {
++                        compositeChild.hasLastPassedChildMaskingBounds = false;
++                        compositeChild.SubTreeMaskingDirty = false;
++                    }
++                }
++            }
++
++            lastPassedChildMaskingBounds = childMaskingBounds;
++            hasLastPassedChildMaskingBounds = true;
++            SubTreeMaskingDirty = anyChildNeedsRecheck;
++            return anyChildNeedsRecheck;
+         }
+ 
+         /// <summary>
+@@ -1000,12 +1109,20 @@ protected override bool ComputeIsMaskedAway(RectangleF maskingBounds)
+         /// <returns>The <see cref="RectangleF"/> to be used as the masking bounds for <see cref="AliveInternalChildren"/>.</returns>
+         protected virtual RectangleF ComputeChildMaskingBounds() => Masking ? RectangleF.Intersect(ComputeMaskingBounds(), ScreenSpaceDrawQuad.AABBFloat) : ComputeMaskingBounds();
+ 
+-        private readonly LayoutValue<RectangleF> childMaskingBoundsBacking = new LayoutValue<RectangleF>(Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence);
++        private RectangleF childMaskingBoundsValue;
+ 
+         /// <summary>
+         /// The <see cref="RectangleF"/> to be used as the masking bounds for all <see cref="AliveInternalChildren"/>.
+         /// </summary>
+-        public RectangleF ChildMaskingBounds => childMaskingBoundsBacking.IsValid ? childMaskingBoundsBacking : childMaskingBoundsBacking.Value = ComputeChildMaskingBounds();
++        public RectangleF ChildMaskingBounds => (validBuiltInLayouts & BuiltInLayout.ChildMaskingBounds) != 0 ? childMaskingBoundsValue : refreshChildMaskingBounds();
++
++        private RectangleF refreshChildMaskingBounds()
++        {
++            RectangleF value = ComputeChildMaskingBounds();
++            childMaskingBoundsValue = value;
++            ValidateBuiltInLayout(BuiltInLayout.ChildMaskingBounds, DRAW_INFO_INVALIDATION);
++            return value;
++        }
+ 
+         /// <summary>
+         /// Invoked after <see cref="UpdateChildrenLife"/> and <see cref="Drawable.IsPresent"/> state checks have taken place,
+@@ -1049,25 +1166,42 @@ protected override bool OnInvalidate(Invalidation invalidation, InvalidationSour
+             if (invalidation == Invalidation.None)
+                 return anyInvalidated;
+ 
+-            IReadOnlyList<Drawable> targetChildren = aliveInternalChildren;
++            SortedList<Drawable> targetChildren = aliveInternalChildren;
+ 
+             // Non-layout flags must be propagated to all children. As such, it is simplest + quickest to propagate all other relevant flags along with them.
+             if ((invalidation & ~Invalidation.Layout) > 0)
+                 targetChildren = internalChildren;
+ 
+-            for (int i = 0; i < targetChildren.Count; ++i)
++            int count = targetChildren.Count;
++            if (count == 0)
++                return anyInvalidated;
++
++            Invalidation baseChildInvalidation = invalidation;
++            if ((invalidation & Invalidation.RequiredParentSizeToFit) > 0)
++                baseChildInvalidation |= Invalidation.DrawInfo;
++
++            // Other geometry things like rotation, shearing, etc don't affect child properties.
++            baseChildInvalidation &= ~Invalidation.MiscGeometry;
++
++            if ((invalidation & Invalidation.DrawSize) == 0)
+             {
+-                Drawable c = targetChildren[i];
++                if (baseChildInvalidation == Invalidation.None)
++                    return anyInvalidated;
+ 
+-                Invalidation childInvalidation = invalidation;
+-                if ((invalidation & Invalidation.RequiredParentSizeToFit) > 0)
+-                    childInvalidation |= Invalidation.DrawInfo;
++                for (int i = 0; i < count; ++i)
++                    anyInvalidated |= targetChildren[i].Invalidate(baseChildInvalidation, InvalidationSource.Parent);
++
++                return anyInvalidated;
++            }
++
++            for (int i = 0; i < count; ++i)
++            {
++                Drawable c = targetChildren[i];
+ 
+-                // Other geometry things like rotation, shearing, etc don't affect child properties.
+-                childInvalidation &= ~Invalidation.MiscGeometry;
++                Invalidation childInvalidation = baseChildInvalidation;
+ 
+                 // Relative positioning can however affect child geometry.
+-                if (c.RelativePositionAxes != Axes.None && (invalidation & Invalidation.DrawSize) > 0)
++                if (c.RelativePositionAxes != Axes.None)
+                     childInvalidation |= Invalidation.MiscGeometry;
+ 
+                 // No draw size changes if relative size axes does not propagate it downward.
+@@ -1088,30 +1222,37 @@ protected override bool OnInvalidate(Invalidation invalidation, InvalidationSour
+         /// <param name="source">The source <see cref="Drawable"/>.</param>
+         internal void InvalidateChildrenSizeDependencies(Invalidation invalidation, Axes axes, Drawable source)
+         {
+-            // Store the current state of the children size dependencies.
+-            // This state may be restored later if the invalidation proved to be unnecessary.
+-            bool wasValid = childrenSizeDependencies.IsValid;
+-
+-            // The invalidation still needs to occur as normal, since a derived CompositeDrawable may want to respond to children size invalidations.
+-            Invalidate(invalidation, InvalidationSource.Child);
+-
+             // Skip axes that are bypassed.
+             axes &= ~source.BypassAutoSizeAxes;
+ 
+             // Include only axes that this composite is autosizing for.
+             axes &= AutoSizeAxes;
+ 
++            if (axes == Axes.None
++                && !HasChildSourceLayouts
++                && !HasInvalidatedSubscribers
++                && (OverrideFlags & (TypeOverrideFlags.HasCustomOnInvalidate | TypeOverrideFlags.HasCustomDrawNode)) == 0
++                && (invalidation & Invalidation.DrawNode) == 0)
++            {
++                return;
++            }
++
++            // Store the current state of the children size dependencies.
++            // This state may be restored later if the invalidation proved to be unnecessary.
++            bool wasValid = ChildrenSizeDependenciesIsValid;
++
++            // The invalidation still needs to occur as normal, since a derived CompositeDrawable may want to respond to children size invalidations.
++            Invalidate(invalidation, InvalidationSource.Child);
++
+             // If no remaining axes remain, then children size dependencies can immediately be re-validated as the auto-sized size would not change.
+             if (wasValid && axes == Axes.None)
+-                childrenSizeDependencies.Validate();
++                validateChildrenSizeDependencies();
+         }
+ 
+         #endregion
+ 
+         #region DrawNode
+ 
+-        private bool hasCustomDrawNode;
+-
+         internal IShader Shader { get; private set; }
+ 
+         protected override DrawNode CreateDrawNode() => new CompositeDrawableDrawNode(this);
+@@ -1142,15 +1283,16 @@ protected set
+         protected virtual bool CanBeFlattened =>
+             // Masking composite draw nodes define the masking area for their children.
+             !Masking
++            // Preserve invalid-configuration checks when borders or edge effects are set without masking.
++            && BorderThickness == 0.0f
++            && EdgeEffect.Type == EdgeEffectType.None
+             // Proxied drawables have their DrawNodes drawn elsewhere in the scene graph.
+             && !HasProxy
+             // Custom draw nodes may provide custom drawing procedures.
+-            && !hasCustomDrawNode
++            && (OverrideFlags & TypeOverrideFlags.HasCustomDrawNode) == 0
+             // Composites with local vertex batches require their own draw node.
+             && !ForceLocalVertexBatch;
+ 
+-        private const int amount_children_required_for_masking_check = 2;
+-
+         /// <summary>
+         /// This function adds all children's <see cref="DrawNode"/>s to a target List, flattening the children of certain types
+         /// of <see cref="CompositeDrawable"/> subtrees for optimization purposes.
+@@ -1164,8 +1306,9 @@ protected set
+         private static void addFromComposite(ulong frame, int treeIndex, bool forceNewDrawNode, ref int j, CompositeDrawable parentComposite, List<DrawNode> target)
+         {
+             SortedList<Drawable> children = parentComposite.aliveInternalChildren;
++            int childCount = children.Count;
+ 
+-            for (int i = 0; i < children.Count; ++i)
++            for (int i = 0; i < childCount; ++i)
+             {
+                 Drawable drawable = children[i];
+ 
+@@ -1174,18 +1317,21 @@ private static void addFromComposite(ulong frame, int treeIndex, bool forceNewDr
+ 
+                 if (!drawable.IsProxy)
+                 {
+-                    if (!drawable.IsPresent)
++                    if (!drawable.IsPresentFast)
+                         continue;
+ 
+                     if (drawable.IsMaskedAway)
+                         continue;
+ 
+-                    CompositeDrawable composite = drawable as CompositeDrawable;
+-
+-                    if (composite?.CanBeFlattened == true)
++                    if (drawable.IsComposite)
+                     {
+-                        addFromComposite(frame, treeIndex, forceNewDrawNode, ref j, composite, target);
+-                        continue;
++                        CompositeDrawable composite = Unsafe.As<CompositeDrawable>(drawable);
++
++                        if (composite.CanBeFlattened)
++                        {
++                            addFromComposite(frame, treeIndex, forceNewDrawNode, ref j, composite, target);
++                            continue;
++                        }
+                     }
+                 }
+ 
+@@ -1198,7 +1344,10 @@ private static void addFromComposite(ulong frame, int treeIndex, bool forceNewDr
+                 else
+                 {
+                     if (j < target.Count)
+-                        target[j] = next;
++                    {
++                        if (!ReferenceEquals(target[j], next))
++                            target[j] = next;
++                    }
+                     else
+                         target.Add(next);
+                     j++;
+@@ -1214,19 +1363,30 @@ internal override DrawNode GenerateDrawNodeSubtree(ulong frame, int treeIndex, b
+ 
+             DrawNode node = base.GenerateDrawNodeSubtree(frame, treeIndex, forceNewDrawNode);
+ 
+-            if (!(node is ICompositeDrawNode cNode))
+-                return null;
++            List<DrawNode> children;
+ 
+-            cNode.Children ??= new List<DrawNode>(aliveInternalChildren.Count);
++            if (node is CompositeDrawableDrawNode compositeNode)
++            {
++                children = compositeNode.Children ??= new List<DrawNode>(aliveInternalChildren.Count);
+ 
+-            if (cNode.AddChildDrawNodes)
++                if (!compositeNode.AddChildDrawNodes)
++                    return node;
++            }
++            else if (node is ICompositeDrawNode cNode)
+             {
+-                int j = 0;
+-                addFromComposite(frame, treeIndex, forceNewDrawNode, ref j, this, cNode.Children);
++                children = cNode.Children ??= new List<DrawNode>(aliveInternalChildren.Count);
+ 
+-                if (j < cNode.Children.Count)
+-                    cNode.Children.RemoveRange(j, cNode.Children.Count - j);
++                if (!cNode.AddChildDrawNodes)
++                    return node;
+             }
++            else
++                return null;
++
++            int j = 0;
++            addFromComposite(frame, treeIndex, forceNewDrawNode, ref j, this, children);
++
++            if (j < children.Count)
++                children.RemoveRange(j, children.Count - j);
+ 
+             return node;
+         }
+@@ -1276,7 +1436,7 @@ public override void ClearTransformsAfter(double time, bool propagateChildren =
+             base.ClearTransformsAfter(time, propagateChildren, targetMember);
+ 
+             if (AutoSizeAxes != Axes.None && AutoSizeDuration > 0)
+-                childrenSizeDependencies.Invalidate();
++                invalidateChildrenSizeDependencies();
+ 
+             if (!propagateChildren)
+                 return;
+@@ -1429,13 +1589,54 @@ internal override bool BuildNonPositionalInputQueue(List<Drawable> queue, bool a
+             if (!base.BuildNonPositionalInputQueue(queue, allowBlocking))
+                 return false;
+ 
+-            for (int i = 0; i < aliveInternalChildren.Count; ++i)
++            BuildNonPositionalInputQueueChildren(queue, allowBlocking);
++            return true;
++        }
++
++        internal void BuildNonPositionalInputQueueChildren(List<Drawable> queue, bool allowBlocking)
++        {
++            var children = aliveInternalChildren;
++            int count = children.Count;
++
++            for (int i = 0; i < count; ++i)
+             {
+-                if (ShouldBeConsideredForInput(aliveInternalChildren[i]))
+-                    aliveInternalChildren[i].BuildNonPositionalInputQueue(queue, allowBlocking);
++                Drawable child = children[i];
++                if (ShouldBeConsideredForInput(child))
++                    child.BuildNonPositionalInputQueue(queue, allowBlocking);
+             }
++        }
+ 
+-            return true;
++        internal override Drawable FindTopMostRequestingFocus(ref bool onlyGlobal)
++        {
++            if (!PropagateNonPositionalInputSubTree)
++                return null;
++
++            Drawable found = FindTopMostRequestingFocusChildren(ref onlyGlobal);
++            if (found != null)
++                return found;
++
++            if (HandleNonPositionalInput && (!onlyGlobal || this is Input.IHandleGlobalKeyboardInput) && RequestsFocus)
++                return this;
++
++            return null;
++        }
++
++        internal Drawable FindTopMostRequestingFocusChildren(ref bool onlyGlobal)
++        {
++            var children = aliveInternalChildren;
++
++            for (int i = children.Count - 1; i >= 0; i--)
++            {
++                Drawable child = children[i];
++                if (!ShouldBeConsideredForInput(child))
++                    continue;
++
++                Drawable found = child.FindTopMostRequestingFocus(ref onlyGlobal);
++                if (found != null)
++                    return found;
++            }
++
++            return null;
+         }
+ 
+         /// <summary>
+@@ -1457,13 +1658,21 @@ internal override bool BuildPositionalInputQueue(Vector2 screenSpacePos, List<Dr
+             if (!ReceivePositionalInputAtSubTree(screenSpacePos))
+                 return false;
+ 
+-            for (int i = 0; i < aliveInternalChildren.Count; ++i)
++            BuildPositionalInputQueueChildren(screenSpacePos, queue);
++            return true;
++        }
++
++        internal void BuildPositionalInputQueueChildren(Vector2 screenSpacePos, List<Drawable> queue)
++        {
++            var children = aliveInternalChildren;
++            int count = children.Count;
++
++            for (int i = 0; i < count; ++i)
+             {
+-                if (ShouldBeConsideredForInput(aliveInternalChildren[i]))
+-                    aliveInternalChildren[i].BuildPositionalInputQueue(screenSpacePos, queue);
++                Drawable child = children[i];
++                if (ShouldBeConsideredForInput(child))
++                    child.BuildPositionalInputQueue(screenSpacePos, queue);
+             }
+-
+-            return true;
+         }
+ 
+         #endregion
+@@ -1640,19 +1849,40 @@ public override RectangleF BoundingBox
+                 if (cRadius == 0.0f)
+                     return base.BoundingBox;
+ 
+-                RectangleF drawRect = LayoutRectangle.Shrink(cRadius);
++                RectangleF layoutRect = LayoutRectangle;
++
++                if (Parent != null && Rotation == 0 && Shear == Vector2.Zero
++                    && (OverrideFlags & TypeOverrideFlags.HasCustomDrawInfo) == 0
++                    && (Parent.OverrideFlags & TypeOverrideFlags.HasCustomDrawInfo) == 0
++                    && layoutRect.Width >= cRadius * 2 && layoutRect.Height >= cRadius * 2)
++                {
++                    return base.BoundingBox;
++                }
++
++                RectangleF drawRect = layoutRect.Shrink(cRadius);
++
++                // Compute the parent-space transform matrix once instead of four separate ToParentSpace round-trips.
++                Matrix3 toParent = DrawInfo.Matrix * Parent.DrawInfo.MatrixInverse;
++
++                Vector2 u, v;
++                if (toParent.M13 == 0 && toParent.M23 == 0 && toParent.M33 == 1)
++                {
++                    u = new Vector2(cRadius * toParent.M11, cRadius * toParent.M12);
++                    v = new Vector2(cRadius * toParent.M21, cRadius * toParent.M22);
++                }
++                else
++                {
++                    Vector2 offset = Vector2Extensions.Transform(Vector2.Zero, toParent);
++                    u = Vector2Extensions.Transform(new Vector2(cRadius, 0), toParent) - offset;
++                    v = Vector2Extensions.Transform(new Vector2(0, cRadius), toParent) - offset;
++                }
+ 
+-                // Inflate bounding box in parent space by the half-size of the bounding box of the
+-                // ellipse obtained by transforming the unit circle into parent space.
+-                Vector2 offset = ToParentSpace(Vector2.Zero);
+-                Vector2 u = ToParentSpace(new Vector2(cRadius, 0)) - offset;
+-                Vector2 v = ToParentSpace(new Vector2(0, cRadius)) - offset;
+                 Vector2 inflation = new Vector2(
+                     MathF.Sqrt(u.X * u.X + v.X * v.X),
+                     MathF.Sqrt(u.Y * u.Y + v.Y * v.Y)
+                 );
+ 
+-                RectangleF result = ToParentSpace(drawRect).AABBFloat.Inflate(inflation);
++                RectangleF result = (Quad.FromRectangle(drawRect) * toParent).AABBFloat.Inflate(inflation);
+                 // The above algorithm will return incorrect results if the rounded corners are not fully visible.
+                 // To limit bad behavior we at least enforce here, that the bounding box with rounded corners
+                 // is never larger than the bounding box without.
+@@ -1808,9 +2038,9 @@ protected set
+                 autoSizeAxes = value;
+ 
+                 if (value == Axes.None)
+-                    childrenSizeDependencies.Validate();
++                    validateChildrenSizeDependencies();
+                 else
+-                    childrenSizeDependencies.Invalidate();
++                    invalidateChildrenSizeDependencies();
+ 
+                 OnSizingChanged();
+             }
+@@ -1834,11 +2064,21 @@ protected set
+         internal event Action OnAutoSize;
+ 
+         /// <summary>
+-        /// Whether the <see cref="childrenSizeDependencies"/> layout is valid.
++        /// Whether the children size dependencies layout is valid.
+         /// </summary>
+-        internal bool ChildrenSizeDependenciesIsValid => childrenSizeDependencies.IsValid;
++        internal bool ChildrenSizeDependenciesIsValid => (validBuiltInLayouts & BuiltInLayout.ChildrenSizeDependencies) != 0;
++
++        private void validateChildrenSizeDependencies() =>
++            ValidateBuiltInLayout(BuiltInLayout.ChildrenSizeDependencies, Invalidation.RequiredParentSizeToFit | Invalidation.Presence);
+ 
+-        private readonly LayoutValue childrenSizeDependencies = new LayoutValue(Invalidation.RequiredParentSizeToFit | Invalidation.Presence, InvalidationSource.Child);
++        private void invalidateChildrenSizeDependencies()
++        {
++            if ((validBuiltInLayouts & BuiltInLayout.ChildrenSizeDependencies) == 0)
++                return;
++
++            validBuiltInLayouts &= ~BuiltInLayout.ChildrenSizeDependencies;
++            FrameStatistics.Increment(StatisticsCounterType.Invalidations);
++        }
+ 
+         public override float Width
+         {
+@@ -1962,10 +2202,10 @@ private void updateChildrenSizeDependencies()
+ 
+             try
+             {
+-                if (!childrenSizeDependencies.IsValid)
++                if (!ChildrenSizeDependenciesIsValid)
+                 {
+                     updateAutoSize();
+-                    childrenSizeDependencies.Validate();
++                    validateChildrenSizeDependencies();
+                 }
+             }
+             finally
+@@ -1976,7 +2216,8 @@ private void updateChildrenSizeDependencies()
+ 
+         private void autoSizeResizeTo(Vector2 newSize, double duration = 0, Easing easing = Easing.None)
+         {
+-            var currentTransform = TransformsForTargetMember(nameof(baseSize)).FirstOrDefault() as AutoSizeTransform;
++            var transforms = GetTransformsForTargetMember(nameof(baseSize));
++            var currentTransform = transforms != null && transforms.Count > 0 ? transforms[0] as AutoSizeTransform : null;
+ 
+             if ((currentTransform?.EndValue ?? Size) != newSize)
+             {
+diff --git a/osu.Framework/Graphics/Containers/FillFlowContainer.cs b/osu.Framework/Graphics/Containers/FillFlowContainer.cs
+index 68adcee5f..46c78244c 100644
+--- a/osu.Framework/Graphics/Containers/FillFlowContainer.cs
++++ b/osu.Framework/Graphics/Containers/FillFlowContainer.cs
+@@ -2,9 +2,10 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Buffers;
++using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Linq;
++using System.Reflection;
+ using osu.Framework.Extensions.EnumExtensions;
+ using osu.Framework.Utils;
+ using osuTK;
+@@ -43,6 +44,18 @@ public partial class FillFlowContainer : FillFlowContainer<Drawable>
+     /// </summary>
+     public partial class FillFlowContainer<T> : FlowContainer<T>, IFillFlowContainer where T : Drawable
+     {
++        private static readonly ConcurrentDictionary<Type, bool> custom_compute_layout_positions_cache = new ConcurrentDictionary<Type, bool>();
++
++        private readonly bool hasCustomComputeLayoutPositions;
++        private readonly List<int> rowIndices = new List<int>();
++        private readonly List<float> rowOffsetsToMiddle = new List<float>();
++
++        public FillFlowContainer()
++        {
++            hasCustomComputeLayoutPositions = custom_compute_layout_positions_cache.GetOrAdd(GetType(), static t =>
++                t.GetMethod(nameof(ComputeLayoutPositions), BindingFlags.Instance | BindingFlags.NonPublic)?.DeclaringType != typeof(FillFlowContainer<T>));
++        }
++
+         private FillDirection direction = FillDirection.Full;
+ 
+         /// <summary>
+@@ -96,8 +109,29 @@ private Vector2 spacingFactor(Drawable c)
+             return result;
+         }
+ 
++        internal override bool SupportsDirectLayout => !hasCustomComputeLayoutPositions;
++
++        internal override void ComputeLayoutPositionsDirect(List<Drawable> flowingChildren, List<Vector2> positions) =>
++            computeLayoutPositions(flowingChildren, positions);
++
+         protected override IEnumerable<Vector2> ComputeLayoutPositions()
+         {
++            var children = FlowingChildren.ToArray();
++            if (children.Length == 0)
++                return Array.Empty<Vector2>();
++
++            var positions = new List<Vector2>(children.Length);
++            computeLayoutPositions(children, positions);
++            return positions;
++        }
++
++        private void computeLayoutPositions(IReadOnlyList<Drawable> children, List<Vector2> positions)
++        {
++            positions.Clear();
++
++            if (children.Count == 0)
++                return;
++
+             var max = MaximumSize;
+ 
+             if (max == Vector2.Zero)
+@@ -110,19 +144,15 @@ protected override IEnumerable<Vector2> ComputeLayoutPositions()
+                 max.Y = AutoSizeAxes.HasFlagFast(Axes.Y) ? float.MaxValue : s.Y;
+             }
+ 
+-            var children = FlowingChildren.ToArray();
+-            if (children.Length == 0)
+-                yield break;
+-
+-            // The positions for each child we will return later on.
+-            var layoutPositions = ArrayPool<Vector2>.Shared.Rent(children.Length);
++            if (positions.Capacity < children.Count)
++                positions.Capacity = children.Count;
+ 
+-            // We need to keep track of row widths such that we can compute correct
+-            // positions for horizontal centre anchor children.
+-            // We also store for each child to which row it belongs.
+-            int[] rowIndices = ArrayPool<int>.Shared.Rent(children.Length);
++            rowIndices.Clear();
++            if (rowIndices.Capacity < children.Count)
++                rowIndices.Capacity = children.Count;
+ 
+-            var rowOffsetsToMiddle = new List<float> { 0 };
++            rowOffsetsToMiddle.Clear();
++            rowOffsetsToMiddle.Add(0);
+ 
+             // Variables keeping track of the current state while iterating over children
+             // and computing initial flow positions.
+@@ -133,10 +163,9 @@ protected override IEnumerable<Vector2> ComputeLayoutPositions()
+             // First pass, computing initial flow positions
+             Vector2 size = Vector2.Zero;
+ 
+-            // defer the return of the rented lists
+             try
+             {
+-                for (int i = 0; i < children.Length; ++i)
++                for (int i = 0; i < children.Count; ++i)
+                 {
+                     Drawable c = children[i];
+ 
+@@ -188,7 +217,7 @@ static Axes toAxes(FillDirection direction)
+                         current.X = 0;
+                         current.Y += rowHeight;
+ 
+-                        layoutPositions[i] = current;
++                        positions.Add(current);
+ 
+                         rowOffsetsToMiddle.Add(0);
+                         rowBeginOffset = spacingFactor(c).X * size.X;
+@@ -197,17 +226,17 @@ static Axes toAxes(FillDirection direction)
+                     }
+                     else
+                     {
+-                        layoutPositions[i] = current;
++                        positions.Add(current);
+ 
+                         // Compute offset to the middle of the row, to be applied in case of centre anchor
+                         // in a second pass.
+                         rowOffsetsToMiddle[^1] = rowBeginOffset - rowWidth / 2;
+                     }
+ 
+-                    rowIndices[i] = rowOffsetsToMiddle.Count - 1;
++                    rowIndices.Add(rowOffsetsToMiddle.Count - 1);
+                     Vector2 stride = Vector2.Zero;
+ 
+-                    if (i < children.Length - 1)
++                    if (i < children.Count - 1)
+                     {
+                         // Compute stride. Note, that the stride depends on the origins of the drawables
+                         // on both sides of the step to be taken.
+@@ -226,13 +255,13 @@ static Axes toAxes(FillDirection direction)
+                     current.X += stride.X;
+                 }
+ 
+-                float height = layoutPositions[children.Length - 1].Y;
++                float height = positions[children.Count - 1].Y;
+ 
+                 Vector2 ourRelativeAnchor = children[0].RelativeAnchorPosition;
+ 
+                 // Second pass, adjusting the positions for anchors of children.
+                 // Uses rowWidths and height for centre-anchors.
+-                for (int i = 0; i < children.Length; i++)
++                for (int i = 0; i < children.Count; i++)
+                 {
+                     var c = children[i];
+ 
+@@ -269,7 +298,7 @@ static Axes toAxes(FillDirection direction)
+                             break;
+                     }
+ 
+-                    var layoutPosition = layoutPositions[i];
++                    var layoutPosition = positions[i];
+                     if (c.Anchor.HasFlagFast(Anchor.x1))
+                         // Begin flow at centre of row
+                         layoutPosition.X += rowOffsetsToMiddle[rowIndices[i]];
+@@ -284,13 +313,13 @@ static Axes toAxes(FillDirection direction)
+                         // Flow bottom-to-top
+                         layoutPosition.Y = -layoutPosition.Y;
+ 
+-                    yield return layoutPosition;
++                    positions[i] = layoutPosition;
+                 }
+             }
+             finally
+             {
+-                ArrayPool<Vector2>.Shared.Return(layoutPositions);
+-                ArrayPool<int>.Shared.Return(rowIndices);
++                rowIndices.Clear();
++                rowOffsetsToMiddle.Clear();
+             }
+         }
+     }
+diff --git a/osu.Framework/Graphics/Containers/FlowContainer.cs b/osu.Framework/Graphics/Containers/FlowContainer.cs
+index 78f9f40d0..179317ed3 100644
+--- a/osu.Framework/Graphics/Containers/FlowContainer.cs
++++ b/osu.Framework/Graphics/Containers/FlowContainer.cs
+@@ -4,6 +4,7 @@
+ #nullable disable
+ 
+ using System;
++using System.Collections.Concurrent;
+ using System.Collections.Generic;
+ using System.Diagnostics;
+ using System.Linq;
+@@ -22,8 +23,28 @@ public abstract partial class FlowContainer<T> : Container<T>
+     {
+         internal event Action OnLayout;
+ 
++        private static readonly ConcurrentDictionary<Type, bool> custom_flowing_children_cache = new ConcurrentDictionary<Type, bool>();
++        private static readonly Comparison<Drawable> child_id_comparison = static (a, b) => a.ChildID.CompareTo(b.ChildID);
++
++        private readonly bool hasCustomFlowingChildren;
++
++        private List<Drawable> baseFlowingChildren;
++        private List<Drawable> layoutFlowingChildren;
++        private List<Vector2> layoutPositionsBuffer;
++
++        private Comparison<Drawable> flowingChildComparison;
++        private bool hasCustomLayoutPositions;
++        private bool inPerformLayout;
++        private bool baseFlowingChildrenUsed;
++
+         protected FlowContainer()
+         {
++            hasCustomFlowingChildren = custom_flowing_children_cache.GetOrAdd(GetType(), static t =>
++            {
++                var getter = t.GetProperty(nameof(FlowingChildren))?.GetMethod;
++                return getter != null && getter.DeclaringType != getter.GetBaseDefinition().DeclaringType;
++            });
++
+             AddLayout(layout);
+             AddLayout(childLayout);
+         }
+@@ -98,6 +119,7 @@ protected internal override bool RemoveInternal(Drawable drawable, bool disposeI
+         protected internal override void ClearInternal(bool disposeChildren = true)
+         {
+             layoutChildren.Clear();
++            hasCustomLayoutPositions = false;
+             // we have to ensure that the layout gets invalidated since Adding or Removing a child will affect the layout. The base class will not invalidate
+             // if we are set to AutoSizeAxes.None, but even in that situation, the layout can and often does change when children are added/removed.
+             InvalidateLayout();
+@@ -116,6 +138,10 @@ public void SetLayoutPosition(Drawable drawable, float newPosition)
+                 throw new InvalidOperationException($"Cannot change layout position of drawable which is not contained within this {nameof(FlowContainer<>)}.");
+ 
+             layoutChildren[drawable] = newPosition;
++
++            if (newPosition != 0f)
++                hasCustomLayoutPositions = true;
++
+             InvalidateLayout();
+         }
+ 
+@@ -154,19 +180,157 @@ protected override bool UpdateChildrenLife()
+             return changed;
+         }
+ 
++        private Comparison<Drawable> getFlowingChildComparison() => flowingChildComparison ??= (a, b) =>
++        {
++            int cmp = layoutChildren[a].CompareTo(layoutChildren[b]);
++            return cmp != 0 ? cmp : a.ChildID.CompareTo(b.ChildID);
++        };
++
++        private void populateBaseFlowingChildren(List<Drawable> target)
++        {
++            target.Clear();
++
++            var alive = AliveInternalChildren;
++            int count = alive.Count;
++            if (count == 0)
++                return;
++
++            bool needsSort = hasCustomLayoutPositions;
++            ulong lastChildId = 0;
++
++            for (int i = 0; i < count; i++)
++            {
++                Drawable d = alive[i];
++                if (!d.IsPresent)
++                    continue;
++
++                if (!needsSort && d.ChildID < lastChildId)
++                    needsSort = true;
++
++                lastChildId = d.ChildID;
++                target.Add(d);
++            }
++
++            if (needsSort && target.Count > 1)
++                target.Sort(hasCustomLayoutPositions ? getFlowingChildComparison() : child_id_comparison);
++        }
++
+         /// <summary>
+         /// Gets the children that appear in the flow of this <see cref="FlowContainer{T}"/> in the order in which they are processed within the flowing layout.
+         /// </summary>
+-        public virtual IEnumerable<Drawable> FlowingChildren => AliveInternalChildren.Where(d => d.IsPresent).OrderBy(d => layoutChildren[d]).ThenBy(d => d.ChildID);
++        public virtual IEnumerable<Drawable> FlowingChildren
++        {
++            get
++            {
++                if (inPerformLayout && !baseFlowingChildrenUsed)
++                {
++                    baseFlowingChildrenUsed = true;
++                    baseFlowingChildren ??= new List<Drawable>();
++                    populateBaseFlowingChildren(baseFlowingChildren);
++                    return baseFlowingChildren;
++                }
++
++                var result = new List<Drawable>(AliveInternalChildren.Count);
++                populateBaseFlowingChildren(result);
++                return result;
++            }
++        }
+ 
+         protected abstract IEnumerable<Vector2> ComputeLayoutPositions();
+ 
++        internal virtual bool SupportsDirectLayout => false;
++
++        internal virtual void ComputeLayoutPositionsDirect(List<Drawable> flowingChildren, List<Vector2> positions) =>
++            throw new NotSupportedException();
++
++        private void applyLayoutPosition(Drawable drawable, Vector2 pos)
++        {
++            Debug.Assert(drawable != null);
++
++            if (drawable.RelativePositionAxes != Axes.None)
++                throw new InvalidOperationException($"A flow container cannot contain a child with relative positioning (it is {drawable.RelativePositionAxes}).");
++
++            FlowTransform existingTransform = null;
++            var transforms = drawable.GetTransformsForTargetMember(FlowTransform.TARGET_MEMBER);
++
++            if (transforms != null)
++            {
++                for (int i = 0; i < transforms.Count; i++)
++                {
++                    if (transforms[i] is FlowTransform flowTransform)
++                    {
++                        existingTransform = flowTransform;
++                        break;
++                    }
++                }
++            }
++
++            Vector2 currentTargetPos = existingTransform?.EndValue ?? drawable.Position;
++
++            if (Precision.AlmostEquals(currentTargetPos, pos)) return;
++
++            if (LayoutDuration > 0)
++                drawable.TransformTo(drawable.PopulateTransform(new FlowTransform { Rewindable = false }, pos, LayoutDuration, LayoutEasing));
++            else
++            {
++                if (existingTransform != null) drawable.ClearTransforms(false, FlowTransform.TARGET_MEMBER);
++                drawable.Position = pos;
++            }
++        }
++
+         private void performLayout()
+         {
+             OnLayout?.Invoke();
+ 
+-            if (!Children.Any())
++            if (Children.Count == 0)
++                return;
++
++            if (SupportsDirectLayout)
++            {
++                var flowingChildren = layoutFlowingChildren ??= new List<Drawable>();
++                var positions = layoutPositionsBuffer ??= new List<Vector2>();
++
++                try
++                {
++                    if (!hasCustomFlowingChildren)
++                        populateBaseFlowingChildren(flowingChildren);
++                    else
++                    {
++                        flowingChildren.Clear();
++                        baseFlowingChildrenUsed = false;
++                        inPerformLayout = true;
++
++                        try
++                        {
++                            foreach (var d in FlowingChildren)
++                                flowingChildren.Add(d);
++                        }
++                        finally
++                        {
++                            inPerformLayout = false;
++                            baseFlowingChildren?.Clear();
++                        }
++                    }
++
++                    ComputeLayoutPositionsDirect(flowingChildren, positions);
++
++                    if (positions.Count != flowingChildren.Count)
++                    {
++                        throw new InvalidOperationException(
++                            $"{GetType().FullName}.{nameof(ComputeLayoutPositions)} returned a total of {positions.Count} positions for {flowingChildren.Count} children. {nameof(ComputeLayoutPositions)} must return 1 position per child.");
++                    }
++
++                    for (int i = 0; i < flowingChildren.Count; i++)
++                        applyLayoutPosition(flowingChildren[i], positions[i]);
++                }
++                finally
++                {
++                    flowingChildren.Clear();
++                    positions.Clear();
++                }
++
+                 return;
++            }
+ 
+             int processedCount = 0;
+ 
+@@ -188,28 +352,8 @@ private void performLayout()
+                     if (!nextPos)
+                         return;
+ 
+-                    var drawable = drawableEnumerator.Current;
+-                    var pos = positionEnumerator.Current;
+-
+                     processedCount++;
+-
+-                    Debug.Assert(drawable != null);
+-
+-                    if (drawable.RelativePositionAxes != Axes.None)
+-                        throw new InvalidOperationException($"A flow container cannot contain a child with relative positioning (it is {drawable.RelativePositionAxes}).");
+-
+-                    var existingTransform = drawable.TransformsForTargetMember(FlowTransform.TARGET_MEMBER).FirstOrDefault(x => x is FlowTransform) as FlowTransform;
+-                    Vector2 currentTargetPos = existingTransform?.EndValue ?? drawable.Position;
+-
+-                    if (Precision.AlmostEquals(currentTargetPos, pos)) continue;
+-
+-                    if (LayoutDuration > 0)
+-                        drawable.TransformTo(drawable.PopulateTransform(new FlowTransform { Rewindable = false }, pos, LayoutDuration, LayoutEasing));
+-                    else
+-                    {
+-                        if (existingTransform != null) drawable.ClearTransforms(false, FlowTransform.TARGET_MEMBER);
+-                        drawable.Position = pos;
+-                    }
++                    applyLayoutPosition(drawableEnumerator.Current, positionEnumerator.Current);
+                 }
+             }
+         }
+diff --git a/osu.Framework/Graphics/Containers/GridContainer.cs b/osu.Framework/Graphics/Containers/GridContainer.cs
+index b7d53df87..dc754d756 100644
+--- a/osu.Framework/Graphics/Containers/GridContainer.cs
++++ b/osu.Framework/Graphics/Containers/GridContainer.cs
+@@ -326,48 +326,75 @@ private float[] getCellSizesAlongAxis(Axes axis, float spanLength)
+         /// <returns><paramref name="cellSizes"/>.</returns>
+         private float[] distribute(Dimension[] dimensions, float spanLength, float[] cellSizes)
+         {
+-            // Indices of all distributed cells
+-            int[] distributedIndices = Enumerable.Range(0, cellSizes.Length).Where(i => i >= dimensions.Length || dimensions[i].Mode == GridSizeMode.Distributed).ToArray();
++            float requiredSize = 0;
++            int distributionCount = 0;
+ 
+-            // The dimensions corresponding to all distributed cells
+-            IEnumerable<DimensionEntry> distributedDimensions = distributedIndices.Select(i => new DimensionEntry(i, i >= dimensions.Length ? new Dimension() : dimensions[i]));
++            for (int i = 0; i < cellSizes.Length; i++)
++            {
++                requiredSize += cellSizes[i];
++                if (i >= dimensions.Length || dimensions[i].Mode == GridSizeMode.Distributed)
++                    distributionCount++;
++            }
++
++            if (distributionCount == 0)
++                return cellSizes;
+ 
+-            // Total number of distributed cells
+-            int distributionCount = distributedIndices.Length;
++            Span<int> distributedIndices = distributionCount <= 64
++                ? stackalloc int[distributionCount]
++                : new int[distributionCount];
+ 
+-            // Non-distributed size
+-            float requiredSize = cellSizes.Sum();
++            int writeIdx = 0;
++            for (int i = 0; i < cellSizes.Length; i++)
++            {
++                if (i >= dimensions.Length || dimensions[i].Mode == GridSizeMode.Distributed)
++                    distributedIndices[writeIdx++] = i;
++            }
++
++            // Insertion sort by Dimension.Range (stable, matches OrderBy, zero heap allocations).
++            for (int i = 1; i < distributionCount; i++)
++            {
++                int keyIndex = distributedIndices[i];
++                float keyRange = keyIndex >= dimensions.Length ? float.MaxValue : dimensions[keyIndex].Range;
++                int j = i - 1;
++
++                while (j >= 0)
++                {
++                    int prevIndex = distributedIndices[j];
++                    float prevRange = prevIndex >= dimensions.Length ? float.MaxValue : dimensions[prevIndex].Range;
++                    if (prevRange <= keyRange)
++                        break;
++
++                    distributedIndices[j + 1] = prevIndex;
++                    j--;
++                }
++
++                distributedIndices[j + 1] = keyIndex;
++            }
+ 
+             // Distribution size for _each_ distributed cell
+             float distributionSize = Math.Max(0, spanLength - requiredSize) / distributionCount;
++            int remaining = distributionCount;
+ 
+             // Write the sizes of distributed cells. Ordering is important to maximize excess at every step
+-            foreach (var entry in distributedDimensions.OrderBy(d => d.Dimension.Range))
++            for (int i = 0; i < distributionCount; i++)
+             {
++                int index = distributedIndices[i];
++                float minSize = index >= dimensions.Length ? 0 : dimensions[index].MinSize;
++                float maxSize = index >= dimensions.Length ? float.MaxValue : dimensions[index].MaxSize;
++                float range = maxSize - minSize;
++
+                 // Cells start off at their minimum size, and the total size should not exceed their maximum size
+-                cellSizes[entry.Index] = Math.Min(entry.Dimension.MaxSize, entry.Dimension.MinSize + distributionSize);
++                cellSizes[index] = Math.Min(maxSize, minSize + distributionSize);
+ 
+                 // If there's no excess, any further distributions are guaranteed to also have no excess, so this becomes a null-op
+                 // If there is an excess, the excess should be re-distributed among all other n-1 distributed cells
+-                if (--distributionCount > 0)
+-                    distributionSize += Math.Max(0, distributionSize - entry.Dimension.Range) / distributionCount;
++                if (--remaining > 0)
++                    distributionSize += Math.Max(0, distributionSize - range) / remaining;
+             }
+ 
+             return cellSizes;
+         }
+ 
+-        private readonly struct DimensionEntry
+-        {
+-            public readonly int Index;
+-            public readonly Dimension Dimension;
+-
+-            public DimensionEntry(int index, Dimension dimension)
+-            {
+-                Index = index;
+-                Dimension = dimension;
+-            }
+-        }
+-
+         /// <summary>
+         /// Represents one cell of the <see cref="GridContainer"/>.
+         /// </summary>
+diff --git a/osu.Framework/Graphics/Containers/OverlayContainer.cs b/osu.Framework/Graphics/Containers/OverlayContainer.cs
+index 7bbf1b8bc..61478cd91 100644
+--- a/osu.Framework/Graphics/Containers/OverlayContainer.cs
++++ b/osu.Framework/Graphics/Containers/OverlayContainer.cs
+@@ -41,6 +41,27 @@ internal override bool BuildNonPositionalInputQueue(List<Drawable> queue, bool a
+             return base.BuildNonPositionalInputQueue(queue, allowBlocking);
+         }
+ 
++        internal override Drawable? FindTopMostRequestingFocus(ref bool onlyGlobal)
++        {
++            if (!PropagateNonPositionalInputSubTree)
++                return null;
++
++            Drawable? found = FindTopMostRequestingFocusChildren(ref onlyGlobal);
++            if (found != null)
++                return found;
++
++            if (HandleNonPositionalInput)
++            {
++                if ((!onlyGlobal || this is IHandleGlobalKeyboardInput) && RequestsFocus)
++                    return this;
++
++                if (BlockNonPositionalInput)
++                    onlyGlobal = true;
++            }
++
++            return null;
++        }
++
+         public override bool DragBlocksClick => false;
+ 
+         protected override bool OnHover(HoverEvent e) => BlockPositionalInput;
+diff --git a/osu.Framework/Graphics/Cursor/CursorEffectContainer.cs b/osu.Framework/Graphics/Cursor/CursorEffectContainer.cs
+index 83285e9d3..b01b249f0 100644
+--- a/osu.Framework/Graphics/Cursor/CursorEffectContainer.cs
++++ b/osu.Framework/Graphics/Cursor/CursorEffectContainer.cs
+@@ -35,6 +35,7 @@ protected override void LoadComplete()
+         private readonly HashSet<IDrawable> nestedContainerChildDrawables = new HashSet<IDrawable>();
+         private readonly List<IDrawable> newChildDrawables = new List<IDrawable>();
+         private readonly List<TTarget> targetChildren = new List<TTarget>();
++        private readonly List<TTarget> resultTargets = new List<TTarget>();
+ 
+         private void findTargetChildren()
+         {
+@@ -134,12 +135,14 @@ protected SlimReadOnlyListWrapper<TTarget> FindTargets()
+             if (targetChildren.Count == 0)
+                 return empty_list;
+ 
+-            List<TTarget> result = new List<TTarget>(targetChildren);
+-            result.Reverse();
++            resultTargets.Clear();
++
++            for (int i = targetChildren.Count - 1; i >= 0; i--)
++                resultTargets.Add(targetChildren[i]);
+ 
+             targetChildren.Clear();
+ 
+-            return result.AsSlimReadOnly();
++            return resultTargets.AsSlimReadOnly();
+         }
+     }
+ }
+diff --git a/osu.Framework/Graphics/Cursor/TooltipContainer.cs b/osu.Framework/Graphics/Cursor/TooltipContainer.cs
+index 3f4c65ab5..5bef68e53 100644
+--- a/osu.Framework/Graphics/Cursor/TooltipContainer.cs
++++ b/osu.Framework/Graphics/Cursor/TooltipContainer.cs
+@@ -183,7 +183,32 @@ private struct TimedPosition
+             public Vector2 Position;
+         }
+ 
+-        private object getTargetContent(ITooltipContentProvider target) => (target as IHasCustomTooltip)?.TooltipContent ?? (target as IHasTooltip)?.TooltipText;
++        private static void setTooltipContent(ITooltip tooltip, ITooltipContentProvider target)
++        {
++            if (target is IHasCustomTooltip customTooltip)
++            {
++                object customContent = customTooltip.TooltipContent;
++                if (customContent != null)
++                {
++                    tooltip.SetContent(customContent);
++                    return;
++                }
++            }
++
++            if (target is IHasTooltip textTooltip)
++            {
++                if (tooltip is ITooltip<LocalisableString> localisableTooltip)
++                {
++                    localisableTooltip.SetContent(textTooltip.TooltipText);
++                    return;
++                }
++
++                tooltip.SetContent(textTooltip.TooltipText);
++                return;
++            }
++
++            tooltip.SetContent(null);
++        }
+ 
+         protected override void Update()
+         {
+@@ -198,7 +223,7 @@ protected override void Update()
+                 var proposedTooltip = getTooltip(target);
+ 
+                 if (proposedTooltip.GetType() == CurrentTooltip.GetType())
+-                    CurrentTooltip.SetContent(getTargetContent(target));
++                    setTooltipContent(CurrentTooltip, target);
+                 else
+                 {
+                     RemoveInternal((Drawable)CurrentTooltip, false);
+@@ -221,12 +246,17 @@ protected override void Update()
+ 
+         private bool hasValidTooltip(ITooltipContentProvider target)
+         {
+-            object targetContent = getTargetContent(target);
++            if (target is IHasCustomTooltip customTooltip)
++            {
++                object customContent = customTooltip.TooltipContent;
++                if (customContent != null)
++                    return customContent is not LocalisableString localisableString || !LocalisableString.IsNullOrEmpty(localisableString);
++            }
+ 
+-            if (targetContent is LocalisableString localisableString)
+-                return !LocalisableString.IsNullOrEmpty(localisableString);
++            if (target is IHasTooltip textTooltip)
++                return !LocalisableString.IsNullOrEmpty(textTooltip.TooltipText);
+ 
+-            return targetContent != null;
++            return false;
+         }
+ 
+         private ITooltipContentProvider lastCandidate;
+@@ -335,7 +365,7 @@ protected virtual void RefreshTooltip(ITooltip tooltip, ITooltipContentProvider
+             bool isValid = tooltipTarget != null && hasValidTooltip(tooltipTarget);
+ 
+             if (isValid)
+-                tooltip.SetContent(getTargetContent(tooltipTarget));
++                setTooltipContent(tooltip, tooltipTarget);
+ 
+             if (isValid || tooltip.IsPresent)
+                 tooltip.Move(computeTooltipPosition());
+diff --git a/osu.Framework/Graphics/DrawInfo.cs b/osu.Framework/Graphics/DrawInfo.cs
+index 050d6c5fa..028692b3b 100644
+--- a/osu.Framework/Graphics/DrawInfo.cs
++++ b/osu.Framework/Graphics/DrawInfo.cs
+@@ -30,6 +30,50 @@ public DrawInfo(Matrix3? matrix = null, Matrix3? matrixInverse = null)
+         /// <param name="origin">The center of rotation and scale.</param>
+         public void ApplyTransform(Vector2 translation, Vector2 scale, float rotation, Vector2 shear, Vector2 origin)
+         {
++            if (rotation == 0 && shear == Vector2.Zero
++                && Matrix.M13 == 0 && Matrix.M23 == 0 && Matrix.M33 == 1
++                && MatrixInverse.M13 == 0 && MatrixInverse.M23 == 0 && MatrixInverse.M33 == 1)
++            {
++                if (scale == Vector2.One)
++                {
++                    float tx = translation.X - origin.X;
++                    float ty = translation.Y - origin.Y;
++
++                    if (tx != 0 || ty != 0)
++                    {
++                        Matrix.M31 += Matrix.M11 * tx + Matrix.M21 * ty;
++                        Matrix.M32 += Matrix.M12 * tx + Matrix.M22 * ty;
++                        MatrixInverse.M31 -= tx;
++                        MatrixInverse.M32 -= ty;
++                    }
++
++                    return;
++                }
++
++                ClampScale(ref scale);
++
++                float stx = translation.X - origin.X * scale.X;
++                float sty = translation.Y - origin.Y * scale.Y;
++
++                Matrix.M31 += Matrix.M11 * stx + Matrix.M21 * sty;
++                Matrix.M32 += Matrix.M12 * stx + Matrix.M22 * sty;
++                Matrix.M11 *= scale.X;
++                Matrix.M12 *= scale.X;
++                Matrix.M21 *= scale.Y;
++                Matrix.M22 *= scale.Y;
++
++                float invSx = 1f / scale.X;
++                float invSy = 1f / scale.Y;
++
++                MatrixInverse.M11 *= invSx;
++                MatrixInverse.M21 *= invSx;
++                MatrixInverse.M31 = (MatrixInverse.M31 - translation.X) * invSx + origin.X;
++                MatrixInverse.M12 *= invSy;
++                MatrixInverse.M22 *= invSy;
++                MatrixInverse.M32 = (MatrixInverse.M32 - translation.Y) * invSy + origin.Y;
++                return;
++            }
++
+             if (translation != Vector2.Zero)
+             {
+                 MatrixExtensions.TranslateFromLeft(ref Matrix, translation);
+@@ -51,9 +95,7 @@ public void ApplyTransform(Vector2 translation, Vector2 scale, float rotation, V
+ 
+             if (scale != Vector2.One)
+             {
+-                // Zero scale leads to unexpected input and autosize calculations, so it's clamped to a sane value.
+-                if (Math.Abs(scale.X) < Precision.FLOAT_EPSILON) scale.X = Math.Sign(scale.X == 0 ? 1 : scale.X) * Precision.FLOAT_EPSILON;
+-                if (Math.Abs(scale.Y) < Precision.FLOAT_EPSILON) scale.Y = Math.Sign(scale.Y == 0 ? 1 : scale.Y) * Precision.FLOAT_EPSILON;
++                ClampScale(ref scale);
+ 
+                 MatrixExtensions.ScaleFromLeft(ref Matrix, scale);
+                 MatrixExtensions.ScaleFromRight(ref MatrixInverse, Vector2.Divide(Vector2.One, scale));
+@@ -72,6 +114,13 @@ public void ApplyTransform(Vector2 translation, Vector2 scale, float rotation, V
+             //MatrixExtensions.FastInvert(ref target.MatrixInverse);
+         }
+ 
++        internal static void ClampScale(ref Vector2 scale)
++        {
++            // Zero scale breaks input and autosize calculations.
++            if (Math.Abs(scale.X) < Precision.FLOAT_EPSILON) scale.X = scale.X < 0 ? -Precision.FLOAT_EPSILON : Precision.FLOAT_EPSILON;
++            if (Math.Abs(scale.Y) < Precision.FLOAT_EPSILON) scale.Y = scale.Y < 0 ? -Precision.FLOAT_EPSILON : Precision.FLOAT_EPSILON;
++        }
++
+         public readonly bool Equals(DrawInfo other) => Matrix.Equals(other.Matrix);
+ 
+         public override string ToString() => $@"{GetType().ReadableName().Replace(@"DrawInfo", string.Empty)} DrawInfo";
+diff --git a/osu.Framework/Graphics/DrawNode.cs b/osu.Framework/Graphics/DrawNode.cs
+index 3bf4d0839..dcdc80881 100644
+--- a/osu.Framework/Graphics/DrawNode.cs
++++ b/osu.Framework/Graphics/DrawNode.cs
+@@ -30,7 +30,7 @@ public class DrawNode : IDisposable
+         /// <see cref="Drawable"/>. An update is required when the invalidation state of this draw node disagrees
+         /// with the invalidation state of its <see cref="Drawable"/>.
+         /// </summary>
+-        protected internal long InvalidationID { get; private set; }
++        protected internal long InvalidationID { get; set; }
+ 
+         /// <summary>
+         /// The <see cref="Drawable"/> which this <see cref="DrawNode"/> draws.
+@@ -104,9 +104,7 @@ protected virtual void DrawOpaqueInterior(IRenderer renderer)
+ 
+         protected internal static void DrawOther(DrawNode node, IRenderer renderer)
+         {
+-            renderer.EnterDrawNode(node);
+             node.Draw(renderer);
+-            renderer.ExitDrawNode();
+         }
+ 
+         /// <summary>
+diff --git a/osu.Framework/Graphics/Drawable.ProxyDrawable.cs b/osu.Framework/Graphics/Drawable.ProxyDrawable.cs
+index bb8f76aad..ce03deda2 100644
+--- a/osu.Framework/Graphics/Drawable.ProxyDrawable.cs
++++ b/osu.Framework/Graphics/Drawable.ProxyDrawable.cs
+@@ -16,6 +16,7 @@ private partial class ProxyDrawable : Drawable
+ 
+             internal ProxyDrawable(Drawable original)
+             {
++                isProxy = true;
+                 Original = original;
+                 originalDrawNodes = (original as ProxyDrawable)?.originalDrawNodes ?? original.drawNodes;
+ 
+@@ -81,6 +82,11 @@ public ProxyDrawNode(ProxyDrawable proxyDrawable)
+                 {
+                 }
+ 
++                public override void ApplyState()
++                {
++                    InvalidationID = Source.InvalidationID;
++                }
++
+                 protected override void DrawOpaqueInterior(IRenderer renderer)
+                 {
+                     if (getCurrentFrameSource() != null)
+diff --git a/osu.Framework/Graphics/Drawable.cs b/osu.Framework/Graphics/Drawable.cs
+index 25284b3bb..6b0e660ce 100644
+--- a/osu.Framework/Graphics/Drawable.cs
++++ b/osu.Framework/Graphics/Drawable.cs
+@@ -25,6 +25,7 @@
+ using System.Diagnostics.CodeAnalysis;
+ using System.Linq;
+ using System.Reflection;
++using System.Runtime.CompilerServices;
+ using System.Threading;
+ using JetBrains.Annotations;
+ using osu.Framework.Bindables;
+@@ -59,16 +60,124 @@ public abstract partial class Drawable : Transformable, IDisposable, IDrawable
+         [Resolved(CanBeNull = true)]
+         private IRenderer renderer { get; set; }
+ 
++        private protected const Invalidation DRAW_INFO_INVALIDATION = Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence;
++
++        [Flags]
++        private protected enum BuiltInLayout : byte
++        {
++            None = 0,
++            DrawInfo = 1 << 0,
++            DrawSize = 1 << 1,
++            ScreenSpaceDrawQuad = 1 << 2,
++            Masking = 1 << 3,
++            RequiredParentSizeToFit = 1 << 4,
++            DrawColourInfo = 1 << 5,
++            ChildMaskingBounds = 1 << 6,
++            ChildrenSizeDependencies = 1 << 7,
++
++            DrawInfoGroup = DrawInfo | ScreenSpaceDrawQuad | Masking | ChildMaskingBounds,
++        }
++
++        [Flags]
++        internal enum TypeOverrideFlags : ushort
++        {
++            None = 0,
++            HasCustomIsPresent = 1 << 0,
++            HasCustomUpdateSubTreeMasking = 1 << 1,
++            HasCustomComputeMaskingBounds = 1 << 2,
++            HasCustomRequiresChildrenUpdate = 1 << 3,
++            HasCustomShouldBeAlive = 1 << 4,
++            HasCustomDrawNode = 1 << 5,
++            HasCustomOnInvalidate = 1 << 6,
++            HasCustomDrawInfo = 1 << 7,
++            HasCustomComputeIsMaskedAway = 1 << 8,
++
++            All = HasCustomIsPresent | HasCustomUpdateSubTreeMasking | HasCustomComputeMaskingBounds | HasCustomRequiresChildrenUpdate | HasCustomShouldBeAlive
++                  | HasCustomDrawNode | HasCustomOnInvalidate | HasCustomDrawInfo | HasCustomComputeIsMaskedAway,
++        }
++
++        private static readonly ConcurrentDictionary<Type, TypeOverrideFlags> override_flags_cache = new ConcurrentDictionary<Type, TypeOverrideFlags>();
++
++        private static TypeOverrideFlags getOverrideFlags(Type type) =>
++            override_flags_cache.TryGetValue(type, out var flags) ? flags : computeOverrideFlags(type);
++
++        private static TypeOverrideFlags computeOverrideFlags(Type type)
++        {
++            TypeOverrideFlags flags = TypeOverrideFlags.None;
++
++            if (type.GetProperty(nameof(IsPresent), BindingFlags.Instance | BindingFlags.Public)?.GetGetMethod()?.DeclaringType != typeof(Drawable)
++                || type.GetProperty(nameof(DrawScale), BindingFlags.Instance | BindingFlags.NonPublic)?.GetGetMethod(true)?.DeclaringType != typeof(Drawable))
++                flags |= TypeOverrideFlags.HasCustomIsPresent;
++
++            Type maskingDeclaringType = type.GetMethod(nameof(UpdateSubTreeMasking), BindingFlags.Instance | BindingFlags.Public, Type.EmptyTypes)?.DeclaringType;
++            if (maskingDeclaringType != typeof(Drawable) && maskingDeclaringType != typeof(CompositeDrawable))
++                flags |= TypeOverrideFlags.HasCustomUpdateSubTreeMasking;
++
++            if (type.GetMethod(nameof(ComputeMaskingBounds), BindingFlags.Instance | BindingFlags.Public, Type.EmptyTypes)?.DeclaringType != typeof(Drawable))
++                flags |= TypeOverrideFlags.HasCustomComputeMaskingBounds;
++
++            if (typeof(CompositeDrawable).IsAssignableFrom(type)
++                && type.GetProperty("RequiresChildrenUpdate", BindingFlags.Instance | BindingFlags.NonPublic)?.GetGetMethod(true)?.DeclaringType != typeof(CompositeDrawable))
++                flags |= TypeOverrideFlags.HasCustomRequiresChildrenUpdate;
++
++            if (type.GetProperty(nameof(ShouldBeAlive), BindingFlags.Instance | BindingFlags.NonPublic)?.GetGetMethod(true)?.DeclaringType != typeof(Drawable)
++                || type.GetProperty(nameof(LifetimeStart), BindingFlags.Instance | BindingFlags.Public)?.GetGetMethod()?.DeclaringType != typeof(Drawable)
++                || type.GetProperty(nameof(LifetimeEnd), BindingFlags.Instance | BindingFlags.Public)?.GetGetMethod()?.DeclaringType != typeof(Drawable))
++                flags |= TypeOverrideFlags.HasCustomShouldBeAlive;
++
++            Type drawNodeDeclaringType = type.GetMethod(nameof(CreateDrawNode), BindingFlags.Instance | BindingFlags.NonPublic, Type.EmptyTypes)?.DeclaringType;
++            if (drawNodeDeclaringType != typeof(Drawable) && drawNodeDeclaringType != typeof(CompositeDrawable))
++                flags |= TypeOverrideFlags.HasCustomDrawNode;
++
++            Type onInvalidateDeclaringType = type.GetMethod(nameof(OnInvalidate), BindingFlags.Instance | BindingFlags.NonPublic, new[] { typeof(Invalidation), typeof(InvalidationSource) })?.DeclaringType;
++            if (onInvalidateDeclaringType != typeof(Drawable) && onInvalidateDeclaringType != typeof(CompositeDrawable))
++                flags |= TypeOverrideFlags.HasCustomOnInvalidate;
++
++            if (type.GetProperty(nameof(DrawInfo), BindingFlags.Instance | BindingFlags.Public)?.GetGetMethod()?.DeclaringType != typeof(Drawable))
++                flags |= TypeOverrideFlags.HasCustomDrawInfo;
++
++            if (type.GetMethod(nameof(ComputeIsMaskedAway), BindingFlags.Instance | BindingFlags.NonPublic, new[] { typeof(RectangleF) })?.DeclaringType != typeof(Drawable))
++                flags |= TypeOverrideFlags.HasCustomComputeIsMaskedAway;
++
++            return override_flags_cache[type] = flags;
++        }
++
++        private protected BuiltInLayout validBuiltInLayouts;
++        internal TypeOverrideFlags OverrideFlags = TypeOverrideFlags.All;
++        internal bool IsComposite;
++        internal bool HasChildSourceLayouts;
++        internal bool HasInvalidatedSubscribers => Invalidated != null;
++
++        internal void MarkSubTreeMaskingDirty()
++        {
++            CompositeDrawable c = IsComposite ? Unsafe.As<CompositeDrawable>(this) : parent;
++
++            if (IsComposite && c != null)
++            {
++                c.SubTreeMaskingDirty = true;
++                c = c.parent;
++            }
++
++            while (c != null && !c.SubTreeMaskingDirty)
++            {
++                c.SubTreeMaskingDirty = true;
++                c = c.parent;
++            }
++        }
++
++        private protected void ValidateBuiltInLayout(BuiltInLayout layout, Invalidation invalidation)
++        {
++            if ((validBuiltInLayouts & layout) != 0)
++                return;
++
++            validBuiltInLayouts |= layout;
++            ValidateSuperTree(invalidation);
++            FrameStatistics.Increment(StatisticsCounterType.Refreshes);
++        }
++
+         protected Drawable()
+         {
+             total_count.Value++;
+-
+-            AddLayout(drawInfoBacking);
+-            AddLayout(drawSizeBacking);
+-            AddLayout(screenSpaceDrawQuadBacking);
+-            AddLayout(drawColourInfoBacking);
+-            AddLayout(requiredParentSizeToFitBacking);
+-            AddLayout(maskingBacking);
+         }
+ 
+         private static readonly GlobalStatistic<int> total_count = GlobalStatistics.Get<int>(nameof(Drawable), "Total constructed");
+@@ -274,6 +383,7 @@ private void load(IFrameBasedClock clock, IReadOnlyDependencyContainer dependenc
+ 
+             RequestsNonPositionalInput = HandleInputCache.RequestsNonPositionalInput(this);
+             RequestsPositionalInput = HandleInputCache.RequestsPositionalInput(this);
++            OverrideFlags = getOverrideFlags(GetType());
+ 
+             RequestsNonPositionalInputSubTree = RequestsNonPositionalInput;
+             RequestsPositionalInputSubTree = RequestsPositionalInput;
+@@ -312,6 +422,7 @@ private bool loadComplete()
+             if (loadState < LoadState.Ready) return false;
+ 
+             loadState = LoadState.Loaded;
++            UpdateThreadInputQueueVersion++;
+ 
+             // From a synchronous point of view, this is the first time the Drawable receives a parent.
+             // If this Drawable calculated properties such as DrawInfo that depend on the parent state before this point, they must be re-validated in the now-correct state.
+@@ -483,7 +594,7 @@ public virtual bool UpdateSubTree()
+ 
+             UpdateTransforms();
+ 
+-            if (!IsPresent)
++            if (!IsPresentFast)
+                 return true;
+ 
+             if (scheduler != null)
+@@ -512,7 +623,8 @@ public virtual RectangleF ComputeMaskingBounds()
+             return parent.ChildMaskingBounds;
+         }
+ 
+-        private RectangleF? lastMaskingBounds;
++        private RectangleF lastMaskingBounds;
++        private bool hasLastMaskingBounds;
+ 
+         /// <summary>
+         /// Updates all masking calculations for this <see cref="Drawable"/>.
+@@ -521,18 +633,33 @@ public virtual RectangleF ComputeMaskingBounds()
+         /// <returns>Whether masking calculations have taken place.</returns>
+         public virtual bool UpdateSubTreeMasking()
+         {
+-            if (!IsPresent)
++            if (!IsPresentFast)
+                 return false;
+ 
+             var maskingBounds = ComputeMaskingBounds();
++            UpdateMasking(in maskingBounds);
+ 
+-            if (!maskingBacking.IsValid || lastMaskingBounds != maskingBounds)
++            return true;
++        }
++
++        internal void UpdateMasking(in RectangleF maskingBounds)
++        {
++            if ((validBuiltInLayouts & BuiltInLayout.Masking) == 0 || !hasLastMaskingBounds || lastMaskingBounds != maskingBounds)
+             {
+                 lastMaskingBounds = maskingBounds;
+-                IsMaskedAway = maskingBacking.Value = ComputeIsMaskedAway(maskingBounds);
+-            }
++                hasLastMaskingBounds = true;
++                bool newMaskedAway = ComputeIsMaskedAway(maskingBounds);
+ 
+-            return true;
++                if (newMaskedAway != IsMaskedAway)
++                {
++                    IsMaskedAway = newMaskedAway;
++
++                    if (IsComposite)
++                        Unsafe.As<CompositeDrawable>(this).InvalidateCachedChildMaskingBounds();
++                }
++
++                ValidateBuiltInLayout(BuiltInLayout.Masking, DRAW_INFO_INVALIDATION);
++            }
+         }
+ 
+         /// <summary>
+@@ -822,12 +949,20 @@ public virtual Axes RelativeSizeAxes
+             }
+         }
+ 
+-        private readonly LayoutValue<Vector2> drawSizeBacking = new LayoutValue<Vector2>(Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence);
++        private Vector2 drawSizeValue;
+ 
+         /// <summary>
+         /// Absolute size of this Drawable in the <see cref="Parent"/>'s coordinate system.
+         /// </summary>
+-        public Vector2 DrawSize => drawSizeBacking.IsValid ? drawSizeBacking : drawSizeBacking.Value = ApplyRelativeAxes(RelativeSizeAxes, Size, FillMode);
++        public Vector2 DrawSize => (validBuiltInLayouts & BuiltInLayout.DrawSize) != 0 ? drawSizeValue : refreshDrawSize();
++
++        private Vector2 refreshDrawSize()
++        {
++            Vector2 value = ApplyRelativeAxes(RelativeSizeAxes, Size, FillMode);
++            drawSizeValue = value;
++            ValidateBuiltInLayout(BuiltInLayout.DrawSize, Invalidation.DrawSize);
++            return value;
++        }
+ 
+         /// <summary>
+         /// X component of <see cref="DrawSize"/>.
+@@ -970,7 +1105,43 @@ public Axes BypassAutoSizeAxes
+         /// <summary>
+         /// Computes the bounding box of this drawable in its parent's space.
+         /// </summary>
+-        public virtual RectangleF BoundingBox => ToParentSpace(LayoutRectangle).AABBFloat;
++        public virtual RectangleF BoundingBox
++        {
++            get
++            {
++                if (Parent != null && Rotation == 0 && Shear == Vector2.Zero
++                    && (OverrideFlags & TypeOverrideFlags.HasCustomDrawInfo) == 0
++                    && (Parent.OverrideFlags & TypeOverrideFlags.HasCustomDrawInfo) == 0)
++                {
++                    return computeAxisAlignedParentBoundingBox();
++                }
++
++                return ToParentSpace(LayoutRectangle).AABBFloat;
++            }
++        }
++
++        private RectangleF computeAxisAlignedParentBoundingBox()
++        {
++            RectangleF rect = LayoutRectangle;
++            Vector2 pos = DrawPosition + AnchorPosition + Parent.ChildOffset;
++            Vector2 originPos = OriginPosition;
++            Vector2 drawScale = DrawScale;
++
++            if (drawScale != Vector2.One)
++                DrawInfo.ClampScale(ref drawScale);
++
++            float x0 = (rect.Left - originPos.X) * drawScale.X + pos.X;
++            float x1 = (rect.Right - originPos.X) * drawScale.X + pos.X;
++            float y0 = (rect.Top - originPos.Y) * drawScale.Y + pos.Y;
++            float y1 = (rect.Bottom - originPos.Y) * drawScale.Y + pos.Y;
++
++            float minX = MathF.Min(x0, x1);
++            float maxX = MathF.Max(x0, x1);
++            float minY = MathF.Min(y0, y1);
++            float maxY = MathF.Max(y0, y1);
++
++            return new RectangleF(minX, minY, maxX - minX, maxY - minY);
++        }
+ 
+         /// <summary>
+         /// Called whenever the <see cref="RelativeSizeAxes"/> of this drawable is changed, or when the <see cref="Container{T}.AutoSizeAxes"/> are changed if this drawable is a <see cref="Container{T}"/>.
+@@ -1341,6 +1512,10 @@ public float Alpha
+         /// </summary>
+         public virtual bool IsPresent => AlwaysPresent || (Alpha > visibility_cutoff && DrawScale.X != 0 && DrawScale.Y != 0);
+ 
++        internal bool IsPresentFast => (OverrideFlags & TypeOverrideFlags.HasCustomIsPresent) != 0
++            ? IsPresent
++            : (alwaysPresent || (alpha > visibility_cutoff && scale.X != 0 && scale.Y != 0));
++
+         private bool alwaysPresent;
+ 
+         /// <summary>
+@@ -1444,6 +1619,7 @@ public virtual double LifetimeStart
+                 if (lifetimeStart == value) return;
+ 
+                 lifetimeStart = value;
++                parent?.NotifyChildLifetimeChanged();
+                 LifetimeChanged?.Invoke(this);
+             }
+         }
+@@ -1459,6 +1635,7 @@ public virtual double LifetimeEnd
+                 if (lifetimeEnd == value) return;
+ 
+                 lifetimeEnd = value;
++                parent?.NotifyChildLifetimeChanged();
+                 LifetimeChanged?.Invoke(this);
+             }
+         }
+@@ -1478,6 +1655,29 @@ protected internal virtual bool ShouldBeAlive
+             }
+         }
+ 
++        internal bool IsAliveAndStaticInfiniteLifetime() =>
++            IsAlive
++            && (OverrideFlags & TypeOverrideFlags.HasCustomShouldBeAlive) == 0
++            && lifetimeStart == double.MinValue
++            && lifetimeEnd == double.MaxValue;
++
++        internal bool IsAliveAndShouldRemainAlive(out bool isStaticInfinite)
++        {
++            isStaticInfinite = false;
++
++            if (!IsAlive || (OverrideFlags & TypeOverrideFlags.HasCustomShouldBeAlive) != 0)
++                return false;
++
++            if (lifetimeStart == double.MinValue && lifetimeEnd == double.MaxValue)
++            {
++                isStaticInfinite = true;
++                return true;
++            }
++
++            double currentTime = Time.Current;
++            return currentTime >= lifetimeStart && currentTime < lifetimeEnd;
++        }
++
+         /// <summary>
+         /// Whether to remove the drawable from its parent's children when it's not alive.
+         /// </summary>
+@@ -1547,10 +1747,12 @@ internal set
+         /// </summary>
+         public bool HasProxy => proxy != null;
+ 
++        private bool isProxy;
++
+         /// <summary>
+         /// True iff this <see cref="Drawable"/> is a proxy of any <see cref="Drawable"/>.
+         /// </summary>
+-        public bool IsProxy => Original != this;
++        public bool IsProxy => isProxy;
+ 
+         private Drawable proxy;
+ 
+@@ -1565,7 +1767,9 @@ public Drawable CreateProxy()
+             if (proxy != null)
+                 throw new InvalidOperationException("Multiple proxies are not supported.");
+ 
+-            return proxy = new ProxyDrawable(this);
++            proxy = new ProxyDrawable(this);
++            MarkSubTreeMaskingDirty();
++            return proxy;
+         }
+ 
+         /// <summary>
+@@ -1587,18 +1791,46 @@ public Drawable CreateProxy()
+         /// </summary>
+         internal bool IsMaskedAway { get; private set; }
+ 
+-        private readonly LayoutValue<bool> maskingBacking = new LayoutValue<bool>(Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence);
++        private Quad screenSpaceDrawQuadValue;
++
++        protected virtual Quad ComputeScreenSpaceDrawQuad()
++        {
++            Matrix3 m = DrawInfo.Matrix;
+ 
+-        private readonly LayoutValue<Quad> screenSpaceDrawQuadBacking = new LayoutValue<Quad>(Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence);
++            if (m.M13 == 0 && m.M23 == 0 && m.M33 == 1)
++            {
++                Vector2 s = DrawSize;
++                float tlX = m.M31;
++                float tlY = m.M32;
++                float trX = tlX + s.X * m.M11;
++                float trY = tlY + s.X * m.M12;
++                float dx = s.Y * m.M21;
++                float dy = s.Y * m.M22;
++
++                return new Quad(
++                    new Vector2(tlX, tlY),
++                    new Vector2(trX, trY),
++                    new Vector2(tlX + dx, tlY + dy),
++                    new Vector2(trX + dx, trY + dy));
++            }
+ 
+-        protected virtual Quad ComputeScreenSpaceDrawQuad() => ToScreenSpace(DrawRectangle);
++            return ToScreenSpace(DrawRectangle);
++        }
+ 
+         /// <summary>
+         /// The screen-space quad this drawable occupies.
+         /// </summary>
+-        public virtual Quad ScreenSpaceDrawQuad => screenSpaceDrawQuadBacking.IsValid ? screenSpaceDrawQuadBacking : screenSpaceDrawQuadBacking.Value = ComputeScreenSpaceDrawQuad();
++        public virtual Quad ScreenSpaceDrawQuad => (validBuiltInLayouts & BuiltInLayout.ScreenSpaceDrawQuad) != 0 ? screenSpaceDrawQuadValue : refreshScreenSpaceDrawQuad();
+ 
+-        private readonly LayoutValue<DrawInfo> drawInfoBacking = new LayoutValue<DrawInfo>(Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence);
++        private Quad refreshScreenSpaceDrawQuad()
++        {
++            Quad value = ComputeScreenSpaceDrawQuad();
++            screenSpaceDrawQuadValue = value;
++            ValidateBuiltInLayout(BuiltInLayout.ScreenSpaceDrawQuad, DRAW_INFO_INVALIDATION);
++            return value;
++        }
++
++        private DrawInfo drawInfoValue;
+ 
+         private DrawInfo computeDrawInfo()
+         {
+@@ -1618,22 +1850,30 @@ private DrawInfo computeDrawInfo()
+         /// <summary>
+         /// Contains the linear transformation of this <see cref="Drawable"/> that is used during draw.
+         /// </summary>
+-        public virtual DrawInfo DrawInfo => drawInfoBacking.IsValid ? drawInfoBacking : drawInfoBacking.Value = computeDrawInfo();
++        public virtual DrawInfo DrawInfo => (validBuiltInLayouts & BuiltInLayout.DrawInfo) != 0 ? drawInfoValue : refreshDrawInfo();
+ 
+-        private readonly LayoutValue<DrawColourInfo> drawColourInfoBacking = new LayoutValue<DrawColourInfo>(
+-            Invalidation.Colour | Invalidation.DrawInfo | Invalidation.RequiredParentSizeToFit | Invalidation.Presence,
+-            conditions: (s, i) =>
+-            {
+-                if ((i & Invalidation.Colour) > 0)
+-                    return true;
++        private DrawInfo refreshDrawInfo()
++        {
++            DrawInfo value = computeDrawInfo();
++            drawInfoValue = value;
++            ValidateBuiltInLayout(BuiltInLayout.DrawInfo, DRAW_INFO_INVALIDATION);
++            return value;
++        }
+ 
+-                return !s.Colour.HasSingleColour || (s.drawColourInfoBacking.IsValid && !s.drawColourInfoBacking.Value.Colour.HasSingleColour);
+-            });
++        private DrawColourInfo drawColourInfoValue;
+ 
+         /// <summary>
+         /// Contains the colour and blending information of this <see cref="Drawable"/> that are used during draw.
+         /// </summary>
+-        public virtual DrawColourInfo DrawColourInfo => drawColourInfoBacking.IsValid ? drawColourInfoBacking : drawColourInfoBacking.Value = computeDrawColourInfo();
++        public virtual DrawColourInfo DrawColourInfo => (validBuiltInLayouts & BuiltInLayout.DrawColourInfo) != 0 ? drawColourInfoValue : refreshDrawColourInfo();
++
++        private DrawColourInfo refreshDrawColourInfo()
++        {
++            DrawColourInfo value = computeDrawColourInfo();
++            drawColourInfoValue = value;
++            ValidateBuiltInLayout(BuiltInLayout.DrawColourInfo, Invalidation.Colour | DRAW_INFO_INVALIDATION);
++            return value;
++        }
+ 
+         private DrawColourInfo computeDrawColourInfo()
+         {
+@@ -1673,7 +1913,7 @@ private DrawColourInfo computeDrawColourInfo()
+             return ci;
+         }
+ 
+-        private readonly LayoutValue<Vector2> requiredParentSizeToFitBacking = new LayoutValue<Vector2>(Invalidation.RequiredParentSizeToFit);
++        private Vector2 requiredParentSizeToFitValue;
+ 
+         private Vector2 computeRequiredParentSizeToFit()
+         {
+@@ -1717,7 +1957,15 @@ private Vector2 computeRequiredParentSizeToFit()
+         /// zero in that dimension; i.e. we no longer fit into the parent.
+         /// This behavior is prominent with non-centre and non-custom <see cref="Anchor"/> values.
+         /// </summary>
+-        internal Vector2 RequiredParentSizeToFit => requiredParentSizeToFitBacking.IsValid ? requiredParentSizeToFitBacking : requiredParentSizeToFitBacking.Value = computeRequiredParentSizeToFit();
++        internal Vector2 RequiredParentSizeToFit => (validBuiltInLayouts & BuiltInLayout.RequiredParentSizeToFit) != 0 ? requiredParentSizeToFitValue : refreshRequiredParentSizeToFit();
++
++        private Vector2 refreshRequiredParentSizeToFit()
++        {
++            Vector2 value = computeRequiredParentSizeToFit();
++            requiredParentSizeToFitValue = value;
++            ValidateBuiltInLayout(BuiltInLayout.RequiredParentSizeToFit, Invalidation.RequiredParentSizeToFit);
++            return value;
++        }
+ 
+         /// <summary>
+         /// The flags which this <see cref="Drawable"/> has been invalidated with, grouped by <see cref="InvalidationSource"/>.
+@@ -1747,6 +1995,9 @@ protected void AddLayout(LayoutMember member)
+                 layoutList = member;
+             }
+ 
++            if ((member.Source & InvalidationSource.Child) != 0)
++                HasChildSourceLayouts = true;
++
+             member.Parent = this;
+         }
+ 
+@@ -1797,6 +2048,12 @@ private bool invalidate(Invalidation invalidation = Invalidation.All, Invalidati
+             if (invalidation == Invalidation.None)
+                 return false;
+ 
++            if ((source & InvalidationSource.Default) != 0 && (invalidation & DRAW_INFO_INVALIDATION) != 0)
++                MarkSubTreeMaskingDirty();
++
++            if ((invalidation & (DRAW_INFO_INVALIDATION | Invalidation.Presence)) != 0 && ThreadSafety.IsUpdateThread)
++                UpdateThreadInputQueueVersion++;
++
+             // If the invalidation originated locally, propagate to the immediate parent.
+             // Note: This is done _before_ invalidation is blocked below, since the parent always needs to be aware of changes even if the Drawable's invalidation state hasn't changed.
+             // This is for only propagating once, otherwise it would propagate all the way to the root Drawable.
+@@ -1810,7 +2067,55 @@ private bool invalidate(Invalidation invalidation = Invalidation.All, Invalidati
+             // A DrawNode invalidation always invalidates.
+             bool anyInvalidated = (invalidation & Invalidation.DrawNode) > 0;
+ 
+-            // Invalidate all layout members
++            // Invalidate built-in layouts directly without linked-list traversal.
++            if ((source & InvalidationSource.Default) != 0)
++            {
++                BuiltInLayout toInvalidate = BuiltInLayout.None;
++
++                if ((invalidation & DRAW_INFO_INVALIDATION) != 0)
++                {
++                    toInvalidate |= BuiltInLayout.DrawInfoGroup;
++
++                    if ((invalidation & Invalidation.DrawSize) != 0)
++                        toInvalidate |= BuiltInLayout.DrawSize;
++
++                    if ((invalidation & Invalidation.RequiredParentSizeToFit) != 0)
++                        toInvalidate |= BuiltInLayout.RequiredParentSizeToFit;
++
++                    if ((validBuiltInLayouts & BuiltInLayout.DrawColourInfo) != 0
++                        && ((invalidation & Invalidation.Colour) != 0
++                            || !colour.HasSingleColour
++                            || !drawColourInfoValue.Colour.HasSingleColour))
++                    {
++                        toInvalidate |= BuiltInLayout.DrawColourInfo;
++                    }
++                }
++                else if ((invalidation & Invalidation.Colour) != 0)
++                {
++                    toInvalidate |= BuiltInLayout.DrawColourInfo;
++                }
++
++                BuiltInLayout invalidated = validBuiltInLayouts & toInvalidate;
++
++                if (invalidated != BuiltInLayout.None)
++                {
++                    validBuiltInLayouts &= ~invalidated;
++                    anyInvalidated = true;
++                    FrameStatistics.Add(StatisticsCounterType.Invalidations, System.Numerics.BitOperations.PopCount((uint)invalidated));
++                }
++            }
++            else if (source == InvalidationSource.Child)
++            {
++                if ((invalidation & (Invalidation.RequiredParentSizeToFit | Invalidation.Presence)) != 0
++                    && (validBuiltInLayouts & BuiltInLayout.ChildrenSizeDependencies) != 0)
++                {
++                    validBuiltInLayouts &= ~BuiltInLayout.ChildrenSizeDependencies;
++                    anyInvalidated = true;
++                    FrameStatistics.Increment(StatisticsCounterType.Invalidations);
++                }
++            }
++
++            // Invalidate any custom layout members
+             LayoutMember nextLayout = layoutList;
+ 
+             while (nextLayout != null)
+@@ -2460,6 +2765,12 @@ public bool TriggerEvent(UIEvent e)
+         /// </remarks>
+         public virtual bool DragBlocksClick => true;
+ 
++        /// <summary>
++        /// Monotonic counter incremented on the update thread whenever drawable hierarchy, presence, or geometry changes.
++        /// Used by <see cref="InputManager"/> to reuse positional input queues within a single frame.
++        /// </summary>
++        internal static int UpdateThreadInputQueueVersion;
++
+         /// <summary>
+         /// This method is responsible for building a queue of Drawables to receive non-positional input in reverse order.
+         /// </summary>
+@@ -2477,6 +2788,20 @@ internal virtual bool BuildNonPositionalInputQueue(List<Drawable> queue, bool al
+             return true;
+         }
+ 
++        /// <summary>
++        /// Finds the front-most drawable in this sub-tree requesting focus, matching the order of <see cref="BuildNonPositionalInputQueue"/> without building a list.
++        /// </summary>
++        internal virtual Drawable FindTopMostRequestingFocus(ref bool onlyGlobal)
++        {
++            if (!PropagateNonPositionalInputSubTree)
++                return null;
++
++            if (HandleNonPositionalInput && (!onlyGlobal || this is IHandleGlobalKeyboardInput) && RequestsFocus)
++                return this;
++
++            return null;
++        }
++
+         /// <summary>
+         /// This method is responsible for building a queue of Drawables to receive positional input in reverse order.
+         /// </summary>
+diff --git a/osu.Framework/Graphics/Lines/Path.DrawNode.cs b/osu.Framework/Graphics/Lines/Path.DrawNode.cs
+index adb9560df..6eae168e1 100644
+--- a/osu.Framework/Graphics/Lines/Path.DrawNode.cs
++++ b/osu.Framework/Graphics/Lines/Path.DrawNode.cs
+@@ -23,6 +23,7 @@ private class PathDrawNode : DrawNode
+             protected new Path Source => (Path)base.Source;
+ 
+             private readonly List<Line> segments = new List<Line>();
++            private long appliedSegmentsVersion = -1;
+ 
+             private float radius;
+             private IShader? pathShader;
+@@ -39,8 +40,14 @@ public override void ApplyState()
+             {
+                 base.ApplyState();
+ 
+-                segments.Clear();
+-                segments.AddRange(Source.segments);
++                long sourceSegmentsVersion = Source.segmentsVersion;
++
++                if (appliedSegmentsVersion != sourceSegmentsVersion)
++                {
++                    appliedSegmentsVersion = sourceSegmentsVersion;
++                    segments.Clear();
++                    segments.AddRange(Source.segments);
++                }
+ 
+                 radius = Source.PathRadius;
+                 pathShader = Source.pathShader;
+@@ -54,9 +61,9 @@ protected override void Draw(IRenderer renderer)
+                     return;
+ 
+                 // Size must be divisible by 4 such that the amount of vertices is a multiple of the amount of vertices
+-                // per primitive (quads in this case). Otherwise overflowing the batch will result in wrong
+-                // grouping of vertices into primitives.
+-                quadBatch ??= renderer.CreateQuadBatch<PathVertex>(9000, 10);
++                // per primitive (quads in this case). Start small enough to avoid LOH staging allocations; the batch
++                // grows dynamically on overflow for exceptionally long paths.
++                quadBatch ??= renderer.CreateQuadBatch<PathVertex>(512, 10);
+ 
+                 renderer.PushLocalMatrix(DrawInfo.Matrix);
+ 
+diff --git a/osu.Framework/Graphics/Lines/Path.cs b/osu.Framework/Graphics/Lines/Path.cs
+index e7aff3da6..07117ffd5 100644
+--- a/osu.Framework/Graphics/Lines/Path.cs
++++ b/osu.Framework/Graphics/Lines/Path.cs
+@@ -51,7 +51,7 @@ public IReadOnlyList<Vector2> Vertices
+                 vertices.AddRange(value);
+ 
+                 vertexBoundsCache.Invalidate();
+-                segmentsCache.Invalidate();
++                invalidateSegments();
+ 
+                 Invalidate(Invalidation.DrawSize);
+             }
+@@ -75,7 +75,7 @@ public virtual float PathRadius
+                 pathRadius = value;
+ 
+                 vertexBoundsCache.Invalidate();
+-                segmentsCache.Invalidate();
++                invalidateSegments();
+ 
+                 Invalidate(Invalidation.DrawSize);
+             }
+@@ -225,7 +225,7 @@ public void ClearVertices()
+             vertices.Clear();
+ 
+             vertexBoundsCache.Invalidate();
+-            segmentsCache.Invalidate();
++            invalidateSegments();
+ 
+             Invalidate(Invalidation.DrawSize);
+         }
+@@ -235,7 +235,7 @@ public void AddVertex(Vector2 pos)
+             vertices.Add(pos);
+ 
+             vertexBoundsCache.Invalidate();
+-            segmentsCache.Invalidate();
++            invalidateSegments();
+ 
+             Invalidate(Invalidation.DrawSize);
+         }
+@@ -245,15 +245,22 @@ public void ReplaceVertex(int index, Vector2 pos)
+             vertices[index] = pos;
+ 
+             vertexBoundsCache.Invalidate();
+-            segmentsCache.Invalidate();
++            invalidateSegments();
+ 
+             Invalidate(Invalidation.DrawSize);
+         }
+ 
+         private readonly List<Line> segmentsBacking = new List<Line>();
+         private readonly Cached segmentsCache = new Cached();
++        private long segmentsVersion;
+         private List<Line> segments => segmentsCache.IsValid ? segmentsBacking : generateSegments();
+ 
++        private void invalidateSegments()
++        {
++            segmentsCache.Invalidate();
++            segmentsVersion++;
++        }
++
+         private List<Line> generateSegments()
+         {
+             segmentsBacking.Clear();
+diff --git a/osu.Framework/Graphics/Transforms/TargetGroupingTransformTracker.cs b/osu.Framework/Graphics/Transforms/TargetGroupingTransformTracker.cs
+index 235c80288..4f5d21d4e 100644
+--- a/osu.Framework/Graphics/Transforms/TargetGroupingTransformTracker.cs
++++ b/osu.Framework/Graphics/Transforms/TargetGroupingTransformTracker.cs
+@@ -20,7 +20,7 @@ internal class TargetGroupingTransformTracker
+         /// <summary>
+         /// A list of <see cref="Transform"/>s associated with the <see cref="TargetGrouping"/>.
+         /// </summary>
+-        public IReadOnlyList<Transform> Transforms => transforms;
++        public SortedList<Transform> Transforms => transforms;
+ 
+         /// <summary>
+         /// The member this instance is tracking.
+@@ -29,9 +29,11 @@ internal class TargetGroupingTransformTracker
+ 
+         private readonly SortedList<Transform> transforms = new SortedList<Transform>(Transform.COMPARER);
+ 
++        public bool HasTransforms => transforms.Count > 0;
++
+         private readonly Transformable transformable;
+ 
+-        private readonly Queue<(ITransformSequence sequence, Action<ITransformSequence> action)> removalActions = new Queue<(ITransformSequence, Action<ITransformSequence>)>();
++        private Queue<(ITransformSequence sequence, bool completed)> removalActions;
+ 
+         /// <summary>
+         /// Used to assign a monotonically increasing ID to <see cref="Transform"/>s as they are added. This member is
+@@ -40,16 +42,26 @@ internal class TargetGroupingTransformTracker
+         private ulong currentTransformID;
+ 
+         /// <summary>
+-        /// The index of the last transform in <see cref="transforms"/> to be applied to completion.
++        /// Single-member fast path avoiding HashSet and Dictionary allocations for the common 1-member grouping.
+         /// </summary>
+-        private readonly Dictionary<string, int> lastAppliedTransformIndices = new Dictionary<string, int>();
++        private string singleTargetMember;
++        private int singleLastAppliedIndex;
+ 
+         /// <summary>
+-        /// All <see cref="Transform.TargetMember"/>s which are handled by this tracker.
++        /// The index of the last transform in <see cref="transforms"/> to be applied to completion (used when 2+ target members exist).
+         /// </summary>
+-        public IEnumerable<string> TargetMembers => targetMembers;
++        private Dictionary<string, int> lastAppliedTransformIndices;
++        private int cachedMinLastAppliedIndex = -1;
++
++        public bool HasTargetMember(string targetMember)
++        {
++            if (targetMembers != null)
++                return targetMembers.Contains(targetMember);
+ 
+-        private readonly HashSet<string> targetMembers = new HashSet<string>();
++            return singleTargetMember == targetMember;
++        }
++
++        private HashSet<string> targetMembers;
+ 
+         public TargetGroupingTransformTracker(Transformable transformable, string targetGrouping)
+         {
+@@ -62,6 +74,9 @@ public TargetGroupingTransformTracker(Transformable transformable, string target
+ 
+         public void UpdateTransforms(in double time, bool rewinding)
+         {
++            if (transforms.Count == 0)
++                return;
++
+             if (rewinding && !transformable.RemoveCompletedTransforms)
+             {
+                 resetLastAppliedCache();
+@@ -143,7 +158,7 @@ public void UpdateTransforms(in double time, bool rewinding)
+                             i--;
+ 
+                             if (u.AbortTargetSequence != null)
+-                                removalActions.Enqueue((u.AbortTargetSequence, s => s.TransformAborted()));
++                                enqueueRemovalAction(u.AbortTargetSequence, false);
+                         }
+                         else
+                             u.AppliedToEnd = true;
+@@ -199,7 +214,7 @@ public void UpdateTransforms(in double time, bool rewinding)
+                             flushAppliedCache = true;
+                         }
+                         else if (t.CompletionTargetSequence != null)
+-                            removalActions.Enqueue((t.CompletionTargetSequence, s => s.TransformCompleted()));
++                            enqueueRemovalAction(t.CompletionTargetSequence, true);
+                     }
+                 }
+ 
+@@ -229,7 +244,7 @@ public void AddTransform(Transform transform, ulong? customTransformID = null)
+             if (transform.TargetGrouping != TargetGrouping)
+                 throw new ArgumentException($"Target grouping \"{transform.TargetGrouping}\" does not match this tracker's grouping \"{TargetGrouping}\".", nameof(transform));
+ 
+-            targetMembers.Add(transform.TargetMember);
++            addTargetMember(transform.TargetMember);
+ 
+             // This contains check may be optimized away in the future, should it become a bottleneck
+             if (transform.TransformID != 0 && transforms.Contains(transform))
+@@ -248,7 +263,7 @@ public void AddTransform(Transform transform, ulong? customTransformID = null)
+                 {
+                     transforms.RemoveAt(i--);
+                     if (t.AbortTargetSequence != null)
+-                        removalActions.Enqueue((t.AbortTargetSequence, s => s.TransformAborted()));
++                        enqueueRemovalAction(t.AbortTargetSequence, false);
+                 }
+             }
+ 
+@@ -287,7 +302,7 @@ public virtual void ClearTransformsAfter(double time, string targetMember = null
+                     {
+                         transforms.RemoveAt(i--);
+                         if (t.AbortTargetSequence != null)
+-                            removalActions.Enqueue((t.AbortTargetSequence, s => s.TransformAborted()));
++                            enqueueRemovalAction(t.AbortTargetSequence, false);
+                     }
+                 }
+             }
+@@ -301,7 +316,7 @@ public virtual void ClearTransformsAfter(double time, string targetMember = null
+                     {
+                         transforms.RemoveAt(i--);
+                         if (t.AbortTargetSequence != null)
+-                            removalActions.Enqueue((t.AbortTargetSequence, s => s.TransformAborted()));
++                            enqueueRemovalAction(t.AbortTargetSequence, false);
+                     }
+                 }
+             }
+@@ -318,20 +333,37 @@ public virtual void ClearTransformsAfter(double time, string targetMember = null
+         /// </param>
+         public virtual void FinishTransforms(string targetMember = null)
+         {
+-            Func<Transform, bool> toFlushPredicate;
+-            if (targetMember == null)
+-                toFlushPredicate = t => !t.IsLooping;
+-            else
+-                toFlushPredicate = t => !t.IsLooping && t.TargetMember == targetMember;
++            if (transforms.Count == 0)
++                return;
+ 
+-            // Flush is undefined for endlessly looping transforms
+-            var toFlush = transforms.Where(toFlushPredicate).ToArray();
++            List<Transform> toFlush = null;
++            int writeIndex = 0;
+ 
+-            transforms.RemoveAll(t => toFlushPredicate(t));
++            for (int i = 0; i < transforms.Count; i++)
++            {
++                var t = transforms[i];
++                if (!t.IsLooping && (targetMember == null || t.TargetMember == targetMember))
++                {
++                    toFlush ??= new List<Transform>();
++                    toFlush.Add(t);
++                }
++                else
++                {
++                    if (writeIndex != i)
++                        transforms[writeIndex] = t;
++                    writeIndex++;
++                }
++            }
++
++            if (toFlush == null)
++                return;
++
++            transforms.RemoveRange(writeIndex, transforms.Count - writeIndex);
+             resetLastAppliedCache();
+ 
+-            foreach (Transform t in toFlush)
++            for (int i = 0; i < toFlush.Count; i++)
+             {
++                Transform t = toFlush[i];
+                 if (!t.HasStartValue)
+                 {
+                     t.ReadIntoStartValue();
+@@ -343,10 +375,50 @@ public virtual void FinishTransforms(string targetMember = null)
+             }
+         }
+ 
++        private void addTargetMember(string targetMember)
++        {
++            if (targetMembers != null)
++            {
++                targetMembers.Add(targetMember);
++                return;
++            }
++
++            if (singleTargetMember == null)
++            {
++                singleTargetMember = targetMember;
++                return;
++            }
++
++            if (singleTargetMember == targetMember)
++                return;
++
++            targetMembers = new HashSet<string> { singleTargetMember, targetMember };
++            lastAppliedTransformIndices = new Dictionary<string, int>
++            {
++                [singleTargetMember] = singleLastAppliedIndex,
++                [targetMember] = 0,
++            };
++            cachedMinLastAppliedIndex = 0;
++        }
++
++        private void enqueueRemovalAction(ITransformSequence sequence, bool completed)
++        {
++            removalActions ??= new Queue<(ITransformSequence, bool)>();
++            removalActions.Enqueue((sequence, completed));
++        }
++
+         private void invokePendingRemovalActions()
+         {
++            if (removalActions == null)
++                return;
++
+             while (removalActions.TryDequeue(out var item))
+-                item.action(item.sequence);
++            {
++                if (item.completed)
++                    item.sequence.TransformCompleted();
++                else
++                    item.sequence.TransformAborted();
++            }
+         }
+ 
+         /// <summary>
+@@ -355,8 +427,19 @@ private void invokePendingRemovalActions()
+         /// <param name="targetMember">An optional target member. If null, the lowest common last application is returned.</param>
+         private int getLastAppliedIndex(string targetMember = null)
+         {
++            if (lastAppliedTransformIndices == null)
++            {
++                if (targetMember == null)
++                    return singleTargetMember != null ? singleLastAppliedIndex : int.MaxValue;
++
++                return targetMember == singleTargetMember ? singleLastAppliedIndex : 0;
++            }
++
+             if (targetMember == null)
+             {
++                if (cachedMinLastAppliedIndex >= 0)
++                    return cachedMinLastAppliedIndex;
++
+                 int min = int.MaxValue;
+ 
+                 foreach (int i in lastAppliedTransformIndices.Values)
+@@ -365,7 +448,7 @@ private int getLastAppliedIndex(string targetMember = null)
+                         min = i;
+                 }
+ 
+-                return min;
++                return cachedMinLastAppliedIndex = min;
+             }
+ 
+             return lastAppliedTransformIndices.GetValueOrDefault(targetMember, 0);
+@@ -378,7 +461,16 @@ private int getLastAppliedIndex(string targetMember = null)
+         /// <param name="index">The index of the transform in <see cref="transforms"/>.</param>
+         private void setLastAppliedIndex(string targetMember, int index)
+         {
++            if (lastAppliedTransformIndices == null)
++            {
++                if (targetMember == singleTargetMember)
++                    singleLastAppliedIndex = index;
++
++                return;
++            }
++
+             lastAppliedTransformIndices[targetMember] = index;
++            cachedMinLastAppliedIndex = -1;
+         }
+ 
+         /// <summary>
+@@ -386,8 +478,15 @@ private void setLastAppliedIndex(string targetMember, int index)
+         /// </summary>
+         private void resetLastAppliedCache()
+         {
++            if (lastAppliedTransformIndices == null)
++            {
++                singleLastAppliedIndex = 0;
++                return;
++            }
++
+             foreach (string tracked in targetMembers)
+                 lastAppliedTransformIndices[tracked] = 0;
++            cachedMinLastAppliedIndex = lastAppliedTransformIndices.Count > 0 ? 0 : int.MaxValue;
+         }
+     }
+ }
+diff --git a/osu.Framework/Graphics/Transforms/Transformable.cs b/osu.Framework/Graphics/Transforms/Transformable.cs
+index 3bc3d92c3..775e0b159 100644
+--- a/osu.Framework/Graphics/Transforms/Transformable.cs
++++ b/osu.Framework/Graphics/Transforms/Transformable.cs
+@@ -7,6 +7,7 @@
+ using System.Collections.Generic;
+ using System.Linq;
+ using osu.Framework.Allocation;
++using osu.Framework.Lists;
+ using osu.Framework.Timing;
+ using osu.Framework.Utils;
+ 
+@@ -52,6 +53,9 @@ public abstract partial class Transformable : ITransformable, IDependencyInjecti
+         public IEnumerable<Transform> TransformsForTargetMember(string targetMember) =>
+             getTrackerFor(targetMember)?.Transforms ?? Enumerable.Empty<Transform>();
+ 
++        internal SortedList<Transform> GetTransformsForTargetMember(string targetMember) =>
++            getTrackerFor(targetMember)?.Transforms;
++
+         /// <summary>
+         /// The end time in milliseconds of the latest transform enqueued for this <see cref="Transformable"/>.
+         /// Will return the current time value if no transforms are present.
+@@ -92,13 +96,14 @@ protected void UpdateTransforms()
+         {
+             TransformDelay = 0;
+ 
+-            if (targetGroupingTrackers == null)
++            if (!hasActiveTransforms)
+                 return;
+ 
+             updateTransforms(Time.Current);
+         }
+ 
+         private double lastUpdateTransformsTime;
++        private bool hasActiveTransforms;
+ 
+         private List<TargetGroupingTransformTracker> targetGroupingTrackers;
+ 
+@@ -106,9 +111,10 @@ private TargetGroupingTransformTracker getTrackerFor(string targetMember)
+         {
+             if (targetGroupingTrackers != null)
+             {
+-                foreach (var t in targetGroupingTrackers)
++                for (int i = 0; i < targetGroupingTrackers.Count; i++)
+                 {
+-                    if (t.TargetMembers.Contains(targetMember))
++                    var t = targetGroupingTrackers[i];
++                    if (t.HasTargetMember(targetMember))
+                         return t;
+                 }
+             }
+@@ -120,8 +126,9 @@ private TargetGroupingTransformTracker getTrackerForGrouping(string targetGroupi
+         {
+             if (targetGroupingTrackers != null)
+             {
+-                foreach (var t in targetGroupingTrackers)
++                for (int i = 0; i < targetGroupingTrackers.Count; i++)
+                 {
++                    var t = targetGroupingTrackers[i];
+                     if (t.TargetGrouping == targetGrouping)
+                         return t;
+                 }
+@@ -147,14 +154,28 @@ private TargetGroupingTransformTracker getTrackerForGrouping(string targetGroupi
+         private void updateTransforms(double time, bool forceRewindReprocess = false)
+         {
+             if (targetGroupingTrackers == null)
++            {
++                hasActiveTransforms = false;
+                 return;
++            }
+ 
+             bool rewinding = lastUpdateTransformsTime > time || forceRewindReprocess;
+             lastUpdateTransformsTime = time;
++            hasActiveTransforms = false;
+ 
+             // collection may grow due to abort / completion events.
+             for (int i = 0; i < targetGroupingTrackers.Count; i++)
+-                targetGroupingTrackers[i].UpdateTransforms(time, rewinding);
++            {
++                var tracker = targetGroupingTrackers[i];
++
++                if (!tracker.HasTransforms)
++                    continue;
++
++                tracker.UpdateTransforms(time, rewinding);
++
++                if (tracker.HasTransforms)
++                    hasActiveTransforms = true;
++            }
+         }
+ 
+         /// <summary>
+@@ -406,6 +427,7 @@ public void AddTransform(Transform transform, ulong? customTransformID = null)
+             }
+ 
+             getTrackerForGrouping(transform.TargetGrouping, true).AddTransform(transform, customTransformID);
++            hasActiveTransforms = true;
+ 
+             // If our newly added transform could have an immediate effect, then let's
+             // make this effect happen immediately.
+diff --git a/osu.Framework/Input/Bindings/KeyBindingContainer.cs b/osu.Framework/Input/Bindings/KeyBindingContainer.cs
+index fe795cac8..b3eb596c8 100644
+--- a/osu.Framework/Input/Bindings/KeyBindingContainer.cs
++++ b/osu.Framework/Input/Bindings/KeyBindingContainer.cs
+@@ -86,29 +86,35 @@ protected override void Update()
+ 
+         internal override bool BuildNonPositionalInputQueue(List<Drawable> queue, bool allowBlocking = true)
+         {
+-            if (!base.BuildNonPositionalInputQueue(queue, allowBlocking))
+-                return false;
++            if (!Prioritised)
++                return base.BuildNonPositionalInputQueue(queue, allowBlocking);
+ 
+-            if (Prioritised)
+-            {
+-                queue.Remove(this);
+-                queue.Add(this);
+-            }
++            if (!PropagateNonPositionalInputSubTree)
++                return false;
+ 
++            BuildNonPositionalInputQueueChildren(queue, allowBlocking);
++            queue.Add(this);
+             return true;
+         }
+ 
+         internal override bool BuildPositionalInputQueue(Vector2 screenSpacePos, List<Drawable> queue)
+         {
+-            if (!base.BuildPositionalInputQueue(screenSpacePos, queue))
++            if (!Prioritised)
++                return base.BuildPositionalInputQueue(screenSpacePos, queue);
++
++            if (!PropagatePositionalInputSubTree)
+                 return false;
+ 
+-            if (Prioritised)
++            if (!ReceivePositionalInputAtSubTree(screenSpacePos))
+             {
+-                queue.Remove(this);
+-                queue.Add(this);
++                if (HandlePositionalInput && ReceivePositionalInputAt(screenSpacePos))
++                    queue.Add(this);
++
++                return false;
+             }
+ 
++            BuildPositionalInputQueueChildren(screenSpacePos, queue);
++            queue.Add(this);
+             return true;
+         }
+ 
+diff --git a/osu.Framework/Utils/PathApproximator.cs b/osu.Framework/Utils/PathApproximator.cs
+index 9348d9c3a..77c080452 100644
+--- a/osu.Framework/Utils/PathApproximator.cs
++++ b/osu.Framework/Utils/PathApproximator.cs
+@@ -3,7 +3,6 @@
+ 
+ using System;
+ using System.Collections.Generic;
+-using System.Linq;
+ using System.Numerics.Tensors;
+ using osu.Framework.Graphics.Primitives;
+ using osuTK;
+@@ -24,6 +23,31 @@ public static class PathApproximator
+ 
+         private const float circular_arc_tolerance = 0.1f;
+ 
++        private const int max_retained_scratch_vectors = 65536;
++
++        [ThreadStatic]
++        private static BezierScratch? bezierScratch;
++
++        private sealed class BezierScratch
++        {
++            public Vector2[] CurveStack = Array.Empty<Vector2>();
++            public Vector2[] PointsBuffer = Array.Empty<Vector2>();
++            public Vector2[] SubdivisionBuffer1 = Array.Empty<Vector2>();
++            public Vector2[] SubdivisionBuffer2 = Array.Empty<Vector2>();
++
++            public void TrimIfOversized()
++            {
++                if (CurveStack.Length > max_retained_scratch_vectors)
++                    CurveStack = Array.Empty<Vector2>();
++                if (PointsBuffer.Length > max_retained_scratch_vectors)
++                    PointsBuffer = Array.Empty<Vector2>();
++                if (SubdivisionBuffer1.Length > max_retained_scratch_vectors)
++                    SubdivisionBuffer1 = Array.Empty<Vector2>();
++                if (SubdivisionBuffer2.Length > max_retained_scratch_vectors)
++                    SubdivisionBuffer2 = Array.Empty<Vector2>();
++            }
++        }
++
+         /// <summary>
+         /// Creates a piecewise-linear approximation of a bezier curve, by adaptively repeatedly subdividing
+         /// the control points until their approximation error vanishes below a given threshold.
+@@ -59,7 +83,26 @@ public static Vector2[] BSplineToBezier(ReadOnlySpan<Vector2> controlPoints, int
+             if (controlPoints.Length < 2)
+                 return controlPoints.Length == 0 ? Array.Empty<Vector2>() : new[] { controlPoints[0] };
+ 
+-            return bSplineToBezierInternal(controlPoints, ref degree).SelectMany(segment => segment).ToArray();
++            var scratch = bezierScratch ??= new BezierScratch();
++
++            try
++            {
++                int segmentCount = bSplineToBezierIntoScratch(controlPoints, ref degree, scratch);
++                int count = degree + 1;
++                var result = new Vector2[segmentCount * count];
++
++                for (int i = 0; i < segmentCount; i++)
++                {
++                    int srcOffset = (segmentCount - 1 - i) * count;
++                    scratch.CurveStack.AsSpan(srcOffset, count).CopyTo(result.AsSpan(i * count, count));
++                }
++
++                return result;
++            }
++            finally
++            {
++                scratch.TrimIfOversized();
++            }
+         }
+ 
+         /// <summary>
+@@ -78,69 +121,90 @@ public static Vector2[] BSplineToBezier(ReadOnlySpan<Vector2> controlPoints, int
+         /// <exception cref="ArgumentOutOfRangeException"><paramref name="degree"/> was less than 1.</exception>
+         public static List<Vector2> BSplineToPiecewiseLinear(ReadOnlySpan<Vector2> controlPoints, int degree)
+         {
+-            // Zero-th degree splines would be piecewise-constant, which cannot be represented by the piecewise-
+-            // linear output of this function. Negative degrees would require rational splines which this code
+-            // does not support.
++            List<Vector2> output = new List<Vector2>();
++            BSplineToPiecewiseLinear(controlPoints, degree, output);
++            return output;
++        }
++
++        /// <summary>
++        /// Appends a piecewise-linear approximation of a clamped uniform B-spline with polynomial order <paramref name="degree"/>
++        /// into <paramref name="output"/>.
++        /// </summary>
++        public static void BSplineToPiecewiseLinear(ReadOnlySpan<Vector2> controlPoints, int degree, List<Vector2> output)
++        {
+             ArgumentOutOfRangeException.ThrowIfLessThan(degree, 1);
+ 
+-            // Spline fitting does not make sense when the input contains no points or just one point. In this case
+-            // the user likely wants this function to behave like a no-op.
+             if (controlPoints.Length < 2)
+-                return controlPoints.Length == 0 ? new List<Vector2>() : new List<Vector2> { controlPoints[0] };
+-
+-            // With fewer control points than the degree, splines can not be unambiguously fitted. Rather than erroring
+-            // out, we set the degree to the minimal number that permits a unique fit to avoid special casing in
+-            // incremental spline building algorithms that call this function.
+-            degree = Math.Min(degree, controlPoints.Length - 1);
++            {
++                if (controlPoints.Length == 1)
++                    output.Add(controlPoints[0]);
+ 
+-            List<Vector2> output = new List<Vector2>();
+-            int pointCount = controlPoints.Length - 1;
++                return;
++            }
+ 
+-            Stack<Vector2[]> toFlatten = bSplineToBezierInternal(controlPoints, ref degree);
+-            Stack<Vector2[]> freeBuffers = new Stack<Vector2[]>();
++            var scratch = bezierScratch ??= new BezierScratch();
+ 
+-            // "toFlatten" contains all the curves which are not yet approximated well enough.
+-            // We use a stack to emulate recursion without the risk of running into a stack overflow.
+-            // (More specifically, we iteratively and adaptively refine our curve with a
+-            // <a href="https://en.wikipedia.org/wiki/Depth-first_search">Depth-first search</a>
+-            // over the tree resulting from the subdivisions we make.)
++            try
++            {
++                // Flat curve stack emulates DFS recursion without per-subdivision array allocations.
++                int stackCount = bSplineToBezierIntoScratch(controlPoints, ref degree, scratch);
++                int count = degree + 1;
+ 
+-            var subdivisionBuffer1 = new Vector2[degree + 1];
+-            var subdivisionBuffer2 = new Vector2[degree * 2 + 1];
++                if (scratch.SubdivisionBuffer1.Length < count)
++                    scratch.SubdivisionBuffer1 = new Vector2[count];
+ 
+-            Vector2[] leftChild = subdivisionBuffer2;
++                int buffer2Required = degree * 2 + 1;
++                if (scratch.SubdivisionBuffer2.Length < buffer2Required)
++                    scratch.SubdivisionBuffer2 = new Vector2[buffer2Required];
+ 
+-            while (toFlatten.Count > 0)
+-            {
+-                Vector2[] parent = toFlatten.Pop();
++                Vector2[] subdivisionBuffer1 = scratch.SubdivisionBuffer1;
++                Vector2[] subdivisionBuffer2 = scratch.SubdivisionBuffer2;
++                Vector2[] curveStack = scratch.CurveStack;
+ 
+-                if (bezierIsFlatEnough(parent))
++                while (stackCount > 0)
+                 {
+-                    // If the control points we currently operate on are sufficiently "flat", we use
+-                    // an extension to De Casteljau's algorithm to obtain a piecewise-linear approximation
+-                    // of the bezier curve represented by our control points, consisting of the same amount
+-                    // of points as there are control points.
+-                    bezierApproximate(parent, output, subdivisionBuffer1, subdivisionBuffer2, degree + 1);
+-
+-                    freeBuffers.Push(parent);
+-                    continue;
+-                }
++                    int top = --stackCount;
++                    int topOffset = top * count;
++
++                    if (bezierIsFlatEnough(curveStack, topOffset, count))
++                    {
++                        // If the control points we currently operate on are sufficiently "flat", we use
++                        // an extension to De Casteljau's algorithm to obtain a piecewise-linear approximation
++                        // of the bezier curve represented by our control points, consisting of the same amount
++                        // of points as there are control points.
++                        bezierApproximate(curveStack.AsSpan(topOffset, count), output, subdivisionBuffer1, subdivisionBuffer2, count);
++                        continue;
++                    }
+ 
+-                // If we do not yet have a sufficiently "flat" (in other words, detailed) approximation we keep
+-                // subdividing the curve we are currently operating on.
+-                Vector2[] rightChild = freeBuffers.Count > 0 ? freeBuffers.Pop() : new Vector2[degree + 1];
+-                bezierSubdivide(parent, leftChild, rightChild, subdivisionBuffer1, degree + 1);
++                    // If we do not yet have a sufficiently "flat" (in other words, detailed) approximation we keep
++                    // subdividing the curve we are currently operating on.
++                    int required = (top + 2) * count;
+ 
+-                // We re-use the buffer of the parent for one of the children, so that we save one allocation per iteration.
+-                for (int i = 0; i < degree + 1; ++i)
+-                    parent[i] = leftChild[i];
++                    if (curveStack.Length < required)
++                    {
++                        int newLength = Math.Max(required, curveStack.Length * 2);
++                        Array.Resize(ref scratch.CurveStack, newLength);
++                        curveStack = scratch.CurveStack;
++                    }
+ 
+-                toFlatten.Push(rightChild);
+-                toFlatten.Push(parent);
+-            }
++                    // Store right child in slot `top` and left child in slot `top + 1` so left is popped first.
++                    // bezierSubdivide copies controlPoints into subdivisionBuffer1 before writing outputs.
++                    bezierSubdivide(
++                        curveStack.AsSpan(topOffset, count),
++                        curveStack.AsSpan((top + 1) * count, count),
++                        curveStack.AsSpan(topOffset, count),
++                        subdivisionBuffer1,
++                        count);
+ 
+-            output.Add(controlPoints[pointCount]);
+-            return output;
++                    stackCount = top + 2;
++                }
++
++                output.Add(controlPoints[^1]);
++            }
++            finally
++            {
++                scratch.TrimIfOversized();
++            }
+         }
+ 
+         /// <summary>
+@@ -211,11 +275,12 @@ public static RectangleF CircularArcBoundingBox(ReadOnlySpan<Vector2> controlPoi
+ 
+             // We find the bounding box using the end-points, as well as
+             // each 90 degree angle inside the range of the arc
+-            List<Vector2> points = new List<Vector2>
+-            {
+-                controlPoints[0],
+-                controlPoints[2]
+-            };
++            Vector2 p0 = controlPoints[0];
++            Vector2 p2 = controlPoints[2];
++            float minX = MathF.Min(p0.X, p2.X);
++            float minY = MathF.Min(p0.Y, p2.Y);
++            float maxX = MathF.Max(p0.X, p2.X);
++            float maxY = MathF.Max(p0.Y, p2.Y);
+ 
+             const double right_angle = Math.PI / 2;
+             double step = right_angle * pr.Direction;
+@@ -235,15 +300,14 @@ public static RectangleF CircularArcBoundingBox(ReadOnlySpan<Vector2> controlPoi
+                 if (Precision.DefinitelyBigger((angle - pr.ThetaEnd) * pr.Direction, 0))
+                     break;
+ 
+-                Vector2 o = new Vector2((float)Math.Cos(angle), (float)Math.Sin(angle)) * pr.Radius;
+-                points.Add(pr.Centre + o);
++                float px = pr.Centre.X + (float)Math.Cos(angle) * pr.Radius;
++                float py = pr.Centre.Y + (float)Math.Sin(angle) * pr.Radius;
++                if (px < minX) minX = px;
++                if (px > maxX) maxX = px;
++                if (py < minY) minY = py;
++                if (py > maxY) maxY = py;
+             }
+ 
+-            float minX = points.Min(p => p.X);
+-            float minY = points.Min(p => p.Y);
+-            float maxX = points.Max(p => p.X);
+-            float maxY = points.Max(p => p.Y);
+-
+             return new RectangleF(minX, minY, maxX - minX, maxY - minY);
+         }
+ 
+@@ -771,53 +835,60 @@ private static long[] binomialCoefficients(int n)
+             return coefficients;
+         }
+ 
+-        private static Stack<Vector2[]> bSplineToBezierInternal(ReadOnlySpan<Vector2> controlPoints, ref int degree)
++        private static int bSplineToBezierIntoScratch(ReadOnlySpan<Vector2> controlPoints, ref int degree, BezierScratch scratch)
+         {
+-            Stack<Vector2[]> result = new Stack<Vector2[]>();
+-
+             // With fewer control points than the degree, splines can not be unambiguously fitted. Rather than erroring
+             // out, we set the degree to the minimal number that permits a unique fit to avoid special casing in
+             // incremental spline building algorithms that call this function.
+             degree = Math.Min(degree, controlPoints.Length - 1);
+ 
+             int pointCount = controlPoints.Length - 1;
+-            var points = controlPoints.ToArray();
++            int count = degree + 1;
++            int segmentCount = pointCount - degree + 1;
++            int required = segmentCount * count;
++
++            if (scratch.CurveStack.Length < required)
++                scratch.CurveStack = new Vector2[Math.Max(required, count * 16)];
++
++            Vector2[] curveStack = scratch.CurveStack;
+ 
+             if (degree == pointCount)
+             {
+                 // B-spline subdivision unnecessary, degenerate to single bezier.
+-                result.Push(points);
++                controlPoints.CopyTo(curveStack.AsSpan(0, count));
++                return 1;
+             }
+-            else
++
++            if (scratch.PointsBuffer.Length < controlPoints.Length)
++                scratch.PointsBuffer = new Vector2[controlPoints.Length];
++
++            Vector2[] points = scratch.PointsBuffer;
++            controlPoints.CopyTo(points);
++
++            // Subdivide B-spline into bezier control points at knots.
++            // Write segments in reverse stack order so segment 0 sits on top (index segmentCount - 1) and is popped first.
++            for (int i = 0; i < pointCount - degree; i++)
+             {
+-                // Subdivide B-spline into bezier control points at knots.
+-                for (int i = 0; i < pointCount - degree; i++)
++                int dstOffset = (segmentCount - 1 - i) * count;
++                curveStack[dstOffset] = points[i];
++
++                // Destructively insert the knot degree-1 times via Boehm's algorithm.
++                for (int j = 0; j < degree - 1; j++)
+                 {
+-                    var subBezier = new Vector2[degree + 1];
+-                    subBezier[0] = points[i];
++                    curveStack[dstOffset + j + 1] = points[i + 1];
+ 
+-                    // Destructively insert the knot degree-1 times via Boehm's algorithm.
+-                    for (int j = 0; j < degree - 1; j++)
++                    for (int k = 1; k < degree - j; k++)
+                     {
+-                        subBezier[j + 1] = points[i + 1];
+-
+-                        for (int k = 1; k < degree - j; k++)
+-                        {
+-                            int l = Math.Min(k, pointCount - degree - i);
+-                            points[i + k] = (l * points[i + k] + points[i + k + 1]) / (l + 1);
+-                        }
++                        int l = Math.Min(k, pointCount - degree - i);
++                        points[i + k] = (l * points[i + k] + points[i + k + 1]) / (l + 1);
+                     }
+-
+-                    subBezier[degree] = points[i + 1];
+-                    result.Push(subBezier);
+                 }
+ 
+-                result.Push(points[(pointCount - degree)..]);
+-                // Reverse the stack so elements can be accessed in order.
+-                result = new Stack<Vector2[]>(result);
++                curveStack[dstOffset + degree] = points[i + 1];
+             }
+ 
+-            return result;
++            points.AsSpan(pointCount - degree, count).CopyTo(curveStack.AsSpan(0, count));
++            return segmentCount;
+         }
+ 
+         /// <summary>
+@@ -826,13 +897,18 @@ private static Stack<Vector2[]> bSplineToBezierInternal(ReadOnlySpan<Vector2> co
+         ///       checks (as the name suggests) whether our approximation is _locally_ "flat". More curvy parts
+         ///       need to have a denser approximation to be more "flat".
+         /// </summary>
+-        /// <param name="controlPoints">The control points to check for flatness.</param>
++        /// <param name="controlPoints">The buffer containing the control points to check for flatness.</param>
++        /// <param name="offset">The starting offset in <paramref name="controlPoints"/>.</param>
++        /// <param name="count">The number of control points.</param>
+         /// <returns>Whether the control points are flat enough.</returns>
+-        private static bool bezierIsFlatEnough(Vector2[] controlPoints)
++        private static bool bezierIsFlatEnough(Vector2[] controlPoints, int offset, int count)
+         {
+-            for (int i = 1; i < controlPoints.Length - 1; i++)
++            const float tolerance_sq = BEZIER_TOLERANCE * BEZIER_TOLERANCE * 4;
++
++            for (int i = 1; i < count - 1; i++)
+             {
+-                if ((controlPoints[i - 1] - 2 * controlPoints[i] + controlPoints[i + 1]).LengthSquared > BEZIER_TOLERANCE * BEZIER_TOLERANCE * 4)
++                int idx = offset + i;
++                if ((controlPoints[idx - 1] - 2 * controlPoints[idx] + controlPoints[idx + 1]).LengthSquared > tolerance_sq)
+                     return false;
+             }
+ 
+@@ -849,7 +925,7 @@ private static bool bezierIsFlatEnough(Vector2[] controlPoints)
+         /// <param name="r">Output: The control points corresponding to the right half of the curve.</param>
+         /// <param name="subdivisionBuffer">The first buffer containing the current subdivision state.</param>
+         /// <param name="count">The number of control points in the original list.</param>
+-        private static void bezierSubdivide(Vector2[] controlPoints, Vector2[] l, Vector2[] r, Vector2[] subdivisionBuffer, int count)
++        private static void bezierSubdivide(ReadOnlySpan<Vector2> controlPoints, Span<Vector2> l, Span<Vector2> r, Vector2[] subdivisionBuffer, int count)
+         {
+             Vector2[] midpoints = subdivisionBuffer;
+ 
+@@ -875,7 +951,7 @@ private static void bezierSubdivide(Vector2[] controlPoints, Vector2[] l, Vector
+         /// <param name="count">The number of control points in the original list.</param>
+         /// <param name="subdivisionBuffer1">The first buffer containing the current subdivision state.</param>
+         /// <param name="subdivisionBuffer2">The second buffer containing the current subdivision state.</param>
+-        private static void bezierApproximate(Vector2[] controlPoints, List<Vector2> output, Vector2[] subdivisionBuffer1, Vector2[] subdivisionBuffer2, int count)
++        private static void bezierApproximate(ReadOnlySpan<Vector2> controlPoints, List<Vector2> output, Vector2[] subdivisionBuffer1, Vector2[] subdivisionBuffer2, int count)
+         {
+             Vector2[] l = subdivisionBuffer2;
+             Vector2[] r = subdivisionBuffer1;
