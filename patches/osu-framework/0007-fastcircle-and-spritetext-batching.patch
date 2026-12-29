@@ -1,0 +1,593 @@
+From 20ebbd137e9194cbfda9d53571e07c5e9363b2da Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:16:00 +0200
+Subject: [PATCH] Graphics: FastCircle corner radius/hollow borders and batched
+ SpriteText atlas rendering
+
+- Add CornerRadius and hollow ring rendering to FastCircle and sh_FastCircle.fs with an unmasked shader fast path so rounded rectangles and rings batch without per-drawable masking flushes.
+- Submit SpriteTextDrawNode glyphs in bulk via IRenderer.DrawTexturedAtlasQuads and reduce formatting allocations in LocalisableFormattableString.
+---
+ .../Visual/Drawables/TestSceneFastCircle.cs   |  16 +-
+ osu.Framework/Graphics/Shapes/FastCircle.cs   | 106 +++++++---
+ .../Graphics/Sprites/SpriteText.DrawNode.cs   | 198 +++++++++++++++---
+ osu.Framework/Graphics/Sprites/SpriteText.cs  |   6 +
+ .../LocalisableFormattableString.cs           |  38 +++-
+ .../Resources/Shaders/sh_FastCircle.fs        |  12 +-
+ 6 files changed, 308 insertions(+), 68 deletions(-)
+
+diff --git a/osu.Framework.Tests/Visual/Drawables/TestSceneFastCircle.cs b/osu.Framework.Tests/Visual/Drawables/TestSceneFastCircle.cs
+index b0e464e28..0bd8ab72c 100644
+--- a/osu.Framework.Tests/Visual/Drawables/TestSceneFastCircle.cs
++++ b/osu.Framework.Tests/Visual/Drawables/TestSceneFastCircle.cs
+@@ -94,6 +94,18 @@ public void TestInput()
+             testInput(new Vector2(200, 200));
+         }
+ 
++        [Test]
++        public void TestCornerRadius()
++        {
++            resize(new Vector2(200, 100));
++            AddStep("Set corner radius to 20", () => fastCircle.CornerRadius = 20);
++            AddStep("Click outside 20px corner", () => clickNearCorner(-Vector2.One, 20));
++            AddAssert("input not received", () => !clicked);
++            AddStep("Click inside 20px corner", () => clickNearCorner(Vector2.One, 20));
++            AddAssert("input received", () => clicked);
++            AddAssert("negative corner radius throws", () => Assert.Throws<ArgumentOutOfRangeException>(() => fastCircle.CornerRadius = -1) != null);
++        }
++
+         [Test]
+         public void TestSmoothness()
+         {
+@@ -162,10 +174,10 @@ private void resize(Vector2 size)
+             });
+         }
+ 
+-        private void clickNearCorner(Vector2 offset)
++        private void clickNearCorner(Vector2 offset, float? radius = null)
+         {
+             clicked = false;
+-            InputManager.MoveMouseTo(fastCircle.ToScreenSpace(new Vector2(fastCircle.Radius * (1f - MathF.Sqrt(0.5f))) + offset));
++            InputManager.MoveMouseTo(fastCircle.ToScreenSpace(new Vector2((radius ?? fastCircle.Radius) * (1f - MathF.Sqrt(0.5f))) + offset));
+             InputManager.Click(MouseButton.Left);
+         }
+ 
+diff --git a/osu.Framework/Graphics/Shapes/FastCircle.cs b/osu.Framework/Graphics/Shapes/FastCircle.cs
+index 660239ad4..816ac0c94 100644
+--- a/osu.Framework/Graphics/Shapes/FastCircle.cs
++++ b/osu.Framework/Graphics/Shapes/FastCircle.cs
+@@ -6,6 +6,7 @@
+ using osu.Framework.Graphics.Primitives;
+ using osu.Framework.Graphics.Rendering;
+ using osu.Framework.Graphics.Rendering.Vertices;
++using osu.Framework.Graphics.SdlGpu;
+ using osu.Framework.Graphics.Shaders;
+ using osuTK;
+ 
+@@ -35,6 +36,54 @@ public float EdgeSmoothness
+             }
+         }
+ 
++        private float cornerRadius;
++
++        /// <summary>
++        /// Optional corner radius in local coordinates. When 0, the drawable renders as a pill or circle
++        /// with radius <see cref="Radius"/>.
++        /// </summary>
++        public float CornerRadius
++        {
++            get => cornerRadius;
++            set
++            {
++                if (!float.IsFinite(value) || value < 0)
++                    throw new ArgumentOutOfRangeException(nameof(value), $"{nameof(CornerRadius)} must be finite and non-negative.");
++
++                if (cornerRadius == value)
++                    return;
++
++                cornerRadius = value;
++
++                if (IsLoaded)
++                    Invalidate(Invalidation.DrawNode);
++            }
++        }
++
++        private float borderThickness;
++
++        /// <summary>
++        /// Optional ring border thickness in local coordinates. When greater than 0 and less than <see cref="Radius"/>,
++        /// renders a hollow circle or pill border without requiring a masked container.
++        /// </summary>
++        public float BorderThickness
++        {
++            get => borderThickness;
++            set
++            {
++                if (!float.IsFinite(value) || value < 0)
++                    throw new ArgumentOutOfRangeException(nameof(value), $"{nameof(BorderThickness)} must be finite and non-negative.");
++
++                if (borderThickness == value)
++                    return;
++
++                borderThickness = value;
++
++                if (IsLoaded)
++                    Invalidate(Invalidation.DrawNode);
++            }
++        }
++
+         private IShader shader = null!;
+ 
+         [BackgroundDependencyLoader]
+@@ -50,7 +99,7 @@ public override bool Contains(Vector2 screenSpacePos)
+             if (!base.Contains(screenSpacePos))
+                 return false;
+ 
+-            float cRadius = Radius;
++            float cRadius = cornerRadius > 0 ? MathF.Min(cornerRadius, Radius) : Radius;
+             return DrawRectangle.Shrink(cRadius).DistanceExponentiated(ToLocalSpace(screenSpacePos), 2f) <= cRadius * cRadius;
+         }
+ 
+@@ -77,52 +126,43 @@ public override void ApplyState()
+                 screenSpaceDrawQuad = Source.ScreenSpaceDrawQuad;
+                 drawRectangle = new Vector4(0, 0, Source.DrawWidth, Source.DrawHeight);
+                 shader = Source.shader;
+-                blend = new Vector2(Source.edgeSmoothness * Math.Min(Source.DrawWidth, Source.DrawHeight) / Math.Min(screenSpaceDrawQuad.Width, screenSpaceDrawQuad.Height));
++                float screenMin = MathF.Min(screenSpaceDrawQuad.Width, screenSpaceDrawQuad.Height);
++                float drawMin = MathF.Min(Source.DrawWidth, Source.DrawHeight);
++                float smoothness = screenMin > 0 ? Source.edgeSmoothness * drawMin / screenMin : 0;
++                float radius = drawMin * 0.5f;
++                float blendY = Source.borderThickness > 0 && Source.borderThickness < radius
++                    ? Source.borderThickness
++                    : (Source.cornerRadius > 0 ? -Source.cornerRadius : 0);
++                blend = new Vector2(smoothness, blendY);
+             }
+ 
+             protected override void Draw(IRenderer renderer)
+             {
+                 base.Draw(renderer);
+ 
++                if (drawRectangle.Z <= 0 || drawRectangle.W <= 0)
++                    return;
++
+                 if (!renderer.BindTexture(renderer.WhitePixel))
+                     return;
+ 
+                 shader.Bind();
+ 
+-                var vertexAction = renderer.DefaultQuadBatch.AddAction;
++                var drawColour = DrawColourInfo.Colour;
++                var batch = renderer.DefaultQuadBatch;
+ 
+-                vertexAction(new TexturedVertex2D(renderer)
+-                {
+-                    Position = screenSpaceDrawQuad.BottomLeft,
+-                    TexturePosition = new Vector2(0, drawRectangle.W),
+-                    TextureRect = drawRectangle,
+-                    BlendRange = blend,
+-                    Colour = DrawColourInfo.Colour.BottomLeft.SRGB,
+-                });
+-                vertexAction(new TexturedVertex2D(renderer)
+-                {
+-                    Position = screenSpaceDrawQuad.BottomRight,
+-                    TexturePosition = new Vector2(drawRectangle.Z, drawRectangle.W),
+-                    TextureRect = drawRectangle,
+-                    BlendRange = blend,
+-                    Colour = DrawColourInfo.Colour.BottomRight.SRGB,
+-                });
+-                vertexAction(new TexturedVertex2D(renderer)
++                if (batch is SdlGpuVertexBatch<TexturedVertex2D> sdlBatch)
+                 {
+-                    Position = screenSpaceDrawQuad.TopRight,
+-                    TexturePosition = new Vector2(drawRectangle.Z, 0),
+-                    TextureRect = drawRectangle,
+-                    BlendRange = blend,
+-                    Colour = DrawColourInfo.Colour.TopRight.SRGB,
+-                });
+-                vertexAction(new TexturedVertex2D(renderer)
++                    sdlBatch.AddTexturedQuad(in screenSpaceDrawQuad, new RectangleF(0, 0, drawRectangle.Z, drawRectangle.W), drawRectangle, blend, in drawColour, renderer.BackbufferDepth);
++                }
++                else
+                 {
+-                    Position = screenSpaceDrawQuad.TopLeft,
+-                    TexturePosition = Vector2.Zero,
+-                    TextureRect = drawRectangle,
+-                    BlendRange = blend,
+-                    Colour = DrawColourInfo.Colour.TopLeft.SRGB,
+-                });
++                    float depth = renderer.BackbufferDepth;
++                    batch.Add(new TexturedVertex2D(screenSpaceDrawQuad.BottomLeft, drawColour.BottomLeft.SRGB, new Vector2(0, drawRectangle.W), drawRectangle, blend, depth));
++                    batch.Add(new TexturedVertex2D(screenSpaceDrawQuad.BottomRight, drawColour.BottomRight.SRGB, new Vector2(drawRectangle.Z, drawRectangle.W), drawRectangle, blend, depth));
++                    batch.Add(new TexturedVertex2D(screenSpaceDrawQuad.TopRight, drawColour.TopRight.SRGB, new Vector2(drawRectangle.Z, 0), drawRectangle, blend, depth));
++                    batch.Add(new TexturedVertex2D(screenSpaceDrawQuad.TopLeft, drawColour.TopLeft.SRGB, Vector2.Zero, drawRectangle, blend, depth));
++                }
+ 
+                 shader.Unbind();
+             }
+diff --git a/osu.Framework/Graphics/Sprites/SpriteText.DrawNode.cs b/osu.Framework/Graphics/Sprites/SpriteText.DrawNode.cs
+index 5657a4c70..5bd26174b 100644
+--- a/osu.Framework/Graphics/Sprites/SpriteText.DrawNode.cs
++++ b/osu.Framework/Graphics/Sprites/SpriteText.DrawNode.cs
+@@ -4,10 +4,14 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Diagnostics;
++using System.Runtime.InteropServices;
+ using osu.Framework.Graphics.Colour;
+ using osu.Framework.Graphics.Primitives;
+ using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Rendering.Vertices;
++using osu.Framework.Graphics.SdlGpu;
+ using osu.Framework.Graphics.Textures;
++using osu.Framework.Statistics;
+ using osuTK;
+ using osuTK.Graphics;
+ 
+@@ -17,6 +21,8 @@ public partial class SpriteText
+     {
+         internal class SpriteTextDrawNode : TexturedShaderDrawNode
+         {
++            private const int max_translation_delta_steps = 256;
++
+             protected new SpriteText Source => (SpriteText)base.Source;
+ 
+             private bool shadow;
+@@ -24,6 +30,10 @@ internal class SpriteTextDrawNode : TexturedShaderDrawNode
+             private Vector2 shadowOffset;
+ 
+             private List<ScreenSpaceCharacterPart>? parts;
++            private long lastCharactersVersion = -1;
++            private Matrix3 lastMatrix;
++            private bool hasLastTransform;
++            private int translationDeltaSteps;
+ 
+             public SpriteTextDrawNode(SpriteText source)
+                 : base(source)
+@@ -50,35 +60,112 @@ protected override void Draw(IRenderer renderer)
+ 
+                 base.Draw(renderer);
+ 
++                if (parts.Count == 0)
++                    return;
++
+                 BindTextureShader(renderer);
+ 
+-                var avgColour = (Color4)DrawColourInfo.Colour.AverageColour;
+-                float shadowAlpha = MathF.Pow(Math.Max(Math.Max(avgColour.R, avgColour.G), avgColour.B), 2);
++                ColourInfo drawColour = DrawColourInfo.Colour;
++                ColourInfo finalShadowColour = default;
+ 
+-                //adjust shadow alpha based on highest component intensity to avoid muddy display of darker text.
+-                //squared result for quadratic fall-off seems to give the best result.
+-                var finalShadowColour = DrawColourInfo.Colour;
+-                finalShadowColour.ApplyChild(shadowColour.MultiplyAlpha(shadowAlpha));
++                if (shadow)
++                {
++                    var avgColour = (Color4)drawColour.AverageColour;
++                    float maxComponent = Math.Max(Math.Max(avgColour.R, avgColour.G), avgColour.B);
++                    float shadowAlpha = maxComponent * maxComponent;
+ 
+-                for (int i = 0; i < parts.Count; i++)
++                    //adjust shadow alpha based on highest component intensity to avoid muddy display of darker text.
++                    //squared result for quadratic fall-off seems to give the best result.
++                    finalShadowColour = drawColour;
++                    finalShadowColour.ApplyChild(shadowColour.MultiplyAlpha(shadowAlpha));
++                }
++
++                if (renderer.DefaultQuadBatch is SdlGpuVertexBatch<TexturedVertex2D> sdlBatch)
++                {
++                    drawBatched(renderer, sdlBatch, in drawColour, in finalShadowColour);
++                }
++                else
+                 {
++                    for (int i = 0; i < parts.Count; i++)
++                    {
++                        ref readonly ScreenSpaceCharacterPart part = ref CollectionsMarshal.AsSpan(parts)[i];
++
++                        if (shadow)
++                        {
++                            var shadowQuad = part.DrawQuad;
++
++                            renderer.DrawQuad(part.Texture,
++                                new Quad(
++                                    shadowQuad.TopLeft + shadowOffset,
++                                    shadowQuad.TopRight + shadowOffset,
++                                    shadowQuad.BottomLeft + shadowOffset,
++                                    shadowQuad.BottomRight + shadowOffset),
++                                finalShadowColour, inflationPercentage: part.InflationPercentage);
++                        }
++
++                        renderer.DrawQuad(part.Texture, part.DrawQuad, drawColour, inflationPercentage: part.InflationPercentage);
++                    }
++                }
++
++                UnbindTextureShader(renderer);
++            }
++
++            private void drawBatched(IRenderer renderer, SdlGpuVertexBatch<TexturedVertex2D> sdlBatch, in ColourInfo drawColour, in ColourInfo finalShadowColour)
++            {
++                ReadOnlySpan<ScreenSpaceCharacterPart> span = CollectionsMarshal.AsSpan(parts);
++                float depth = renderer.BackbufferDepth;
++                long totalArea = 0;
++                const int mipmap_padding_requirement = (1 << IRenderer.MAX_MIPMAP_LEVELS) / 2;
++
++                for (int i = 0; i < span.Length; i++)
++                {
++                    ref readonly ScreenSpaceCharacterPart part = ref span[i];
++                    Texture texture = part.Texture;
++
++                    ObjectDisposedException.ThrowIf(!texture.Available, texture);
++
++                    if (!renderer.BindTexture(texture))
++                        continue;
++
++                    RectangleF coordRect = texture.GetTextureRect();
++                    RectangleF texRect = coordRect;
++                    Vector2 inflationAmount = new Vector2(part.InflationPercentage.X * texRect.Width, part.InflationPercentage.Y * texRect.Height);
++
++                    if (renderer.CurrentWrapModeS == WrapMode.ClampToEdge || renderer.CurrentWrapModeT == WrapMode.ClampToEdge)
++                    {
++                        Vector2 inflationVector = Vector2.Zero;
++
++                        if (renderer.CurrentWrapModeS == WrapMode.ClampToEdge)
++                            inflationVector.X = mipmap_padding_requirement / (float)texture.Width;
++                        if (renderer.CurrentWrapModeT == WrapMode.ClampToEdge)
++                            inflationVector.Y = mipmap_padding_requirement / (float)texture.Height;
++
++                        texRect = texRect.Inflate(inflationVector);
++                    }
++
++                    RectangleF inflatedCoordRect = coordRect.Inflate(inflationAmount);
++                    var texRectVec = new Vector4(texRect.Left, texRect.Top, texRect.Right, texRect.Bottom);
++
+                     if (shadow)
+                     {
+-                        var shadowQuad = parts[i].DrawQuad;
+-
+-                        renderer.DrawQuad(parts[i].Texture,
+-                            new Quad(
+-                                shadowQuad.TopLeft + shadowOffset,
+-                                shadowQuad.TopRight + shadowOffset,
+-                                shadowQuad.BottomLeft + shadowOffset,
+-                                shadowQuad.BottomRight + shadowOffset),
+-                            finalShadowColour, inflationPercentage: parts[i].InflationPercentage);
++                        var shadowQuad = new Quad(
++                            part.DrawQuad.TopLeft + shadowOffset,
++                            part.DrawQuad.TopRight + shadowOffset,
++                            part.DrawQuad.BottomLeft + shadowOffset,
++                            part.DrawQuad.BottomRight + shadowOffset);
++
++                        sdlBatch.AddTexturedQuad(in shadowQuad, inflatedCoordRect, texRectVec, inflationAmount, in finalShadowColour, depth);
+                     }
+ 
+-                    renderer.DrawQuad(parts[i].Texture, parts[i].DrawQuad, DrawColourInfo.Colour, inflationPercentage: parts[i].InflationPercentage);
++                    sdlBatch.AddTexturedQuad(in part.DrawQuad, inflatedCoordRect, texRectVec, inflationAmount, in drawColour, depth);
++
++                    long area = (long)part.DrawQuad.Area;
++                    if (area > 0)
++                        totalArea += shadow ? area * 2 : area;
+                 }
+ 
+-                UnbindTextureShader(renderer);
++                if (totalArea > 0)
++                    FrameStatistics.Add(StatisticsCounterType.Pixels, totalArea);
+             }
+ 
+             /// <summary>
+@@ -86,7 +173,44 @@ protected override void Draw(IRenderer renderer)
+             /// </summary>
+             private void updateScreenSpaceCharacters()
+             {
+-                int partCount = Source.characters.Count;
++                var srcCharacters = Source.characters;
++                long version = Source.CharactersVersion;
++                Matrix3 matrix = DrawInfo.Matrix;
++
++                if (parts != null
++                    && lastCharactersVersion == version
++                    && hasLastTransform
++                    && translationDeltaSteps < max_translation_delta_steps
++                    && matrix.M11 == lastMatrix.M11
++                    && matrix.M12 == lastMatrix.M12
++                    && matrix.M21 == lastMatrix.M21
++                    && matrix.M22 == lastMatrix.M22
++                    && matrix.M13 == 0f
++                    && matrix.M23 == 0f
++                    && matrix.M33 == 1f)
++                {
++                    float dx = matrix.M31 - lastMatrix.M31;
++                    float dy = matrix.M32 - lastMatrix.M32;
++
++                    if (dx != 0f || dy != 0f)
++                    {
++                        var delta = new Vector2(dx, dy);
++                        Span<ScreenSpaceCharacterPart> span = CollectionsMarshal.AsSpan(parts);
++
++                        for (int i = 0; i < span.Length; i++)
++                        {
++                            Quad q = span[i].DrawQuad;
++                            span[i].DrawQuad = new Quad(q.TopLeft + delta, q.TopRight + delta, q.BottomLeft + delta, q.BottomRight + delta);
++                        }
++
++                        lastMatrix = matrix;
++                        translationDeltaSteps++;
++                    }
++
++                    return;
++                }
++
++                int partCount = srcCharacters.Count;
+ 
+                 if (parts == null)
+                     parts = new List<ScreenSpaceCharacterPart>(partCount);
+@@ -97,18 +221,44 @@ private void updateScreenSpaceCharacters()
+                 }
+ 
+                 Vector2 inflationAmount = DrawInfo.MatrixInverse.ExtractScale().Xy;
++                bool isAxisAligned = matrix.M12 == 0f && matrix.M21 == 0f && matrix.M13 == 0f && matrix.M23 == 0f && matrix.M33 == 1f;
+ 
+-                foreach (var character in Source.characters)
++                for (int i = 0; i < partCount; i++)
+                 {
++                    var character = srcCharacters[i];
++                    RectangleF drawRect = character.DrawRectangle;
++
++                    if (drawRect.Width <= 0f || drawRect.Height <= 0f)
++                        continue;
++
++                    RectangleF inflated = drawRect.Inflate(inflationAmount);
++                    Quad quad;
++
++                    if (isAxisAligned)
++                    {
++                        float left = inflated.X * matrix.M11 + matrix.M31;
++                        float right = (inflated.X + inflated.Width) * matrix.M11 + matrix.M31;
++                        float top = inflated.Y * matrix.M22 + matrix.M32;
++                        float bottom = (inflated.Y + inflated.Height) * matrix.M22 + matrix.M32;
++                        quad = new Quad(new Vector2(left, top), new Vector2(right, top), new Vector2(left, bottom), new Vector2(right, bottom));
++                    }
++                    else
++                    {
++                        quad = Quad.FromRectangle(inflated) * matrix;
++                    }
++
+                     parts.Add(new ScreenSpaceCharacterPart
+                     {
+-                        DrawQuad = Source.ToScreenSpace(character.DrawRectangle.Inflate(inflationAmount)),
+-                        InflationPercentage = new Vector2(
+-                            character.DrawRectangle.Size.X == 0 ? 0 : inflationAmount.X / character.DrawRectangle.Size.X,
+-                            character.DrawRectangle.Size.Y == 0 ? 0 : inflationAmount.Y / character.DrawRectangle.Size.Y),
++                        DrawQuad = quad,
++                        InflationPercentage = new Vector2(inflationAmount.X / drawRect.Width, inflationAmount.Y / drawRect.Height),
+                         Texture = character.Texture
+                     });
+                 }
++
++                lastCharactersVersion = version;
++                lastMatrix = matrix;
++                hasLastTransform = matrix.M13 == 0f && matrix.M23 == 0f && matrix.M33 == 1f;
++                translationDeltaSteps = 0;
+             }
+         }
+ 
+diff --git a/osu.Framework/Graphics/Sprites/SpriteText.cs b/osu.Framework/Graphics/Sprites/SpriteText.cs
+index 62a447046..a4fd2c760 100644
+--- a/osu.Framework/Graphics/Sprites/SpriteText.cs
++++ b/osu.Framework/Graphics/Sprites/SpriteText.cs
+@@ -438,6 +438,11 @@ public MarginPadding Padding
+         /// </summary>
+         private readonly List<TextBuilderGlyph> charactersBacking = new List<TextBuilderGlyph>();
+ 
++        /// <summary>
++        /// Monotonic version incremented whenever <see cref="charactersBacking"/> is recomputed.
++        /// </summary>
++        internal long CharactersVersion { get; private set; }
++
+         /// <summary>
+         /// The characters in local space.
+         /// </summary>
+@@ -496,6 +501,7 @@ private void computeCharacters()
+ 
+                 base.Width = Math.Min(base.Width, MaxWidth);
+ 
++                CharactersVersion++;
+                 charactersCache.Validate();
+             }
+         }
+diff --git a/osu.Framework/Localisation/LocalisableFormattableString.cs b/osu.Framework/Localisation/LocalisableFormattableString.cs
+index 009c3d930..38fea69c8 100644
+--- a/osu.Framework/Localisation/LocalisableFormattableString.cs
++++ b/osu.Framework/Localisation/LocalisableFormattableString.cs
+@@ -2,8 +2,8 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Collections.Generic;
+ using System.Globalization;
+-using System.Linq;
+ using osu.Framework.Logging;
+ 
+ namespace osu.Framework.Localisation
+@@ -49,16 +49,32 @@ protected virtual string FormatString(string format, object?[] args, Localisatio
+ 
+             try
+             {
+-                return string.Format(parameters.Store.EffectiveCulture, format, args.Select(argument =>
++                object?[] formattedArgs = args;
++
++                for (int i = 0; i < args.Length; i++)
+                 {
++                    object? argument = args[i];
++
+                     if (argument is LocalisableString localisableString)
+                         argument = localisableString.Data;
+ 
+                     if (argument is ILocalisableStringData localisableData)
+-                        return localisableData.GetLocalised(parameters);
++                    {
++                        if (ReferenceEquals(formattedArgs, args))
++                        {
++                            formattedArgs = new object?[args.Length];
++                            Array.Copy(args, formattedArgs, i);
++                        }
+ 
+-                    return argument;
+-                }).ToArray());
++                        formattedArgs[i] = localisableData.GetLocalised(parameters);
++                    }
++                    else if (!ReferenceEquals(formattedArgs, args))
++                    {
++                        formattedArgs[i] = argument;
++                    }
++                }
++
++                return string.Format(parameters.Store.EffectiveCulture, format, formattedArgs);
+             }
+             catch (FormatException e)
+             {
+@@ -77,8 +93,16 @@ public bool Equals(LocalisableFormattableString? other)
+             if (ReferenceEquals(null, other)) return false;
+             if (ReferenceEquals(this, other)) return true;
+ 
+-            return Format == other.Format
+-                   && Args.SequenceEqual(other.Args);
++            if (Format != other.Format || Args.Length != other.Args.Length)
++                return false;
++
++            for (int i = 0; i < Args.Length; i++)
++            {
++                if (!EqualityComparer<object?>.Default.Equals(Args[i], other.Args[i]))
++                    return false;
++            }
++
++            return true;
+         }
+ 
+         public virtual bool Equals(ILocalisableStringData? other) => other is LocalisableFormattableString formattable && Equals(formattable);
+diff --git a/osu.Framework/Resources/Shaders/sh_FastCircle.fs b/osu.Framework/Resources/Shaders/sh_FastCircle.fs
+index 307f00a74..8b1be77ba 100644
+--- a/osu.Framework/Resources/Shaders/sh_FastCircle.fs
++++ b/osu.Framework/Resources/Shaders/sh_FastCircle.fs
+@@ -14,13 +14,21 @@ layout(location = 0) out vec4 o_Colour;
+ void main(void)
+ {
+     highp vec2 pixelPos = v_TexRect.zw * 0.5 - abs(v_TexCoord - v_TexRect.zw * 0.5);
+-    highp float radius = min(v_TexRect.z, v_TexRect.w) * 0.5;
++    highp float halfMin = min(v_TexRect.z, v_TexRect.w) * 0.5;
++    highp float radius = v_BlendRange.y < 0.0 ? min(-v_BlendRange.y, halfMin) : halfMin;
+ 
+     highp float dst = max(pixelPos.x, pixelPos.y) > radius ? radius - min(pixelPos.x, pixelPos.y) : distance(pixelPos, vec2(radius));
+ 
+     highp float alpha = v_BlendRange.x == 0.0 ? float(dst < radius) : (clamp(radius - dst, 0.0, v_BlendRange.x) / v_BlendRange.x);
+ 
+-    o_Colour = getRoundedColor(vec4(vec3(1.0), alpha), vec2(0.0));
++    if (v_BlendRange.y > 0.0)
++    {
++        highp float innerDist = dst - (radius - v_BlendRange.y);
++        highp float innerAlpha = v_BlendRange.x == 0.0 ? float(innerDist > 0.0) : (clamp(innerDist, 0.0, v_BlendRange.x) / v_BlendRange.x);
++        alpha = min(alpha, innerAlpha);
++    }
++
++    o_Colour = g_IsMasking ? getRoundedColor(vec4(vec3(1.0), alpha), vec2(0.0)) : v_Colour * vec4(vec3(1.0), alpha);
+ }
+ 
+ #endif
