@@ -1,0 +1,2568 @@
+From 6c9830e75a9821fb10892f6b82916a584c3d657d Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:18:00 +0200
+Subject: [PATCH] Input: hardware timestamps, zero-alloc input queues, and SDL3
+ FIFO off-thread event ring
+
+- Capture monotonic hardware event timestamps across SDL3, SDL2, WindowsMouseHandler, and all InputHandler queues, propagate Timestamp through InputState and UIEvent, and drain events chronologically when UseTimestampedInput is enabled.
+- Add toggles to prioritize pointer handlers before keyboard, coalesce consecutive mouse moves, skip external OS cursor warps in relative mode, and use a zero-allocation ButtonStates.EnumerateDifference fast path.
+- Reuse positional input queues and skip idle hover diffs, speed up OpenTabletDriverHandler, InputManager, PassThroughInputManager, and KeyBindingContainer focus/event dispatch, use a fixed off-thread event ring with FIFO overflow queue in SDL3Window, and request unbuffered touch dispatch in AndroidGameSurface.
+---
+ osu.Framework.Android/AndroidGameSurface.cs   |   8 +
+ .../Input/TimestampedInputTest.cs             | 346 +++++++++++++++
+ .../Input/Bindings/KeyBindingContainer.cs     |  14 +
+ osu.Framework/Input/Events/UIEvent.cs         |   7 +
+ osu.Framework/Input/Handlers/InputHandler.cs  |  50 ++-
+ .../Handlers/Joystick/JoystickHandler.cs      |   8 +-
+ .../Handlers/Keyboard/KeyboardHandler.cs      |   8 +-
+ .../Input/Handlers/Midi/MidiHandler.cs        |   4 +-
+ .../Input/Handlers/Mouse/MouseHandler.cs      |   9 +-
+ .../Input/Handlers/Pen/PenHandler.cs          |   2 +-
+ .../Tablet/OpenTabletDriverHandler.cs         |  91 +++-
+ .../Input/Handlers/Touch/TouchHandler.cs      |   8 +-
+ osu.Framework/Input/InputManager.cs           | 419 +++++++++++++++---
+ .../Input/PassThroughInputManager.cs          |  89 +++-
+ osu.Framework/Input/States/ButtonStates.cs    |  45 ++
+ osu.Framework/Input/States/InputState.cs      |   7 +
+ osu.Framework/Platform/ISDLWindow.cs          |   6 +
+ .../Platform/SDL2/SDL2Window.Input.cs         |   2 +
+ .../Platform/SDL3/SDL3DesktopWindow.cs        |  19 +-
+ .../Platform/SDL3/SDL3Window.Input.cs         | 123 ++++-
+ osu.Framework/Platform/SDL3/SDL3Window.cs     | 320 +++++++++----
+ .../Windows/WindowsMouseHandler.SDL2.cs       |   4 +-
+ .../Testing/Input/ManualInputManager.cs       |  13 +-
+ 23 files changed, 1399 insertions(+), 203 deletions(-)
+ create mode 100644 osu.Framework.Tests/Input/TimestampedInputTest.cs
+
+diff --git a/osu.Framework.Android/AndroidGameSurface.cs b/osu.Framework.Android/AndroidGameSurface.cs
+index ac29ec2dc..3e2a3d203 100644
+--- a/osu.Framework.Android/AndroidGameSurface.cs
++++ b/osu.Framework.Android/AndroidGameSurface.cs
+@@ -124,6 +124,14 @@ public void DoFrame(long frameTimeNanos)
+             }
+         }
+ 
++        public override bool DispatchTouchEvent(MotionEvent? e)
++        {
++            if (OperatingSystem.IsAndroidVersionAtLeast(21) && e?.ActionMasked == MotionEventActions.Down)
++                RequestUnbufferedDispatch(e);
++
++            return base.DispatchTouchEvent(e);
++        }
++
+         public override WindowInsets? OnApplyWindowInsets(View? view, WindowInsets? insets)
+         {
+             updateSafeArea(insets);
+diff --git a/osu.Framework.Tests/Input/TimestampedInputTest.cs b/osu.Framework.Tests/Input/TimestampedInputTest.cs
+new file mode 100644
+index 000000000..b9647a326
+--- /dev/null
++++ b/osu.Framework.Tests/Input/TimestampedInputTest.cs
+@@ -0,0 +1,346 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System.Collections.Generic;
++using System.Diagnostics;
++using NUnit.Framework;
++using osu.Framework.Graphics;
++using osu.Framework.Graphics.Shapes;
++using osu.Framework.Input;
++using osu.Framework.Input.Events;
++using osu.Framework.Input.Handlers;
++using osu.Framework.Input.Handlers.Keyboard;
++using osu.Framework.Input.StateChanges;
++using osu.Framework.Platform;
++using osu.Framework.Testing;
++using osuTK;
++using osuTK.Input;
++
++namespace osu.Framework.Tests.Input
++{
++    [HeadlessTest]
++    public partial class TimestampedInputTest : ManualInputManagerTestScene
++    {
++        private bool originalUseTimestampedInput;
++        private bool originalCoalesceMouseMotion;
++        private bool originalPrioritizePointer;
++
++        // Test steps run after [TearDown], so restoring there would leave the flags set.
++        [OneTimeSetUp]
++        public void SetUpFlags()
++        {
++            originalUseTimestampedInput = Framework.Input.InputManager.UseTimestampedInput;
++            originalCoalesceMouseMotion = Framework.Input.InputManager.CoalesceMouseMotion;
++            originalPrioritizePointer = Framework.Input.InputManager.PrioritizePointerBeforeKeyboard;
++        }
++
++        [OneTimeTearDown]
++        public void TearDownFlags()
++        {
++            Framework.Input.InputManager.UseTimestampedInput = originalUseTimestampedInput;
++            Framework.Input.InputManager.CoalesceMouseMotion = originalCoalesceMouseMotion;
++            Framework.Input.InputManager.PrioritizePointerBeforeKeyboard = originalPrioritizePointer;
++        }
++
++        [Test]
++        public void TestChronologicalMergeAcrossHandlers()
++        {
++            TestCustomInputManager customManager = null!;
++            RecordingBox receiver = null!;
++            TestKeyboardHandler keyboardHandler = null!;
++            TestHandler mouseHandler = null!;
++
++            AddStep("setup handlers", () =>
++            {
++                Framework.Input.InputManager.UseTimestampedInput = true;
++                Framework.Input.InputManager.CoalesceMouseMotion = false;
++                Framework.Input.InputManager.PrioritizePointerBeforeKeyboard = true;
++
++                keyboardHandler = new TestKeyboardHandler();
++                mouseHandler = new TestHandler();
++
++                // Register keyboard handler BEFORE mouse handler to prove sorting uses timestamps, not registration order.
++                customManager = new TestCustomInputManager
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    Child = receiver = new RecordingBox { RelativeSizeAxes = Axes.Both },
++                };
++                customManager.AddTestHandler(keyboardHandler);
++                customManager.AddTestHandler(mouseHandler);
++
++                Child = customManager;
++            });
++
++            Vector2 p1 = Vector2.Zero;
++            Vector2 p2 = Vector2.Zero;
++            Vector2 p3 = Vector2.Zero;
++
++            AddStep("enqueue out-of-order across handlers", () =>
++            {
++                p1 = receiver.ToScreenSpace(new Vector2(10, 10));
++                p2 = receiver.ToScreenSpace(new Vector2(30, 30));
++                p3 = receiver.ToScreenSpace(new Vector2(50, 50));
++
++                receiver.Events.Clear();
++                mouseHandler.Enqueue(new MousePositionAbsoluteInput { Position = p1 }, 1000);
++                keyboardHandler.Enqueue(new KeyboardKeyInput(Key.Z, true), 2000);
++                mouseHandler.Enqueue(new MousePositionAbsoluteInput { Position = p2 }, 3000);
++                keyboardHandler.Enqueue(new KeyboardKeyInput(Key.Z, false), 4000);
++            });
++
++            AddAssert("events arrived in chronological order", () => receiver.Events, () => Is.EqualTo(new[]
++            {
++                ($"Move:({(int)p1.X},{(int)p1.Y})", 1000L),
++                ("KeyDown:Z", 2000L),
++                ($"Move:({(int)p2.X},{(int)p2.Y})", 3000L),
++                ("KeyUp:Z", 4000L),
++            }));
++
++            AddStep("enqueue equal timestamps across mouse and keyboard", () =>
++            {
++                receiver.Events.Clear();
++                keyboardHandler.Enqueue(new KeyboardKeyInput(Key.X, true), 5000);
++                mouseHandler.Enqueue(new MousePositionAbsoluteInput { Position = p3 }, 5000);
++            });
++
++            AddAssert("pointer prioritized on equal timestamp", () => receiver.Events, () => Is.EqualTo(new[]
++            {
++                ($"Move:({(int)p3.X},{(int)p3.Y})", 5000L),
++                ("KeyDown:X", 5000L),
++            }));
++        }
++
++        [Test]
++        public void TestTimestampPropagationAndIdleReset()
++        {
++            PassThroughInputManager passThrough = null!;
++            HighFreqRecordingBox receiver = null!;
++
++            AddStep("setup hierarchy", () =>
++            {
++                Framework.Input.InputManager.UseTimestampedInput = true;
++                Framework.Input.InputManager.CoalesceMouseMotion = false;
++
++                Child = passThrough = new PassThroughInputManager
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    Child = receiver = new HighFreqRecordingBox { RelativeSizeAxes = Axes.Both },
++                };
++            });
++
++            AddStep("send timestamped mouse move", () =>
++            {
++                receiver.MoveTimestamps.Clear();
++                InputManager.Input(new MousePositionAbsoluteInput { Position = receiver.ToScreenSpace(new Vector2(42, 24)) }, 123456);
++            });
++
++            AddAssert("move propagated exact timestamp", () => receiver.MoveTimestamps.Contains(123456), () => Is.True);
++
++            AddStep("clear and wait idle frame", () => receiver.MoveTimestamps.Clear());
++            AddWaitStep("idle frame", 2);
++
++            AddAssert("synthetic idle move has zero timestamp", () => receiver.MoveTimestamps.Count > 0 && receiver.MoveTimestamps.TrueForAll(ts => ts == 0), () => Is.True);
++        }
++
++        [Test]
++        public void TestCoalesceMouseMotionPreservesLatestTimestampAndRespectsBarriers()
++        {
++            TestCustomInputManager customManager = null!;
++            RecordingBox receiver = null!;
++            TestHandler handler = null!;
++
++            AddStep("setup coalescing manager", () =>
++            {
++                Framework.Input.InputManager.UseTimestampedInput = true;
++                Framework.Input.InputManager.CoalesceMouseMotion = true;
++
++                handler = new TestHandler();
++                customManager = new TestCustomInputManager
++                {
++                    RelativeSizeAxes = Axes.Both,
++                    Child = receiver = new RecordingBox { RelativeSizeAxes = Axes.Both },
++                };
++                customManager.AddTestHandler(handler);
++                Child = customManager;
++            });
++
++            Vector2 m1 = Vector2.Zero;
++            Vector2 m2 = Vector2.Zero;
++            Vector2 m3 = Vector2.Zero;
++            Vector2 m4 = Vector2.Zero;
++
++            AddStep("enqueue moves split by key press", () =>
++            {
++                m1 = receiver.ToScreenSpace(new Vector2(10, 10));
++                m2 = receiver.ToScreenSpace(new Vector2(20, 20));
++                m3 = receiver.ToScreenSpace(new Vector2(30, 30));
++                m4 = receiver.ToScreenSpace(new Vector2(40, 40));
++
++                receiver.Events.Clear();
++                handler.Enqueue(new MousePositionAbsoluteInput { Position = m1 }, 100);
++                handler.Enqueue(new MousePositionAbsoluteInput { Position = m2 }, 200);
++                handler.Enqueue(new KeyboardKeyInput(Key.A, true), 300);
++                handler.Enqueue(new MousePositionAbsoluteInput { Position = m3 }, 400);
++                handler.Enqueue(new MousePositionAbsoluteInput { Position = m4 }, 500);
++            });
++
++            AddAssert("contiguous runs coalesced with latest timestamp", () => receiver.Events, () => Is.EqualTo(new[]
++            {
++                ($"Move:({(int)m2.X},{(int)m2.Y})", 200L),
++                ("KeyDown:A", 300L),
++                ($"Move:({(int)m4.X},{(int)m4.Y})", 500L),
++            }));
++        }
++
++        [Test]
++        public void TestDeferredPassThroughPreservesPendingMovesAndDefersReleaseSync()
++        {
++            DeferredPassThroughInputManager deferred = null!;
++
++            Vector2 posA = Vector2.Zero;
++            Vector2 posB = Vector2.Zero;
++
++            AddStep("setup deferred pass-through", () =>
++            {
++                Framework.Input.InputManager.UseTimestampedInput = true;
++                Framework.Input.InputManager.CoalesceMouseMotion = false;
++
++                Child = deferred = new DeferredPassThroughInputManager
++                {
++                    RelativeSizeAxes = Axes.Both,
++                };
++            });
++
++            AddStep("move to A and press key", () =>
++            {
++                posA = deferred.ToScreenSpace(new Vector2(10, 10));
++                posB = deferred.ToScreenSpace(new Vector2(40, 40));
++                InputManager.MoveMouseTo(posA);
++                InputManager.PressKey(Key.K);
++            });
++            AddStep("flush key press", () => deferred.FlushAll());
++            AddAssert("child has key pressed", () => deferred.CurrentState.Keyboard.Keys.IsPressed(Key.K), () => Is.True);
++
++            AddStep("queue A->B->A moves and key release without flushing", () =>
++            {
++                deferred.DeferInputs = true;
++                long ts = Stopwatch.GetTimestamp();
++                InputManager.Input(new MousePositionAbsoluteInput { Position = posB }, ts);
++                InputManager.Input(new MousePositionAbsoluteInput { Position = posA }, ts + 1);
++                InputManager.Input(new KeyboardKeyInput(Key.K, false), ts + 2);
++            });
++
++            AddWaitStep("wait frame while inputs remain pending", 1);
++
++            AddAssert("A->B->A moves were not skipped", () => deferred.QueuedCount, () => Is.EqualTo(3));
++            AddAssert("release sync deferred while pending inputs exist", () => deferred.CurrentState.Keyboard.Keys.IsPressed(Key.K), () => Is.True);
++
++            AddStep("flush queued inputs", () =>
++            {
++                deferred.DeferInputs = false;
++                deferred.FlushAll();
++            });
++
++            AddAssert("key released after flush", () => deferred.CurrentState.Keyboard.Keys.IsPressed(Key.K), () => Is.False);
++            AddAssert("final position restored", () => deferred.CurrentState.Mouse.Position, () => Is.EqualTo(posA));
++        }
++
++        private partial class TestCustomInputManager : CustomInputManager
++        {
++            public void AddTestHandler(InputHandler handler) => AddHandler(handler);
++        }
++
++        private class TestHandler : InputHandler
++        {
++            public override bool Initialize(GameHost host) => true;
++            public override bool IsActive => true;
++
++            public void Enqueue(IInput input, long timestamp) => EnqueueInput(input, timestamp, enforceMonotonic: false);
++        }
++
++        private class TestKeyboardHandler : KeyboardHandler
++        {
++            public override bool Initialize(GameHost host) => true;
++            public override bool IsActive => true;
++
++            public void Enqueue(IInput input, long timestamp) => EnqueueInput(input, timestamp, enforceMonotonic: false);
++        }
++
++        private partial class RecordingBox : Box
++        {
++            public readonly List<(string Kind, long Timestamp)> Events = new List<(string, long)>();
++
++            protected override bool OnMouseMove(MouseMoveEvent e)
++            {
++                Events.Add(($"Move:({(int)e.ScreenSpaceMousePosition.X},{(int)e.ScreenSpaceMousePosition.Y})", e.Timestamp));
++                return base.OnMouseMove(e);
++            }
++
++            protected override bool OnKeyDown(KeyDownEvent e)
++            {
++                Events.Add(($"KeyDown:{e.Key}", e.Timestamp));
++                return false;
++            }
++
++            protected override void OnKeyUp(KeyUpEvent e)
++            {
++                Events.Add(($"KeyUp:{e.Key}", e.Timestamp));
++                base.OnKeyUp(e);
++            }
++        }
++
++        private partial class HighFreqRecordingBox : Box, IRequireHighFrequencyMousePosition
++        {
++            public readonly List<long> MoveTimestamps = new List<long>();
++
++            protected override bool OnMouseMove(MouseMoveEvent e)
++            {
++                MoveTimestamps.Add(e.Timestamp);
++                return base.OnMouseMove(e);
++            }
++        }
++
++        private partial class DeferredPassThroughInputManager : PassThroughInputManager
++        {
++            private readonly Queue<(IInput Input, long Timestamp)> pending = new Queue<(IInput, long)>();
++            private Vector2? lastQueuedPosition;
++
++            public bool DeferInputs;
++
++            public int QueuedCount => pending.Count;
++
++            protected override bool HasPendingParentInputs => pending.Count > 0;
++
++            protected override void ApplyParentInput(IInput input, UIEvent sourceEvent)
++            {
++                if (!DeferInputs)
++                {
++                    base.ApplyParentInput(input, sourceEvent);
++                    return;
++                }
++
++                if (input is MousePositionAbsoluteInput absMove)
++                {
++                    Vector2 effective = lastQueuedPosition ?? CurrentState.Mouse.Position;
++                    if (absMove.Position == effective)
++                        return;
++
++                    lastQueuedPosition = absMove.Position;
++                }
++
++                pending.Enqueue((input, sourceEvent.Timestamp));
++            }
++
++            public void FlushAll()
++            {
++                while (pending.Count > 0)
++                {
++                    var (input, ts) = pending.Dequeue();
++                    ApplyInput(input, ts);
++                }
++
++                lastQueuedPosition = null;
++            }
++        }
++    }
++}
+diff --git a/osu.Framework/Input/Bindings/KeyBindingContainer.cs b/osu.Framework/Input/Bindings/KeyBindingContainer.cs
+index b3eb596c8..cb4205450 100644
+--- a/osu.Framework/Input/Bindings/KeyBindingContainer.cs
++++ b/osu.Framework/Input/Bindings/KeyBindingContainer.cs
+@@ -97,6 +97,20 @@ internal override bool BuildNonPositionalInputQueue(List<Drawable> queue, bool a
+             return true;
+         }
+ 
++        internal override Drawable FindTopMostRequestingFocus(ref bool onlyGlobal)
++        {
++            if (!Prioritised)
++                return base.FindTopMostRequestingFocus(ref onlyGlobal);
++
++            if (!PropagateNonPositionalInputSubTree)
++                return null;
++
++            if ((!onlyGlobal || this is IHandleGlobalKeyboardInput) && RequestsFocus)
++                return this;
++
++            return FindTopMostRequestingFocusChildren(ref onlyGlobal);
++        }
++
+         internal override bool BuildPositionalInputQueue(Vector2 screenSpacePos, List<Drawable> queue)
+         {
+             if (!Prioritised)
+diff --git a/osu.Framework/Input/Events/UIEvent.cs b/osu.Framework/Input/Events/UIEvent.cs
+index 03a14a406..615871ca2 100644
+--- a/osu.Framework/Input/Events/UIEvent.cs
++++ b/osu.Framework/Input/Events/UIEvent.cs
+@@ -29,6 +29,12 @@ public abstract class UIEvent
+         [NotNull]
+         public readonly InputState CurrentState;
+ 
++        /// <summary>
++        /// The monotonic <see cref="System.Diagnostics.Stopwatch"/> timestamp at which the input producing this event was captured,
++        /// or 0 if no capture timestamp was attached.
++        /// </summary>
++        public readonly long Timestamp;
++
+         /// <summary>
+         /// The current target <see cref="Drawable"/> of this event.
+         /// This can be modified to reuse an instance many times.
+@@ -74,6 +80,7 @@ public abstract class UIEvent
+         protected UIEvent([NotNull] InputState state)
+         {
+             CurrentState = state ?? throw new ArgumentNullException(nameof(state));
++            Timestamp = state.Timestamp;
+         }
+ 
+         public override string ToString() => $"{GetType().ReadableName()}()";
+diff --git a/osu.Framework/Input/Handlers/InputHandler.cs b/osu.Framework/Input/Handlers/InputHandler.cs
+index be3be630f..da11e768b 100644
+--- a/osu.Framework/Input/Handlers/InputHandler.cs
++++ b/osu.Framework/Input/Handlers/InputHandler.cs
+@@ -6,6 +6,7 @@
+ using System;
+ using System.Collections.Concurrent;
+ using System.Collections.Generic;
++using System.Diagnostics;
+ using System.Threading;
+ using osu.Framework.Bindables;
+ using osu.Framework.Extensions.TypeExtensions;
+@@ -59,7 +60,32 @@ public virtual void Reset()
+ 
+         protected ConcurrentQueue<IInput> PendingInputs = new ConcurrentQueue<IInput>();
+ 
+-        private readonly Lock pendingInputsRetrievalLock = new Lock();
++        private readonly Queue<TimestampedInput> timestampedPendingInputs = new Queue<TimestampedInput>();
++
++        private long lastEnqueuedTimestamp;
++
++        private readonly Lock pendingInputsLock = new Lock();
++
++        /// <summary>
++        /// Enqueue an input along with its capture <see cref="Stopwatch"/> timestamp.
++        /// </summary>
++        /// <param name="input">The input to enqueue.</param>
++        /// <param name="timestamp">A monotonic <see cref="Stopwatch"/> timestamp, or 0 to stamp receipt time.</param>
++        /// <param name="enforceMonotonic">Whether to clamp <paramref name="timestamp"/> to be non-decreasing per handler.</param>
++        protected void EnqueueInput(IInput input, long timestamp = 0, bool enforceMonotonic = true)
++        {
++            if (timestamp <= 0)
++                timestamp = Stopwatch.GetTimestamp();
++
++            // Clamp and enqueue in one operation so concurrent producers cannot reverse the order.
++            lock (pendingInputsLock)
++            {
++                if (enforceMonotonic)
++                    timestamp = lastEnqueuedTimestamp = Math.Max(timestamp, lastEnqueuedTimestamp);
++
++                timestampedPendingInputs.Enqueue(new TimestampedInput(input, timestamp));
++            }
++        }
+ 
+         /// <summary>
+         /// Add all pending states since the last call to this method to a provided list.
+@@ -67,13 +93,31 @@ public virtual void Reset()
+         /// <param name="inputs">The list for pending inputs to be added to.</param>
+         public virtual void CollectPendingInputs(List<IInput> inputs)
+         {
+-            lock (pendingInputsRetrievalLock)
++            lock (pendingInputsLock)
+             {
++                while (timestampedPendingInputs.TryDequeue(out var timestamped))
++                    inputs.Add(timestamped.Input);
++
+                 while (PendingInputs.TryDequeue(out IInput s))
+                     inputs.Add(s);
+             }
+         }
+ 
++        internal void CollectPendingTimestampedInputs(List<TimestampedInput> inputs, List<IInput> scratchInputs, long fallbackTimestamp)
++        {
++            lock (pendingInputsLock)
++            {
++                while (timestampedPendingInputs.TryDequeue(out var timestamped))
++                    inputs.Add(timestamped);
++
++                scratchInputs.Clear();
++                CollectPendingInputs(scratchInputs);
++
++                for (int i = 0; i < scratchInputs.Count; i++)
++                    inputs.Add(new TimestampedInput(scratchInputs[i], fallbackTimestamp));
++            }
++        }
++
+         /// <summary>
+         /// Indicates whether this InputHandler is currently delivering input by the user. When handling input the OsuGame uses the first InputHandler which is active.
+         /// </summary>
+@@ -127,4 +171,6 @@ public void Dispose()
+ 
+         #endregion
+     }
++
++    internal readonly record struct TimestampedInput(IInput Input, long Timestamp);
+ }
+diff --git a/osu.Framework/Input/Handlers/Joystick/JoystickHandler.cs b/osu.Framework/Input/Handlers/Joystick/JoystickHandler.cs
+index 2547ec475..b8b0cca22 100644
+--- a/osu.Framework/Input/Handlers/Joystick/JoystickHandler.cs
++++ b/osu.Framework/Input/Handlers/Joystick/JoystickHandler.cs
+@@ -24,14 +24,18 @@ public class JoystickHandler : InputHandler
+ 
+         public override bool IsActive => true;
+ 
++        private ISDLWindow? window;
++
+         public override bool Initialize(GameHost host)
+         {
+             if (!base.Initialize(host))
+                 return false;
+ 
+-            if (!(host.Window is ISDLWindow window))
++            if (!(host.Window is ISDLWindow sdlWindow))
+                 return false;
+ 
++            window = sdlWindow;
++
+             Enabled.BindValueChanged(e =>
+             {
+                 if (e.NewValue)
+@@ -53,7 +57,7 @@ public override bool Initialize(GameHost host)
+ 
+         private void enqueueJoystickEvent(IInput evt)
+         {
+-            PendingInputs.Enqueue(evt);
++            EnqueueInput(evt, window?.CurrentEventTimestamp ?? 0);
+             FrameStatistics.Increment(StatisticsCounterType.JoystickEvents);
+             statistic_total_events.Value++;
+         }
+diff --git a/osu.Framework/Input/Handlers/Keyboard/KeyboardHandler.cs b/osu.Framework/Input/Handlers/Keyboard/KeyboardHandler.cs
+index 7b8afb4da..dcd2ac195 100644
+--- a/osu.Framework/Input/Handlers/Keyboard/KeyboardHandler.cs
++++ b/osu.Framework/Input/Handlers/Keyboard/KeyboardHandler.cs
+@@ -16,14 +16,18 @@ public class KeyboardHandler : InputHandler
+ 
+         public override bool IsActive => true;
+ 
++        private ISDLWindow? window;
++
+         public override bool Initialize(GameHost host)
+         {
+             if (!base.Initialize(host))
+                 return false;
+ 
+-            if (!(host.Window is ISDLWindow window))
++            if (!(host.Window is ISDLWindow sdlWindow))
+                 return false;
+ 
++            window = sdlWindow;
++
+             Enabled.BindValueChanged(e =>
+             {
+                 if (e.NewValue)
+@@ -43,7 +47,7 @@ public override bool Initialize(GameHost host)
+ 
+         private void enqueueInput(IInput input)
+         {
+-            PendingInputs.Enqueue(input);
++            EnqueueInput(input, window?.CurrentEventTimestamp ?? 0);
+             FrameStatistics.Increment(StatisticsCounterType.KeyEvents);
+             statistic_total_events.Value++;
+         }
+diff --git a/osu.Framework/Input/Handlers/Midi/MidiHandler.cs b/osu.Framework/Input/Handlers/Midi/MidiHandler.cs
+index bd262eb74..faf59e909 100644
+--- a/osu.Framework/Input/Handlers/Midi/MidiHandler.cs
++++ b/osu.Framework/Input/Handlers/Midi/MidiHandler.cs
+@@ -277,14 +277,14 @@ private void dispatchEvent(byte eventType, byte key, byte velocity)
+ 
+             void noteOn()
+             {
+-                PendingInputs.Enqueue(new MidiKeyInput((MidiKey)key, velocity, true));
++                EnqueueInput(new MidiKeyInput((MidiKey)key, velocity, true));
+                 FrameStatistics.Increment(StatisticsCounterType.MidiEvents);
+                 statistic_total_events.Value++;
+             }
+ 
+             void noteOff()
+             {
+-                PendingInputs.Enqueue(new MidiKeyInput((MidiKey)key, 0, false));
++                EnqueueInput(new MidiKeyInput((MidiKey)key, 0, false));
+                 FrameStatistics.Increment(StatisticsCounterType.MidiEvents);
+                 statistic_total_events.Value++;
+             }
+diff --git a/osu.Framework/Input/Handlers/Mouse/MouseHandler.cs b/osu.Framework/Input/Handlers/Mouse/MouseHandler.cs
+index aa480152c..1c65fb0d4 100644
+--- a/osu.Framework/Input/Handlers/Mouse/MouseHandler.cs
++++ b/osu.Framework/Input/Handlers/Mouse/MouseHandler.cs
+@@ -20,6 +20,11 @@ namespace osu.Framework.Input.Handlers.Mouse
+     /// </summary>
+     public class MouseHandler : InputHandler, IHasCursorSensitivity, INeedsMousePositionFeedback
+     {
++        /// <summary>
++        /// When enabled, external pointer feedback does not warp the OS cursor position.
++        /// </summary>
++        public static volatile bool SkipExternalCursorWarp;
++
+         private static readonly GlobalStatistic<ulong> statistic_total_events = GlobalStatistics.Get<ulong>(StatisticGroupFor<MouseHandler>(), "Total events");
+ 
+         /// <summary>
+@@ -142,7 +147,7 @@ public virtual void FeedbackMousePositionChange(Vector2 position, bool isSelfFee
+             if (!Enabled.Value)
+                 return;
+ 
+-            if (!isSelfFeedback && isActive.Value)
++            if (!isSelfFeedback && isActive.Value && !SkipExternalCursorWarp)
+                 // if another handler has updated the cursor position, handle updating the OS cursor so we can seamlessly revert
+                 // to mouse control at any point.
+                 window.UpdateMousePosition(position);
+@@ -219,7 +224,7 @@ protected virtual void HandleMouseMoveRelative(Vector2 delta)
+ 
+         private void enqueueInput(IInput input)
+         {
+-            PendingInputs.Enqueue(input);
++            EnqueueInput(input, window?.CurrentEventTimestamp ?? 0);
+             FrameStatistics.Increment(StatisticsCounterType.MouseEvents);
+             statistic_total_events.Value++;
+         }
+diff --git a/osu.Framework/Input/Handlers/Pen/PenHandler.cs b/osu.Framework/Input/Handlers/Pen/PenHandler.cs
+index c9bea2dae..a87ba2b34 100644
+--- a/osu.Framework/Input/Handlers/Pen/PenHandler.cs
++++ b/osu.Framework/Input/Handlers/Pen/PenHandler.cs
+@@ -86,7 +86,7 @@ private void handlePenButton(TabletPenButton button, bool pressed)
+ 
+         private void enqueueInput(IInput input)
+         {
+-            PendingInputs.Enqueue(input);
++            EnqueueInput(input, window.CurrentEventTimestamp);
+             FrameStatistics.Increment(StatisticsCounterType.TabletEvents);
+             statistic_total_events.Value++;
+         }
+diff --git a/osu.Framework/Input/Handlers/Tablet/OpenTabletDriverHandler.cs b/osu.Framework/Input/Handlers/Tablet/OpenTabletDriverHandler.cs
+index ca7919089..030ea55a4 100644
+--- a/osu.Framework/Input/Handlers/Tablet/OpenTabletDriverHandler.cs
++++ b/osu.Framework/Input/Handlers/Tablet/OpenTabletDriverHandler.cs
+@@ -121,6 +121,8 @@ void IRelativePointer.SetPosition(System.Numerics.Vector2 delta)
+         }
+ 
+         private bool penPressed;
++        private ulong lastPenButtonsMask;
++        private ulong lastAuxButtonsMask;
+ 
+         void IPressureHandler.SetPressure(float pressure)
+         {
+@@ -155,6 +157,9 @@ private void handleTabletsChanged(object? sender, IEnumerable<TabletReference> t
+ 
+             if (device != null)
+             {
++                lastPenButtonsMask = 0;
++                lastAuxButtonsMask = 0;
++
+                 // Important to reinitialise outputMode here as the previous one is likely disposed.
+                 device.OutputMode = outputMode = new AbsoluteTabletMode(this);
+                 outputMode.Tablet = device.CreateReference();
+@@ -166,6 +171,7 @@ private void handleTabletsChanged(object? sender, IEnumerable<TabletReference> t
+             {
+                 // Ensure we don't leave the simulated mouse button pressed if the tablet disappears.
+                 setPressed(false);
++                releaseHeldTabletButtons();
+                 tablet.Value = null;
+             }
+         }
+@@ -256,22 +262,89 @@ private void updateTabletAndInputArea(InputDeviceTree? inputDevice)
+             }
+         }
+ 
++        private void releaseHeldTabletButtons()
++        {
++            if (lastPenButtonsMask != 0)
++            {
++                ulong mask = lastPenButtonsMask;
++                lastPenButtonsMask = 0;
++
++                int count = System.Numerics.BitOperations.PopCount(mask);
++                var buttons = new ButtonInputEntry<TabletPenButton>[count];
++                int idx = 0;
++                while (mask != 0)
++                {
++                    int bit = System.Numerics.BitOperations.TrailingZeroCount(mask);
++                    buttons[idx++] = new ButtonInputEntry<TabletPenButton>((TabletPenButton)bit, false);
++                    mask &= mask - 1;
++                }
++
++                enqueueInput(new TabletPenButtonInput(buttons));
++            }
++
++            if (lastAuxButtonsMask != 0)
++            {
++                ulong mask = lastAuxButtonsMask;
++                lastAuxButtonsMask = 0;
++
++                int count = System.Numerics.BitOperations.PopCount(mask);
++                var buttons = new ButtonInputEntry<TabletAuxiliaryButton>[count];
++                int idx = 0;
++                while (mask != 0)
++                {
++                    int bit = System.Numerics.BitOperations.TrailingZeroCount(mask);
++                    buttons[idx++] = new ButtonInputEntry<TabletAuxiliaryButton>((TabletAuxiliaryButton)bit, false);
++                    mask &= mask - 1;
++                }
++
++                enqueueInput(new TabletAuxiliaryButtonInput(buttons));
++            }
++        }
++
++        private static bool buttonsChanged(bool[] buttons, ref ulong lastMask)
++        {
++            if (buttons.Length == 0)
++                return false;
++
++            if (buttons.Length > 64)
++                return true;
++
++            ulong mask = 0;
++            for (int i = 0; i < buttons.Length; i++)
++            {
++                if (buttons[i])
++                    mask |= 1UL << i;
++            }
++
++            if (mask == lastMask)
++                return false;
++
++            lastMask = mask;
++            return true;
++        }
++
+         private void handleTabletReport(ITabletReport tabletReport)
+         {
+-            int buttonCount = tabletReport.PenButtons.Length;
+-            var buttons = new ButtonInputEntry<TabletPenButton>[buttonCount];
+-            for (int i = 0; i < buttonCount; i++)
+-                buttons[i] = new ButtonInputEntry<TabletPenButton>((TabletPenButton)i, tabletReport.PenButtons[i]);
++            bool[] penButtons = tabletReport.PenButtons;
++            if (!buttonsChanged(penButtons, ref lastPenButtonsMask))
++                return;
++
++            var buttons = new ButtonInputEntry<TabletPenButton>[penButtons.Length];
++            for (int i = 0; i < buttons.Length; i++)
++                buttons[i] = new ButtonInputEntry<TabletPenButton>((TabletPenButton)i, penButtons[i]);
+ 
+             enqueueInput(new TabletPenButtonInput(buttons));
+         }
+ 
+         private void handleAuxiliaryReport(IAuxReport auxiliaryReport)
+         {
+-            int buttonCount = auxiliaryReport.AuxButtons.Length;
+-            var buttons = new ButtonInputEntry<TabletAuxiliaryButton>[buttonCount];
+-            for (int i = 0; i < buttonCount; i++)
+-                buttons[i] = new ButtonInputEntry<TabletAuxiliaryButton>((TabletAuxiliaryButton)i, auxiliaryReport.AuxButtons[i]);
++            bool[] auxButtons = auxiliaryReport.AuxButtons;
++            if (!buttonsChanged(auxButtons, ref lastAuxButtonsMask))
++                return;
++
++            var buttons = new ButtonInputEntry<TabletAuxiliaryButton>[auxButtons.Length];
++            for (int i = 0; i < buttons.Length; i++)
++                buttons[i] = new ButtonInputEntry<TabletAuxiliaryButton>((TabletAuxiliaryButton)i, auxButtons[i]);
+ 
+             enqueueInput(new TabletAuxiliaryButtonInput(buttons));
+         }
+@@ -281,7 +354,7 @@ private void enqueueInput(IInput input)
+             if (!windowActive.Value)
+                 return;
+ 
+-            PendingInputs.Enqueue(input);
++            EnqueueInput(input);
+             FrameStatistics.Increment(StatisticsCounterType.TabletEvents);
+             statistic_total_events.Value++;
+         }
+diff --git a/osu.Framework/Input/Handlers/Touch/TouchHandler.cs b/osu.Framework/Input/Handlers/Touch/TouchHandler.cs
+index ff0377b8c..984b1f539 100644
+--- a/osu.Framework/Input/Handlers/Touch/TouchHandler.cs
++++ b/osu.Framework/Input/Handlers/Touch/TouchHandler.cs
+@@ -13,14 +13,18 @@ public class TouchHandler : InputHandler
+ 
+         public override bool IsActive => true;
+ 
++        private ISDLWindow? window;
++
+         public override bool Initialize(GameHost host)
+         {
+             if (!base.Initialize(host))
+                 return false;
+ 
+-            if (!(host.Window is ISDLWindow window))
++            if (!(host.Window is ISDLWindow sdlWindow))
+                 return false;
+ 
++            window = sdlWindow;
++
+             Enabled.BindValueChanged(enabled =>
+             {
+                 if (enabled.NewValue)
+@@ -50,7 +54,7 @@ private void handleTouchUp(Input.Touch touch)
+ 
+         private void enqueueTouch(Input.Touch touch, bool activate)
+         {
+-            PendingInputs.Enqueue(new TouchInput(touch, activate));
++            EnqueueInput(new TouchInput(touch, activate), window?.CurrentEventTimestamp ?? 0);
+             FrameStatistics.Increment(StatisticsCounterType.TouchEvents);
+             statistic_total_events.Value++;
+         }
+diff --git a/osu.Framework/Input/InputManager.cs b/osu.Framework/Input/InputManager.cs
+index 652239383..3257ad869 100644
+--- a/osu.Framework/Input/InputManager.cs
++++ b/osu.Framework/Input/InputManager.cs
+@@ -14,6 +14,7 @@
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Input.Events;
+ using osu.Framework.Input.Handlers;
++using osu.Framework.Input.Handlers.Keyboard;
+ using osu.Framework.Input.StateChanges;
+ using osu.Framework.Input.StateChanges.Events;
+ using osu.Framework.Input.States;
+@@ -32,6 +33,28 @@ namespace osu.Framework.Input
+ {
+     public abstract partial class InputManager : Container, IInputStateChangeHandler, IFocusManager
+     {
++        /// <summary>
++        /// When enabled, pointer and other non-keyboard handlers are drained before <see cref="KeyboardHandler"/>s
++        /// so cursor updates apply before keyboard presses within the same frame.
++        /// </summary>
++        public static volatile bool PrioritizePointerBeforeKeyboard;
++
++        /// <summary>
++        /// When enabled, contiguous mouse and pen motion inputs within a single update are coalesced.
++        /// </summary>
++        public static volatile bool CoalesceMouseMotion;
++
++        /// <summary>
++        /// When enabled, pending inputs are merged across handlers in chronological timestamp order
++        /// and propagated with their capture timestamps.
++        /// </summary>
++        public static volatile bool UseTimestampedInput;
++
++        /// <summary>
++        /// The monotonic <see cref="Stopwatch"/> timestamp recorded immediately before draining input handlers on the last update.
++        /// </summary>
++        public virtual long LastInputCollectionTimestamp { get; protected set; }
++
+         /// <summary>
+         /// The initial delay before key repeat begins.
+         /// </summary>
+@@ -94,7 +117,9 @@ public Drawable DraggedDrawable
+         /// Contains the previously hovered <see cref="Drawable"/>s prior to when
+         /// <see cref="hoveredDrawables"/> got updated.
+         /// </summary>
+-        private readonly List<Drawable> lastHoveredDrawables = new List<Drawable>();
++        private List<Drawable> lastHoveredDrawables = new List<Drawable>();
++
++        private readonly HashSet<Drawable> hoveredDrawablesSet = new HashSet<Drawable>();
+ 
+         /// <summary>
+         /// Contains all hovered <see cref="Drawable"/>s in top-down order up to the first
+@@ -102,7 +127,7 @@ public Drawable DraggedDrawable
+         /// Top-down in this case means reverse draw order, i.e. the front-most visible
+         /// <see cref="Drawable"/> first, and <see cref="Container"/>s after their children.
+         /// </summary>
+-        private readonly List<Drawable> hoveredDrawables = new List<Drawable>();
++        private List<Drawable> hoveredDrawables = new List<Drawable>();
+ 
+         /// <summary>
+         /// The <see cref="Drawable"/> which returned true in its
+@@ -448,6 +473,8 @@ internal override bool BuildNonPositionalInputQueue(List<Drawable> queue, bool a
+             return false;
+         }
+ 
++        internal override Drawable FindTopMostRequestingFocus(ref bool onlyGlobal) => null;
++
+         internal override bool BuildPositionalInputQueue(Vector2 screenSpacePos, List<Drawable> queue) => false;
+ 
+         private bool hoverEventsUpdated;
+@@ -463,22 +490,38 @@ protected override void Update()
+             // aggressively clear to avoid holding references.
+             inputQueue.Clear();
+             positionalInputQueue.Clear();
++            positionalInputQueueCacheValid = false;
+ 
+             hoverEventsUpdated = false;
+ 
+             var pendingInputs = GetPendingInputs();
+ 
+-            if (pendingInputs.Count > 0)
++            if (pendingInputs.Count > 0 || lastMouseMove?.Timestamp > 0)
+                 lastMouseMove = null;
+ 
+-            foreach (var result in pendingInputs)
+-                result.Apply(CurrentState, this);
++            // Overrides of GetPendingInputs may return their own list, or add to ours.
++            bool hasTimestamps = ReferenceEquals(pendingInputs, inputs) && inputTimestamps.Count == pendingInputs.Count;
++
++            try
++            {
++                for (int i = 0; i < pendingInputs.Count; i++)
++                {
++                    CurrentState.Timestamp = hasTimestamps ? inputTimestamps[i] : 0;
++                    pendingInputs[i].Apply(CurrentState, this);
++                }
++            }
++            finally
++            {
++                CurrentState.Timestamp = 0;
++            }
+ 
+             if (CurrentState.Mouse.IsPositionValid)
+             {
+                 Debug.Assert(highFrequencyDrawables.Count == 0);
+ 
+-                foreach (var d in PositionalInputQueue)
++                var queue = PositionalInputQueue;
++
++                foreach (var d in queue)
+                 {
+                     if (d is IRequireHighFrequencyMousePosition)
+                         highFrequencyDrawables.Add(d);
+@@ -490,13 +533,15 @@ protected override void Update()
+                     // can be removed if we pool/change UIEvent allocation to be more efficient.
+                     lastMouseMove ??= new MouseMoveEvent(CurrentState);
+ 
+-                    PropagateBlockableEvent(highFrequencyDrawables.AsSlimReadOnly(), lastMouseMove);
++                    if (PropagateBlockableEvent(highFrequencyDrawables.AsSlimReadOnly(), lastMouseMove))
++                        positionalInputQueueCacheValid = false;
+                 }
+ 
+                 highFrequencyDrawables.Clear();
+             }
+ 
+-            updateKeyRepeat(CurrentState);
++            if (updateKeyRepeat(CurrentState))
++                positionalInputQueueCacheValid = false;
+ 
+             // Other inputs or drawable changes may affect hover even if
+             // there were no mouse movements, so it must be updated every frame.
+@@ -509,26 +554,39 @@ protected override void Update()
+             if (!AllowRightClickFromLongTouch && touchLongPressDelegate != null)
+                 cancelTouchLongPress();
+ 
++            positionalInputQueueCacheValid = false;
++
+             base.Update();
+         }
+ 
+-        private void updateKeyRepeat(InputState state)
++        private bool updateKeyRepeat(InputState state)
+         {
+-            if (!(keyboardRepeatKey is Key key)) return;
++            if (!(keyboardRepeatKey is Key key)) return false;
+ 
+             keyboardRepeatTime -= Time.Elapsed;
+ 
++            bool repeated = false;
++
+             while (keyboardRepeatTime < 0)
+             {
+                 GetButtonEventManagerFor(key).HandleRepeat(state);
+                 keyboardRepeatTime += repeat_tick_rate;
++                repeated = true;
+             }
++
++            return repeated;
+         }
+ 
+         private readonly List<IInput> inputs = new List<IInput>();
+ 
++        private readonly List<long> inputTimestamps = new List<long>();
++
+         private readonly List<IInput> dequeuedInputs = new List<IInput>();
+ 
++        private readonly List<TimestampedInput> dequeuedTimestampedInputs = new List<TimestampedInput>();
++
++        private readonly List<CollectedInput> collectedInputs = new List<CollectedInput>();
++
+         private InputHandler mouseSource;
+ 
+         private double mouseSourceDebounceTimeRemaining;
+@@ -542,48 +600,120 @@ private void updateKeyRepeat(InputState state)
+         /// </summary>
+         private const int mouse_source_debounce_time = 50;
+ 
++        private readonly record struct CollectedInput(IInput Input, long Timestamp, int Sequence);
++
+         protected virtual List<IInput> GetPendingInputs()
+         {
++            bool timestamped = UseTimestampedInput;
++            long collectionTimestamp = timestamped ? Stopwatch.GetTimestamp() : 0;
++            LastInputCollectionTimestamp = collectionTimestamp;
++
+             double now = Clock.CurrentTime;
+             double elapsed = now - lastPendingInputRetrievalTime;
+             lastPendingInputRetrievalTime = now;
+ 
+             inputs.Clear();
++            inputTimestamps.Clear();
+ 
+             bool reachedPreviousMouseSource = false;
+ 
+-            foreach (var h in InputHandlers)
++            collectedInputs.Clear();
++
++            if (PrioritizePointerBeforeKeyboard)
+             {
+-                if (!h.IsActive)
+-                    continue;
++                foreach (var h in InputHandlers)
++                {
++                    if (!(h is KeyboardHandler))
++                        collectFromHandler(h);
++                }
++
++                foreach (var h in InputHandlers)
++                {
++                    if (h is KeyboardHandler)
++                        collectFromHandler(h);
++                }
++            }
++            else
++            {
++                foreach (var h in InputHandlers)
++                    collectFromHandler(h);
++            }
+ 
+-                dequeuedInputs.Clear();
+-                h.CollectPendingInputs(dequeuedInputs);
++            mouseSourceDebounceTimeRemaining -= elapsed;
++
++            if (timestamped)
++            {
++                // Preserve handler priority and enqueue order when capture timestamps match.
++                collectedInputs.Sort(static (x, y) =>
++                {
++                    int comparison = x.Timestamp.CompareTo(y.Timestamp);
++                    return comparison != 0 ? comparison : x.Sequence.CompareTo(y.Sequence);
++                });
++
++                foreach (var item in collectedInputs)
++                {
++                    inputs.Add(item.Input);
++                    inputTimestamps.Add(item.Timestamp);
++                }
++            }
++
++            if (CoalesceMouseMotion && inputs.Count > 1)
++                coalesceMouseMotion(inputs, timestamped ? inputTimestamps : null);
++
++            return inputs;
+ 
+-                foreach (var i in dequeuedInputs)
++            bool acceptMouseSource(InputHandler h, IInput i)
++            {
++                // To avoid the same device reporting via two channels (and causing feedback), only one handler should be allowed to
++                // report mouse position data at a time. Handlers are given priority based on their constructed order.
++                // Devices which higher priority are allowed to take over control immediately, after which a delay is enforced (on every subsequent positional report)
++                // before a lower priority device can obtain control.
++                if (i is MousePositionAbsoluteInput || i is MousePositionRelativeInput)
+                 {
+-                    // To avoid the same device reporting via two channels (and causing feedback), only one handler should be allowed to
+-                    // report mouse position data at a time. Handlers are given priority based on their constructed order.
+-                    // Devices which higher priority are allowed to take over control immediately, after which a delay is enforced (on every subsequent positional report)
+-                    // before a lower priority device can obtain control.
+-                    if (i is MousePositionAbsoluteInput || i is MousePositionRelativeInput)
++                    if (mouseSource == null // a new device taking control when no existing preference is present.
++                        || mouseSource == h // if this is the device which currently has control, renew the debounce delay.
++                        || !reachedPreviousMouseSource // we have not reached the previous mouse source, so a higher priority device can take over control.
++                        || mouseSourceDebounceTimeRemaining <= 0) // a lower priority device taking over control if the debounce delay has elapsed.
+                     {
+-                        if (mouseSource == null // a new device taking control when no existing preference is present.
+-                            || mouseSource == h // if this is the device which currently has control, renew the debounce delay.
+-                            || !reachedPreviousMouseSource // we have not reached the previous mouse source, so a higher priority device can take over control.
+-                            || mouseSourceDebounceTimeRemaining <= 0) // a lower priority device taking over control if the debounce delay has elapsed.
+-                        {
+-                            mouseSource = h;
+-                            mouseSourceDebounceTimeRemaining = mouse_source_debounce_time;
+-                        }
+-                        else
+-                        {
+-                            // drop positional input if we did not meet the criteria to be the current reporting handler.
+-                            continue;
+-                        }
++                        mouseSource = h;
++                        mouseSourceDebounceTimeRemaining = mouse_source_debounce_time;
+                     }
++                    else
++                    {
++                        // drop positional input if we did not meet the criteria to be the current reporting handler.
++                        return false;
++                    }
++                }
++
++                return true;
++            }
+ 
+-                    inputs.Add(i);
++            void collectFromHandler(InputHandler h)
++            {
++                if (!h.IsActive)
++                    return;
++
++                if (timestamped)
++                {
++                    dequeuedTimestampedInputs.Clear();
++                    h.CollectPendingTimestampedInputs(dequeuedTimestampedInputs, dequeuedInputs, collectionTimestamp);
++
++                    foreach (var item in dequeuedTimestampedInputs)
++                    {
++                        if (acceptMouseSource(h, item.Input))
++                            collectedInputs.Add(new CollectedInput(item.Input, item.Timestamp, collectedInputs.Count));
++                    }
++                }
++                else
++                {
++                    dequeuedInputs.Clear();
++                    h.CollectPendingInputs(dequeuedInputs);
++
++                    foreach (var input in dequeuedInputs)
++                    {
++                        if (acceptMouseSource(h, input))
++                            inputs.Add(input);
++                    }
+                 }
+ 
+                 // track whether we have passed the handler which is currently in control of positional handling.
+@@ -591,9 +721,85 @@ protected virtual List<IInput> GetPendingInputs()
+                 if (mouseSource == h)
+                     reachedPreviousMouseSource = true;
+             }
++        }
+ 
+-            mouseSourceDebounceTimeRemaining -= elapsed;
+-            return inputs;
++        private static void coalesceMouseMotion(List<IInput> list, List<long> timestamps)
++        {
++            int writeIndex = 0;
++            int readIndex = 0;
++
++            while (readIndex < list.Count)
++            {
++                IInput curr = list[readIndex];
++                Type currType = curr.GetType();
++
++                if (currType == typeof(MousePositionRelativeInput) || currType == typeof(MousePositionRelativeInputFromPen))
++                {
++                    var firstRel = (MousePositionRelativeInput)curr;
++                    TabletPenDeviceType? penDevice = (curr as MousePositionRelativeInputFromPen)?.DeviceType;
++                    Vector2 delta = firstRel.Delta;
++                    int next = readIndex + 1;
++
++                    while (next < list.Count
++                           && list[next].GetType() == currType
++                           && (penDevice == null || ((MousePositionRelativeInputFromPen)list[next]).DeviceType == penDevice.Value))
++                    {
++                        delta += ((MousePositionRelativeInput)list[next]).Delta;
++                        next++;
++                    }
++
++                    list[writeIndex] = next == readIndex + 1
++                        ? firstRel
++                        : penDevice != null
++                            ? new MousePositionRelativeInputFromPen { Delta = delta, DeviceType = penDevice.Value }
++                            : new MousePositionRelativeInput { Delta = delta };
++
++                    if (timestamps != null)
++                        timestamps[writeIndex] = timestamps[next - 1];
++
++                    writeIndex++;
++                    readIndex = next;
++                    continue;
++                }
++
++                if (currType == typeof(MousePositionAbsoluteInput) || currType == typeof(MousePositionAbsoluteInputFromPen))
++                {
++                    TabletPenDeviceType? penDevice = (curr as MousePositionAbsoluteInputFromPen)?.DeviceType;
++                    IInput lastAbs = curr;
++                    int next = readIndex + 1;
++
++                    while (next < list.Count
++                           && list[next].GetType() == currType
++                           && (penDevice == null || ((MousePositionAbsoluteInputFromPen)list[next]).DeviceType == penDevice.Value))
++                    {
++                        lastAbs = list[next];
++                        next++;
++                    }
++
++                    list[writeIndex] = lastAbs;
++
++                    if (timestamps != null)
++                        timestamps[writeIndex] = timestamps[next - 1];
++
++                    writeIndex++;
++                    readIndex = next;
++                    continue;
++                }
++
++                list[writeIndex] = curr;
++
++                if (timestamps != null)
++                    timestamps[writeIndex] = timestamps[readIndex];
++
++                writeIndex++;
++                readIndex++;
++            }
++
++            if (writeIndex < list.Count)
++            {
++                list.RemoveRange(writeIndex, list.Count - writeIndex);
++                timestamps?.RemoveRange(writeIndex, timestamps.Count - writeIndex);
++            }
+         }
+ 
+         private readonly List<Drawable> inputQueue = new List<Drawable>();
+@@ -628,9 +834,19 @@ private SlimReadOnlyListWrapper<Drawable> buildNonPositionalInputQueue()
+         }
+ 
+         private readonly List<Drawable> positionalInputQueue = new List<Drawable>();
++        private bool positionalInputQueueCacheValid;
++        private Vector2 positionalInputQueueCachePos;
++        private int positionalInputQueueCacheVersion;
+ 
+         private SlimReadOnlyListWrapper<Drawable> buildPositionalInputQueue(Vector2 screenSpacePos)
+         {
++            if (positionalInputQueueCacheValid
++                && positionalInputQueueCachePos == screenSpacePos
++                && positionalInputQueueCacheVersion == UpdateThreadInputQueueVersion)
++            {
++                return positionalInputQueue.AsSlimReadOnly();
++            }
++
+             positionalInputQueue.Clear();
+ 
+             if (this is UserInputManager)
+@@ -645,6 +861,9 @@ private SlimReadOnlyListWrapper<Drawable> buildPositionalInputQueue(Vector2 scre
+             }
+ 
+             positionalInputQueue.Reverse();
++            positionalInputQueueCachePos = screenSpacePos;
++            positionalInputQueueCacheVersion = UpdateThreadInputQueueVersion;
++            positionalInputQueueCacheValid = true;
+             return positionalInputQueue.AsSlimReadOnly();
+         }
+ 
+@@ -656,22 +875,72 @@ private SlimReadOnlyListWrapper<Drawable> buildPositionalInputQueue(Vector2 scre
+ 
+         private void updateHoverEvents(InputState state)
+         {
++            SlimReadOnlyListWrapper<Drawable> queue = default;
++            int queueCount = 0;
++
++            // New drawables shouldn't be hovered if the cursor isn't in the window
++            if (HandleHoverEvents)
++            {
++                queue = PositionalInputQueue;
++                queueCount = queue.Count;
++            }
++
++            int prevCount = hoveredDrawables.Count;
++
++            // Fast path: if the hovered drawables list is completely unchanged, avoid clearing, copying, or mutating any lists.
++            if (prevCount == 0)
++            {
++                if (queueCount == 0)
++                {
++                    hoverHandledDrawable = null;
++                    hoverEventsUpdated = true;
++                    return;
++                }
++            }
++            else if (queueCount >= prevCount)
++            {
++                bool unchanged = true;
++
++                for (int i = 0; i < prevCount; i++)
++                {
++                    Drawable d = queue[i];
++
++                    if (!ReferenceEquals(hoveredDrawables[i], d) || !d.IsHovered)
++                    {
++                        unchanged = false;
++                        break;
++                    }
++                }
++
++                if (unchanged)
++                {
++                    if (ReferenceEquals(hoveredDrawables[prevCount - 1], hoverHandledDrawable)
++                        || (hoverHandledDrawable == null && queueCount == prevCount))
++                    {
++                        hoverEventsUpdated = true;
++                        return;
++                    }
++                }
++            }
++
+             Drawable lastHoverHandledDrawable = hoverHandledDrawable;
+             hoverHandledDrawable = null;
+ 
+-            lastHoveredDrawables.Clear();
+-            lastHoveredDrawables.AddRange(hoveredDrawables);
+-
++            (lastHoveredDrawables, hoveredDrawables) = (hoveredDrawables, lastHoveredDrawables);
+             hoveredDrawables.Clear();
+ 
+-            // New drawables shouldn't be hovered if the cursor isn't in the window
+-            if (HandleHoverEvents)
++            int matchedIndex = 0;
++
++            try
+             {
+                 // First, we need to construct hoveredDrawables for the current frame
+-                foreach (Drawable d in PositionalInputQueue)
++                for (int i = 0; i < queueCount; i++)
+                 {
++                    Drawable d = queue[i];
+                     hoveredDrawables.Add(d);
+-                    lastHoveredDrawables.Remove(d);
++
++                    if (matchedIndex < lastHoveredDrawables.Count && ReferenceEquals(lastHoveredDrawables[matchedIndex], d))
++                        matchedIndex++;
+ 
+                     // Don't need to re-hover those that are already hovered
+                     if (d.IsHovered)
+@@ -694,13 +963,40 @@ private void updateHoverEvents(InputState state)
+                         break;
+                     }
+                 }
+-            }
+ 
+-            // Unhover all previously hovered drawables which are no longer hovered.
+-            foreach (Drawable d in lastHoveredDrawables)
++                // Unhover all previously hovered drawables which are no longer hovered.
++                if (matchedIndex < lastHoveredDrawables.Count)
++                {
++                    bool checkHoveredSet = hoveredDrawables.Count > 0;
++
++                    try
++                    {
++                        if (checkHoveredSet)
++                        {
++                            for (int i = 0; i < hoveredDrawables.Count; i++)
++                                hoveredDrawablesSet.Add(hoveredDrawables[i]);
++                        }
++
++                        for (int i = matchedIndex; i < lastHoveredDrawables.Count; i++)
++                        {
++                            Drawable d = lastHoveredDrawables[i];
++                            if (checkHoveredSet && hoveredDrawablesSet.Contains(d))
++                                continue;
++
++                            d.IsHovered = false;
++                            d.TriggerEvent(new HoverLostEvent(state));
++                        }
++                    }
++                    finally
++                    {
++                        if (checkHoveredSet)
++                            hoveredDrawablesSet.Clear();
++                    }
++                }
++            }
++            finally
+             {
+-                d.IsHovered = false;
+-                d.TriggerEvent(new HoverLostEvent(state));
++                lastHoveredDrawables.Clear();
+             }
+ 
+             hoverEventsUpdated = true;
+@@ -897,6 +1193,9 @@ protected virtual void HandleMidiKeyStateChange(ButtonStateChangeEvent<MidiKey>
+ 
+         public virtual void HandleInputStateChange(InputStateChangeEvent inputStateChange)
+         {
++            if (inputStateChange is not MousePositionChangeEvent)
++                positionalInputQueueCacheValid = false;
++
+             switch (inputStateChange)
+             {
+                 case MousePositionChangeEvent mousePositionChange:
+@@ -986,7 +1285,13 @@ protected virtual void HandleMouseButtonStateChange(ButtonStateChangeEvent<Mouse
+                 manager.HandleButtonStateChange(e.State, e.Kind);
+         }
+ 
+-        private bool handleMouseMove(InputState state, Vector2 lastPosition) => PropagateBlockableEvent(PositionalInputQueue, lastMouseMove = new MouseMoveEvent(state, lastPosition));
++        private bool handleMouseMove(InputState state, Vector2 lastPosition)
++        {
++            bool handled = PropagateBlockableEvent(PositionalInputQueue, lastMouseMove = new MouseMoveEvent(state, lastPosition));
++            if (handled)
++                positionalInputQueueCacheValid = false;
++            return handled;
++        }
+ 
+         private bool handleScroll(InputState state, Vector2 lastScroll, bool isPrecise) =>
+             PropagateBlockableEvent(PositionalInputQueue, new ScrollEvent(state, state.Mouse.Scroll - lastScroll, isPrecise));
+@@ -1084,17 +1389,9 @@ protected internal virtual void ChangeFocusFromClick(Drawable clickedDrawable)
+ 
+         private void focusTopMostRequestingDrawable()
+         {
+-            // todo: don't rebuild input queue every frame
+-            foreach (var d in NonPositionalInputQueue)
+-            {
+-                if (d.RequestsFocus)
+-                {
+-                    changeFocus(d);
+-                    return;
+-                }
+-            }
+-
+-            changeFocus(null);
++            bool onlyGlobal = false;
++            Drawable found = FindTopMostRequestingFocusChildren(ref onlyGlobal);
++            changeFocus(found);
+         }
+ 
+         private class MouseLeftButtonEventManager : MouseButtonEventManager
+diff --git a/osu.Framework/Input/PassThroughInputManager.cs b/osu.Framework/Input/PassThroughInputManager.cs
+index ea31dd815..efde27ddb 100644
+--- a/osu.Framework/Input/PassThroughInputManager.cs
++++ b/osu.Framework/Input/PassThroughInputManager.cs
+@@ -49,6 +49,15 @@ public virtual bool UseParentInput
+ 
+         private InputManager? parentInputManager;
+ 
++        /// <summary>
++        /// Whether this input manager has deferred parent inputs awaiting application.
++        /// </summary>
++        protected virtual bool HasPendingParentInputs => false;
++
++        public override long LastInputCollectionTimestamp => UseParentInput && parentInputManager != null
++            ? parentInputManager.LastInputCollectionTimestamp
++            : base.LastInputCollectionTimestamp;
++
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+@@ -70,6 +79,17 @@ internal override bool BuildNonPositionalInputQueue(List<Drawable> queue, bool a
+             return false;
+         }
+ 
++        internal override Drawable? FindTopMostRequestingFocus(ref bool onlyGlobal)
++        {
++            if (!PropagateNonPositionalInputSubTree)
++                return null;
++
++            if ((!onlyGlobal || this is IHandleGlobalKeyboardInput) && RequestsFocus)
++                return this;
++
++            return null;
++        }
++
+         internal override bool BuildPositionalInputQueue(Vector2 screenSpacePos, List<Drawable> queue)
+         {
+             if (!PropagatePositionalInputSubTree) return false;
+@@ -89,6 +109,24 @@ protected override List<IInput> GetPendingInputs()
+             return pendingInputs;
+         }
+ 
++        protected virtual void ApplyParentInput(IInput input, UIEvent sourceEvent)
++            => ApplyInput(input, sourceEvent.Timestamp);
++
++        protected void ApplyInput(IInput input, long timestamp)
++        {
++            long previousTimestamp = CurrentState.Timestamp;
++            CurrentState.Timestamp = timestamp;
++
++            try
++            {
++                input.Apply(CurrentState, this);
++            }
++            finally
++            {
++                CurrentState.Timestamp = previousTimestamp;
++            }
++        }
++
+         protected override bool Handle(UIEvent e)
+         {
+             if (!UseParentInput) return false;
+@@ -105,22 +143,22 @@ protected override bool Handle(UIEvent e)
+                 {
+                     case MouseDownEvent penDown:
+                         Debug.Assert(penDown.Button == MouseButton.Left);
+-                        new MouseButtonInputFromPen(true) { DeviceType = penInput.DeviceType }.Apply(CurrentState, this);
++                        ApplyParentInput(new MouseButtonInputFromPen(true) { DeviceType = penInput.DeviceType }, penDown);
+                         return false;
+ 
+                     case MouseUpEvent penUp:
+                         Debug.Assert(penUp.Button == MouseButton.Left);
+-                        new MouseButtonInputFromPen(false) { DeviceType = penInput.DeviceType }.Apply(CurrentState, this);
++                        ApplyParentInput(new MouseButtonInputFromPen(false) { DeviceType = penInput.DeviceType }, penUp);
+                         return false;
+ 
+                     case MouseMoveEvent penMove:
+-                        if (penMove.ScreenSpaceMousePosition != CurrentState.Mouse.Position)
++                        if (HasPendingParentInputs || !CurrentState.Mouse.IsPositionValid || penMove.ScreenSpaceMousePosition != CurrentState.Mouse.Position)
+                         {
+-                            new MousePositionAbsoluteInputFromPen
++                            ApplyParentInput(new MousePositionAbsoluteInputFromPen
+                             {
+                                 Position = penMove.ScreenSpaceMousePosition,
+                                 DeviceType = penInput.DeviceType
+-                            }.Apply(CurrentState, this);
++                            }, penMove);
+                         }
+ 
+                         return false;
+@@ -130,71 +168,76 @@ protected override bool Handle(UIEvent e)
+             switch (e)
+             {
+                 case MouseDownEvent mouseDown:
+-                    new MouseButtonInput(mouseDown.Button, true).Apply(CurrentState, this);
++                    ApplyParentInput(new MouseButtonInput(mouseDown.Button, true), mouseDown);
+                     break;
+ 
+                 case MouseUpEvent mouseUp:
+-                    new MouseButtonInput(mouseUp.Button, false).Apply(CurrentState, this);
++                    ApplyParentInput(new MouseButtonInput(mouseUp.Button, false), mouseUp);
+                     break;
+ 
+                 case MouseMoveEvent mouseMove:
+-                    if (mouseMove.ScreenSpaceMousePosition != CurrentState.Mouse.Position)
+-                        new MousePositionAbsoluteInput { Position = mouseMove.ScreenSpaceMousePosition }.Apply(CurrentState, this);
++                    if (HasPendingParentInputs || !CurrentState.Mouse.IsPositionValid || mouseMove.ScreenSpaceMousePosition != CurrentState.Mouse.Position)
++                        ApplyParentInput(new MousePositionAbsoluteInput { Position = mouseMove.ScreenSpaceMousePosition }, mouseMove);
+                     break;
+ 
+                 case ScrollEvent scroll:
+-                    new MouseScrollRelativeInput { Delta = scroll.ScrollDelta, IsPrecise = scroll.IsPrecise }.Apply(CurrentState, this);
++                    ApplyParentInput(new MouseScrollRelativeInput { Delta = scroll.ScrollDelta, IsPrecise = scroll.IsPrecise }, scroll);
+                     break;
+ 
+                 case KeyDownEvent keyDown:
+                     if (keyDown.Repeat)
+                         return false;
+ 
+-                    new KeyboardKeyInput(keyDown.Key, true).Apply(CurrentState, this);
++                    ApplyParentInput(new KeyboardKeyInput(keyDown.Key, true), keyDown);
+                     break;
+ 
+                 case KeyUpEvent keyUp:
+-                    new KeyboardKeyInput(keyUp.Key, false).Apply(CurrentState, this);
++                    ApplyParentInput(new KeyboardKeyInput(keyUp.Key, false), keyUp);
+                     break;
+ 
+                 case TouchEvent touch:
+-                    new TouchInput(touch.ScreenSpaceTouch, touch.IsActive(touch.ScreenSpaceTouch)).Apply(CurrentState, this);
++                    // A release at a new position also raises a move with an already inactive touch.
++                    // The following TouchUpEvent carries both changes and must determine the release time.
++                    bool active = touch.IsActive(touch.ScreenSpaceTouch);
++                    if (active || touch is not TouchMoveEvent)
++                        ApplyParentInput(new TouchInput(touch.ScreenSpaceTouch, active), touch);
++
+                     break;
+ 
+                 case JoystickPressEvent joystickPress:
+-                    new JoystickButtonInput(joystickPress.Button, true).Apply(CurrentState, this);
++                    ApplyParentInput(new JoystickButtonInput(joystickPress.Button, true), joystickPress);
+                     break;
+ 
+                 case JoystickReleaseEvent joystickRelease:
+-                    new JoystickButtonInput(joystickRelease.Button, false).Apply(CurrentState, this);
++                    ApplyParentInput(new JoystickButtonInput(joystickRelease.Button, false), joystickRelease);
+                     break;
+ 
+                 case JoystickAxisMoveEvent joystickAxisMove:
+-                    new JoystickAxisInput(joystickAxisMove.Axis).Apply(CurrentState, this);
++                    ApplyParentInput(new JoystickAxisInput(joystickAxisMove.Axis), joystickAxisMove);
+                     break;
+ 
+                 case MidiDownEvent midiDown:
+-                    new MidiKeyInput(midiDown.Key, midiDown.Velocity, true).Apply(CurrentState, this);
++                    ApplyParentInput(new MidiKeyInput(midiDown.Key, midiDown.Velocity, true), midiDown);
+                     break;
+ 
+                 case MidiUpEvent midiUp:
+-                    new MidiKeyInput(midiUp.Key, midiUp.Velocity, false).Apply(CurrentState, this);
++                    ApplyParentInput(new MidiKeyInput(midiUp.Key, midiUp.Velocity, false), midiUp);
+                     break;
+ 
+                 case TabletPenButtonPressEvent tabletPenButtonPress:
+-                    new TabletPenButtonInput(tabletPenButtonPress.Button, true).Apply(CurrentState, this);
++                    ApplyParentInput(new TabletPenButtonInput(tabletPenButtonPress.Button, true), tabletPenButtonPress);
+                     break;
+ 
+                 case TabletPenButtonReleaseEvent tabletPenButtonRelease:
+-                    new TabletPenButtonInput(tabletPenButtonRelease.Button, false).Apply(CurrentState, this);
++                    ApplyParentInput(new TabletPenButtonInput(tabletPenButtonRelease.Button, false), tabletPenButtonRelease);
+                     break;
+ 
+                 case TabletAuxiliaryButtonPressEvent tabletAuxiliaryButtonPress:
+-                    new TabletAuxiliaryButtonInput(tabletAuxiliaryButtonPress.Button, true).Apply(CurrentState, this);
++                    ApplyParentInput(new TabletAuxiliaryButtonInput(tabletAuxiliaryButtonPress.Button, true), tabletAuxiliaryButtonPress);
+                     break;
+ 
+                 case TabletAuxiliaryButtonReleaseEvent tabletAuxiliaryButtonRelease:
+-                    new TabletAuxiliaryButtonInput(tabletAuxiliaryButtonRelease.Button, false).Apply(CurrentState, this);
++                    ApplyParentInput(new TabletAuxiliaryButtonInput(tabletAuxiliaryButtonRelease.Button, false), tabletAuxiliaryButtonRelease);
+                     break;
+             }
+ 
+@@ -208,7 +251,7 @@ protected override void Update()
+             // There are scenarios wherein we cannot receive the release events of pressed inputs. For simplicity, sync every frame.
+             // This intentionally omits mouse position syncing because they don't apply to the above logic of "being unable to receive" such events
+             // (and also because there are game-side usages that stop working correctly if that is done, e.g. osu! touch input handling)
+-            if (UseParentInput)
++            if (UseParentInput && !HasPendingParentInputs)
+             {
+                 syncReleasedInputs();
+                 syncJoystickAxes();
+diff --git a/osu.Framework/Input/States/ButtonStates.cs b/osu.Framework/Input/States/ButtonStates.cs
+index 74f31d34f..a99efb05a 100644
+--- a/osu.Framework/Input/States/ButtonStates.cs
++++ b/osu.Framework/Input/States/ButtonStates.cs
+@@ -9,6 +9,15 @@
+ 
+ namespace osu.Framework.Input.States
+ {
++    public static class ButtonStates
++    {
++        /// <summary>
++        /// When enabled, <see cref="ButtonStates{TButton}.EnumerateDifference"/> avoids allocating temporary lists and arrays
++        /// when button states are unchanged or only one side differs.
++        /// </summary>
++        public static volatile bool UseZeroAllocDifference;
++    }
++
+     /// <summary>
+     /// Denotes multiple button states.
+     /// </summary>
+@@ -66,6 +75,13 @@ public ButtonStateDifference EnumerateDifference(ButtonStates<TButton> lastButto
+             if (!HasAnyButtonPressed)
+                 return new ButtonStateDifference(lastButtons.pressedButtons.ToArray(), Array.Empty<TButton>());
+ 
++            if (ButtonStates.UseZeroAllocDifference)
++            {
++                return new ButtonStateDifference(
++                    collectDifference(lastButtons.pressedButtons, pressedButtons),
++                    collectDifference(pressedButtons, lastButtons.pressedButtons));
++            }
++
+             List<TButton> released = new List<TButton>();
+             List<TButton> pressed = new List<TButton>();
+ 
+@@ -84,6 +100,35 @@ public ButtonStateDifference EnumerateDifference(ButtonStates<TButton> lastButto
+             return new ButtonStateDifference(released.ToArray(), pressed.ToArray());
+         }
+ 
++        private static TButton[] collectDifference(HashSet<TButton> source, HashSet<TButton> other)
++        {
++            TButton first = default;
++            int count = 0;
++            List<TButton>? list = null;
++
++            foreach (var b in source)
++            {
++                if (other.Contains(b))
++                    continue;
++
++                if (count == 0)
++                    first = b;
++                else
++                {
++                    list ??= new List<TButton>(4) { first };
++                    list.Add(b);
++                }
++
++                count++;
++            }
++
++            return count == 0
++                ? Array.Empty<TButton>()
++                : count == 1
++                    ? new[] { first }
++                    : list!.ToArray();
++        }
++
+         /// <summary>
+         /// Copies the state of another <see cref="ButtonStates{TButton}"/> to ourselves.
+         /// </summary>
+diff --git a/osu.Framework/Input/States/InputState.cs b/osu.Framework/Input/States/InputState.cs
+index 0ddc32722..5606dc6ef 100644
+--- a/osu.Framework/Input/States/InputState.cs
++++ b/osu.Framework/Input/States/InputState.cs
+@@ -40,6 +40,12 @@ public class InputState
+         /// </summary>
+         public readonly TabletState Tablet;
+ 
++        /// <summary>
++        /// The monotonic <see cref="System.Diagnostics.Stopwatch"/> timestamp of the input currently being applied,
++        /// or 0 if no capture timestamp is active.
++        /// </summary>
++        public long Timestamp;
++
+         /// <summary>
+         /// Creates a new <see cref="InputState"/> using the individual input states from another <see cref="InputState"/>.
+         /// </summary>
+@@ -47,6 +53,7 @@ public class InputState
+         public InputState(InputState other)
+             : this(other.Mouse, other.Keyboard, other.Touch, other.Joystick, other.Midi, other.Tablet)
+         {
++            Timestamp = other.Timestamp;
+         }
+ 
+         /// <summary>
+diff --git a/osu.Framework/Platform/ISDLWindow.cs b/osu.Framework/Platform/ISDLWindow.cs
+index fb9339a00..a925a0aeb 100644
+--- a/osu.Framework/Platform/ISDLWindow.cs
++++ b/osu.Framework/Platform/ISDLWindow.cs
+@@ -34,6 +34,12 @@ internal interface ISDLWindow : IWindow
+         bool CapsLockPressed { get; }
+         bool KeyboardAttached { get; }
+ 
++        /// <summary>
++        /// The monotonic <see cref="System.Diagnostics.Stopwatch"/> timestamp for the SDL input event currently being dispatched on this thread,
++        /// or 0 if no SDL event timestamp is active.
++        /// </summary>
++        long CurrentEventTimestamp { get; }
++
+         void UpdateMousePosition(Vector2 position);
+ 
+         void StartTextInput(TextInputProperties properties);
+diff --git a/osu.Framework/Platform/SDL2/SDL2Window.Input.cs b/osu.Framework/Platform/SDL2/SDL2Window.Input.cs
+index 6c164e28e..afb0aca8c 100644
+--- a/osu.Framework/Platform/SDL2/SDL2Window.Input.cs
++++ b/osu.Framework/Platform/SDL2/SDL2Window.Input.cs
+@@ -194,6 +194,8 @@ public void SetTextInputRect(RectangleF rect) => ScheduleCommand(() =>
+ 
+         #region SDL Event Handling
+ 
++        public long CurrentEventTimestamp => 0;
++
+         private void handleDropEvent(SDL_DropEvent evtDrop)
+         {
+             switch (evtDrop.type)
+diff --git a/osu.Framework/Platform/SDL3/SDL3DesktopWindow.cs b/osu.Framework/Platform/SDL3/SDL3DesktopWindow.cs
+index e83e2a30f..76a9143c4 100644
+--- a/osu.Framework/Platform/SDL3/SDL3DesktopWindow.cs
++++ b/osu.Framework/Platform/SDL3/SDL3DesktopWindow.cs
+@@ -1,6 +1,7 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using SDL;
+ using static SDL.SDL3;
+ 
+ namespace osu.Framework.Platform.SDL3
+@@ -14,12 +15,18 @@ public SDL3DesktopWindow(GraphicsSurfaceType surfaceType, string appName)
+ 
+         protected override unsafe void UpdateWindowStateAndSize(WindowState state, Display display, DisplayMode displayMode)
+         {
+-            // this reset is required even on changing from one fullscreen resolution to another.
+-            // if it is not included, the GL context will not get the correct size.
+-            // this is mentioned by multiple sources as an SDL issue, which seems to resolve by similar means (see https://discourse.libsdl.org/t/sdl-setwindowsize-does-not-work-in-fullscreen/20711/4).
+-            SDL_SetWindowBordered(SDLWindowHandle, true).LogErrorIfFailed();
+-            SDL_SetWindowFullscreen(SDLWindowHandle, false).LogErrorIfFailed();
+-            SDL_RestoreWindow(SDLWindowHandle).LogErrorIfFailed();
++            // Only clear fullscreen/borderless flags when transitioning back to windowed/maximised states.
++            // SDL3 handles direct fullscreen display-mode changes and borderless <-> exclusive transitions natively.
++            if (state is WindowState.Normal or WindowState.Maximised)
++            {
++                var flags = SDL_GetWindowFlags(SDLWindowHandle);
++
++                if ((flags & SDL_WindowFlags.SDL_WINDOW_FULLSCREEN) != 0)
++                    SDL_SetWindowFullscreen(SDLWindowHandle, false).LogErrorIfFailed();
++
++                if ((flags & SDL_WindowFlags.SDL_WINDOW_BORDERLESS) != 0)
++                    SDL_SetWindowBordered(SDLWindowHandle, true).LogErrorIfFailed();
++            }
+ 
+             base.UpdateWindowStateAndSize(state, display, displayMode);
+         }
+diff --git a/osu.Framework/Platform/SDL3/SDL3Window.Input.cs b/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
+index caf8cd3b9..96c0c7d8f 100644
+--- a/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
++++ b/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
+@@ -33,6 +33,8 @@ private void setupInput(FrameworkConfigManager config)
+         }
+ 
+         private bool relativeMouseMode;
++        private volatile bool relativeMouseModeActive;
++        private volatile bool textInputActive;
+ 
+         /// <summary>
+         /// Set the state of SDL3's RelativeMouseMode (https://wiki.libsdl.org/SDL_SetRelativeMouseMode).
+@@ -51,7 +53,11 @@ public bool RelativeMouseMode
+                     throw new InvalidOperationException($"Cannot set {nameof(RelativeMouseMode)} to true when the cursor is not hidden via {nameof(CursorState)}.");
+ 
+                 relativeMouseMode = value;
+-                ScheduleCommand(() => SDL_SetWindowRelativeMouseMode(SDLWindowHandle, value).LogErrorIfFailed());
++                ScheduleCommand(() =>
++                {
++                    if (SDL_SetWindowRelativeMouseMode(SDLWindowHandle, value).LogErrorIfFailed())
++                        relativeMouseModeActive = value;
++                });
+                 updateCursorConfinement();
+             }
+         }
+@@ -154,11 +160,23 @@ private void enqueueJoystickButtonInput(JoystickButton button, bool isPressed)
+         private PointF previousPolledPoint = PointF.Empty;
+ 
+         private volatile uint pressedButtons;
++        private long lastGlobalMousePollTicks;
++        private static readonly long idle_mouse_poll_interval_ticks = Math.Max(1, Stopwatch.Frequency / 60);
+ 
+         private void pollMouse()
+         {
++            uint buttons = pressedButtons;
++            if (buttons == 0)
++            {
++                long now = Stopwatch.GetTimestamp();
++                if (now - lastGlobalMousePollTicks < idle_mouse_poll_interval_ticks)
++                    return;
++
++                lastGlobalMousePollTicks = now;
++            }
++
+             float x, y;
+-            var pressed = (SDL_MouseButtonFlags)pressedButtons;
++            var pressed = (SDL_MouseButtonFlags)buttons;
+             SDL_MouseButtonFlags globalButtons = SDL_GetGlobalMouseState(&x, &y);
+ 
+             if (previousPolledPoint.X != x || previousPolledPoint.Y != y)
+@@ -207,10 +225,15 @@ public virtual void StartTextInput(TextInputProperties properties) => ScheduleCo
+             else
+                 SDL_ClearProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN).LogErrorIfFailed();
+ 
+-            SDL_StartTextInputWithProperties(SDLWindowHandle, props).LogErrorIfFailed();
++            if (SDL_StartTextInputWithProperties(SDLWindowHandle, props).LogErrorIfFailed())
++                textInputActive = true;
+         });
+ 
+-        public void StopTextInput() => ScheduleCommand(() => SDL_StopTextInput(SDLWindowHandle).LogErrorIfFailed());
++        public void StopTextInput() => ScheduleCommand(() =>
++        {
++            if (SDL_StopTextInput(SDLWindowHandle).LogErrorIfFailed())
++                textInputActive = false;
++        });
+ 
+         /// <summary>
+         /// Resets internal state of the platform-native IME.
+@@ -219,11 +242,13 @@ public virtual void StartTextInput(TextInputProperties properties) => ScheduleCo
+         public virtual void ResetIme() => ScheduleCommand(() =>
+         {
+             SDL_StopTextInput(SDLWindowHandle).LogErrorIfFailed();
++            textInputActive = false;
+ 
+-            if (currentTextInputProperties is SDL_PropertiesID props)
+-                SDL_StartTextInputWithProperties(SDLWindowHandle, props).LogErrorIfFailed();
+-            else
+-                SDL_StartTextInput(SDLWindowHandle).LogErrorIfFailed();
++            bool started = currentTextInputProperties is SDL_PropertiesID props
++                ? SDL_StartTextInputWithProperties(SDLWindowHandle, props).LogErrorIfFailed()
++                : SDL_StartTextInput(SDLWindowHandle).LogErrorIfFailed();
++            if (started)
++                textInputActive = true;
+         });
+ 
+         public void SetTextInputRect(RectangleF rect) => ScheduleCommand(() =>
+@@ -235,6 +260,58 @@ public void SetTextInputRect(RectangleF rect) => ScheduleCommand(() =>
+ 
+         #region SDL Event Handling
+ 
++        [ThreadStatic]
++        private static long currentEventTimestamp;
++
++        [ThreadStatic]
++        private static long fallbackEventTimestamp;
++
++        public long CurrentEventTimestamp => currentEventTimestamp;
++
++        private bool shouldUseSdlMouseTimestamp() =>
++            RuntimeInfo.OS != RuntimeInfo.Platform.Windows
++            || relativeMouseModeActive;
++
++        private EventTimestampScope pushEventTimestamp(ulong eventTimestampNs, bool allowSdlTimestamp = true)
++            => new EventTimestampScope(convertSDLTimestamp(eventTimestampNs, allowSdlTimestamp));
++
++        private static long convertSDLTimestamp(ulong eventTimestampNs, bool allowSdlTimestamp)
++        {
++            long fallback = fallbackEventTimestamp;
++            long nowTicks = Stopwatch.GetTimestamp();
++
++            if (!allowSdlTimestamp || eventTimestampNs == 0)
++                return fallback > 0 ? fallback : nowTicks;
++
++            ulong nowNs = SDL_GetTicksNS();
++
++            if (eventTimestampNs > nowNs)
++                return fallback > 0 ? fallback : nowTicks;
++
++            ulong ageNs = nowNs - eventTimestampNs;
++
++            // Guard against stale or uncalibrated platform timestamps (> 5 seconds old).
++            if (ageNs > 5_000_000_000UL)
++                return fallback > 0 ? fallback : nowTicks;
++
++            long ageTicks = (long)Math.Round(ageNs * ((double)Stopwatch.Frequency / 1_000_000_000.0));
++            long timestamp = nowTicks - ageTicks;
++            return timestamp > 0 ? timestamp : (fallback > 0 ? fallback : nowTicks);
++        }
++
++        private readonly ref struct EventTimestampScope
++        {
++            private readonly long previousTimestamp;
++
++            public EventTimestampScope(long timestamp)
++            {
++                previousTimestamp = currentEventTimestamp;
++                currentEventTimestamp = timestamp;
++            }
++
++            public void Dispose() => currentEventTimestamp = previousTimestamp;
++        }
++
+         private void handleDropEvent(SDL_DropEvent evtDrop)
+         {
+             switch (evtDrop.type)
+@@ -277,6 +354,8 @@ private void handleDropEvent(SDL_DropEvent evtDrop)
+ 
+         private void handleTouchFingerEvent(SDL_TouchFingerEvent evtTfinger)
+         {
++            using var _ = pushEventTimestamp(evtTfinger.timestamp);
++
+             var existingSource = getTouchSource(evtTfinger.fingerID);
+ 
+             if (evtTfinger.type == SDL_EventType.SDL_EVENT_FINGER_DOWN)
+@@ -335,6 +414,8 @@ private void handleControllerDeviceEvent(SDL_GamepadDeviceEvent evtCdevice)
+ 
+         private void handleControllerButtonEvent(SDL_GamepadButtonEvent evtCbutton)
+         {
++            using var _ = pushEventTimestamp(evtCbutton.timestamp);
++
+             var button = evtCbutton.Button.ToJoystickButton();
+ 
+             switch (evtCbutton.type)
+@@ -349,8 +430,12 @@ private void handleControllerButtonEvent(SDL_GamepadButtonEvent evtCbutton)
+             }
+         }
+ 
+-        private void handleControllerAxisEvent(SDL_GamepadAxisEvent evtCaxis) =>
++        private void handleControllerAxisEvent(SDL_GamepadAxisEvent evtCaxis)
++        {
++            using var _ = pushEventTimestamp(evtCaxis.timestamp);
++
+             enqueueJoystickAxisInput(evtCaxis.Axis.ToJoystickAxisSource(), evtCaxis.value);
++        }
+ 
+         private void addJoystick(SDL_JoystickID instanceID)
+         {
+@@ -415,6 +500,8 @@ private void handleJoyButtonEvent(SDL_JoyButtonEvent evtJbutton)
+             if (controllers.TryGetValue(evtJbutton.which, out var state) && state.IsJoystickButtonBound(evtJbutton.button))
+                 return;
+ 
++            using var _ = pushEventTimestamp(evtJbutton.timestamp);
++
+             var button = JoystickButton.FirstButton + evtJbutton.button;
+ 
+             switch (evtJbutton.type)
+@@ -445,6 +532,8 @@ private void handleJoyAxisEvent(SDL_JoyAxisEvent evtJaxis)
+             if (controllers.TryGetValue(evtJaxis.which, out var state) && state.IsJoystickAxisBound(evtJaxis.axis))
+                 return;
+ 
++            using var _ = pushEventTimestamp(evtJaxis.timestamp);
++
+             enqueueJoystickAxisInput(JoystickAxisSource.Axis1 + evtJaxis.axis, evtJaxis.axis);
+         }
+ 
+@@ -453,6 +542,8 @@ private void handleJoyAxisEvent(SDL_JoyAxisEvent evtJaxis)
+ 
+         private void handleMouseWheelEvent(SDL_MouseWheelEvent evtWheel)
+         {
++            using var _ = pushEventTimestamp(evtWheel.timestamp, shouldUseSdlMouseTimestamp());
++
+             bool isPrecise(float f) => f % 1 != 0;
+ 
+             bool precise;
+@@ -473,6 +564,8 @@ private void handleMouseWheelEvent(SDL_MouseWheelEvent evtWheel)
+ 
+         private void handleMouseButtonEvent(SDL_MouseButtonEvent evtButton)
+         {
++            using var _ = pushEventTimestamp(evtButton.timestamp, shouldUseSdlMouseTimestamp());
++
+             MouseButton button = mouseButtonFromEvent(evtButton.Button);
+             SDL_MouseButtonFlags mask = SDL_BUTTON(evtButton.Button);
+             Debug.Assert(Enum.IsDefined(mask));
+@@ -493,7 +586,9 @@ private void handleMouseButtonEvent(SDL_MouseButtonEvent evtButton)
+ 
+         private void handleMouseMotionEvent(SDL_MouseMotionEvent evtMotion)
+         {
+-            if (!SDL_GetWindowRelativeMouseMode(SDLWindowHandle))
++            using var _ = pushEventTimestamp(evtMotion.timestamp, shouldUseSdlMouseTimestamp());
++
++            if (!relativeMouseModeActive)
+                 MouseMove?.Invoke(new Vector2(evtMotion.x * Scale, evtMotion.y * Scale));
+             else
+                 MouseMoveRelative?.Invoke(new Vector2(evtMotion.xrel * Scale, evtMotion.yrel * Scale));
+@@ -515,6 +610,8 @@ private void handleTextEditingEvent(SDL_TextEditingEvent evtEdit)
+ 
+         private void handleKeyboardEvent(SDL_KeyboardEvent evtKey)
+         {
++            using var _ = pushEventTimestamp(evtKey.timestamp);
++
+             Key key = evtKey.ToKey();
+ 
+             if (key == Key.Unknown)
+@@ -556,6 +653,8 @@ private void handlePenProximityEvent(SDL_PenProximityEvent evtPenProximity)
+ 
+         private void handlePenMotionEvent(SDL_PenMotionEvent evtPenMotion)
+         {
++            using var _ = pushEventTimestamp(evtPenMotion.timestamp);
++
+             var deviceType = evtPenMotion.device_type.ToTabletPenDeviceType();
+             var penPosition = new Vector2(evtPenMotion.x, evtPenMotion.y) * Scale;
+             bool pressed = evtPenMotion.pen_state.HasFlagFast(SDL_PenInputFlags.SDL_PEN_INPUT_DOWN);
+@@ -564,6 +663,8 @@ private void handlePenMotionEvent(SDL_PenMotionEvent evtPenMotion)
+ 
+         private void handlePenTouchEvent(SDL_PenTouchEvent evtPenTouch)
+         {
++            using var _ = pushEventTimestamp(evtPenTouch.timestamp);
++
+             var deviceType = evtPenTouch.device_type.ToTabletPenDeviceType();
+             var penPosition = new Vector2(evtPenTouch.x, evtPenTouch.y) * Scale;
+             bool down = evtPenTouch.down;
+@@ -577,6 +678,8 @@ private void handlePenTouchEvent(SDL_PenTouchEvent evtPenTouch)
+ 
+         private void handlePenButtonEvent(SDL_PenButtonEvent evtPenButton)
+         {
++            using var _ = pushEventTimestamp(evtPenButton.timestamp);
++
+             var button = (TabletPenButton)(evtPenButton.button - first_pen_button);
+ 
+             if (button >= TabletPenButton.Primary && button <= TabletPenButton.Button8)
+diff --git a/osu.Framework/Platform/SDL3/SDL3Window.cs b/osu.Framework/Platform/SDL3/SDL3Window.cs
+index f6dacf11e..f91c8d2c4 100644
+--- a/osu.Framework/Platform/SDL3/SDL3Window.cs
++++ b/osu.Framework/Platform/SDL3/SDL3Window.cs
+@@ -2,10 +2,13 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
++using System.Collections.Generic;
++using System.Diagnostics;
+ using System.IO;
+ using System.Runtime.CompilerServices;
+ using System.Runtime.InteropServices;
+ using System.Runtime.Versioning;
++using System.Threading;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Configuration;
+@@ -162,17 +165,37 @@ public IntPtr DisplayHandle
+         private bool sdlSubsystemsAcquired;
+         private bool eventFilterInstalled;
+         private bool eventWatchInstalled;
++        private volatile int mainThreadId;
++
++        private const int off_thread_event_ring_capacity = 2048;
++        private const int off_thread_event_ring_mask = off_thread_event_ring_capacity - 1;
++
++        private struct BufferedRawEvent
++        {
++            public SDL_Event Event;
++            public long CaptureTimestamp;
++        }
++
++        private BufferedRawEvent* offThreadEventRing;
++        private int offThreadRingHead;
++        private int offThreadRingTail;
++        private int offThreadRingWriteLock;
++        private Queue<BufferedRawEvent>? offThreadOverflowQueue;
++        private int offThreadOverflowCount;
+ 
+         private const SDL_InitFlags window_sdl_flags = SDL_InitFlags.SDL_INIT_VIDEO | SDL_InitFlags.SDL_INIT_GAMEPAD;
+ 
+         protected SDL3Window(GraphicsSurfaceType surfaceType, string appName)
+         {
+             ObjectHandle = new ObjectHandle<SDL3Window>(this, GCHandleType.Normal);
++            offThreadEventRing = (BufferedRawEvent*)NativeMemory.AllocZeroed(off_thread_event_ring_capacity, (nuint)sizeof(BufferedRawEvent));
+ 
+             SDL_SetHint(SDL_HINT_APP_NAME, appName).LogErrorIfFailed();
+ 
+             if (!SDL3Lifecycle.Acquire(window_sdl_flags))
+             {
++                NativeMemory.Free(offThreadEventRing);
++                offThreadEventRing = null;
+                 ObjectHandle.Dispose();
+                 throw new InvalidOperationException($"Failed to initialise SDL: {SDL_GetError()}");
+             }
+@@ -246,10 +269,13 @@ public virtual void Create()
+             if (SDLWindowHandle == null)
+                 throw new InvalidOperationException($"Failed to create SDL window. SDL Error: {SDL_GetError()}");
+ 
++            mainThreadId = Environment.CurrentManagedThreadId;
++
+             // we want text input to only be active when SDL3DesktopWindowTextInput is active.
+             // SDL activates it by default on some platforms: https://github.com/libsdl-org/SDL/blob/release-2.0.16/src/video/SDL_video.c#L573-L582
+             // so we deactivate it on startup.
+             SDL_StopTextInput(SDLWindowHandle).LogErrorIfFailed();
++            textInputActive = false;
+ 
+             initialiseWindowingAfterCreation();
+             Exists = true;
+@@ -260,6 +286,8 @@ public virtual void Create()
+         /// </summary>
+         public virtual void Run()
+         {
++            mainThreadId = Environment.CurrentManagedThreadId;
++
+             if (SDL_AddEventWatch(&eventWatch, ObjectHandle.Handle).LogErrorIfFailed())
+                 eventWatchInstalled = true;
+ 
+@@ -338,131 +366,267 @@ private void logFilteredEvent(SDL_Event e)
+         /// See: https://wiki.libsdl.org/SDL3/SDL_EventType#android_ios_and_winrt_events
+         /// </remarks>
+         /// <returns>A <c>bool</c> denoting whether to keep the event. <c>false</c> will drop the event.</returns>
++        private bool tryEnqueueOffThreadEvent(in SDL_Event e)
++        {
++            BufferedRawEvent* ring = offThreadEventRing;
++            if (ring == null)
++                return false;
++
++            long captureTicks = Stopwatch.GetTimestamp();
++
++            while (Interlocked.Exchange(ref offThreadRingWriteLock, 1) != 0)
++                Thread.SpinWait(1);
++
++            try
++            {
++                if (offThreadOverflowCount == 0)
++                {
++                    int tail = offThreadRingTail;
++                    int nextTail = (tail + 1) & off_thread_event_ring_mask;
++                    if (nextTail != Volatile.Read(ref offThreadRingHead))
++                    {
++                        ring[tail].Event = e;
++                        ring[tail].CaptureTimestamp = captureTicks;
++                        Volatile.Write(ref offThreadRingTail, nextTail);
++                        return true;
++                    }
++                }
++
++                // Preserve strict FIFO ordering on overflow without running handlers on the native producer thread.
++                offThreadOverflowQueue ??= new Queue<BufferedRawEvent>(256);
++                offThreadOverflowQueue.Enqueue(new BufferedRawEvent { Event = e, CaptureTimestamp = captureTicks });
++                Volatile.Write(ref offThreadOverflowCount, offThreadOverflowQueue.Count);
++                return true;
++            }
++            finally
++            {
++                Volatile.Write(ref offThreadRingWriteLock, 0);
++            }
++        }
++
++        private void drainOffThreadEvents()
++        {
++            BufferedRawEvent* ring = offThreadEventRing;
++            if (ring == null)
++                return;
++
++            while (true)
++            {
++                int head = offThreadRingHead;
++                int tail = Volatile.Read(ref offThreadRingTail);
++
++                while (head != tail)
++                {
++                    SDL_Event e = ring[head].Event;
++                    long captureTicks = ring[head].CaptureTimestamp;
++                    head = (head + 1) & off_thread_event_ring_mask;
++                    Volatile.Write(ref offThreadRingHead, head);
++
++                    dispatchFilteredInputEvent(in e, captureTicks);
++                    tail = Volatile.Read(ref offThreadRingTail);
++                }
++
++                if (Volatile.Read(ref offThreadOverflowCount) == 0)
++                    return;
++
++                BufferedRawEvent overflowItem = default;
++                bool hasOverflow = false;
++
++                while (Interlocked.Exchange(ref offThreadRingWriteLock, 1) != 0)
++                    Thread.SpinWait(1);
++
++                try
++                {
++                    if (offThreadOverflowQueue is { Count: > 0 })
++                    {
++                        overflowItem = offThreadOverflowQueue.Dequeue();
++                        Volatile.Write(ref offThreadOverflowCount, offThreadOverflowQueue.Count);
++                        hasOverflow = true;
++                    }
++                }
++                finally
++                {
++                    Volatile.Write(ref offThreadRingWriteLock, 0);
++                }
++
++                if (!hasOverflow)
++                    return;
++
++                dispatchFilteredInputEvent(in overflowItem.Event, overflowItem.CaptureTimestamp);
++            }
++        }
++
+         protected virtual bool HandleEventFromFilter(SDL_Event e)
+         {
+             switch (e.Type)
+             {
+                 case SDL_EventType.SDL_EVENT_TERMINATING:
+                     handleQuitEvent(e.quit);
+-                    break;
++                    return true;
+ 
+                 case SDL_EventType.SDL_EVENT_DID_ENTER_BACKGROUND:
+                     Suspended?.Invoke();
+-                    break;
++                    return true;
+ 
+                 case SDL_EventType.SDL_EVENT_WILL_ENTER_FOREGROUND:
+                     Resumed?.Invoke();
+-                    break;
++                    return true;
+ 
+                 case SDL_EventType.SDL_EVENT_LOW_MEMORY:
+                     LowOnMemory?.Invoke();
+-                    break;
++                    return true;
+ 
+                 case SDL_EventType.SDL_EVENT_KEY_DOWN:
+                 case SDL_EventType.SDL_EVENT_KEY_UP:
+-                    if (!SDL_TextInputActive(SDLWindowHandle))
+-                    {
+-                        handleKeyboardEvent(e.key);
+-                        logFilteredEvent(e);
+-                        return false;
+-                    }
+-
++                    if (textInputActive)
++                        return true;
+                     break;
+ 
+                 case SDL_EventType.SDL_EVENT_MOUSE_MOTION:
+-                    handleMouseMotionEvent(e.motion);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN:
+                 case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP:
+-                    handleMouseButtonEvent(e.button);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_MOUSE_WHEEL:
+-                    handleMouseWheelEvent(e.wheel);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_AXIS_MOTION:
+-                    handleJoyAxisEvent(e.jaxis);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_BALL_MOTION:
+-                    handleJoyBallEvent(e.jball);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_HAT_MOTION:
+-                    handleJoyHatEvent(e.jhat);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_BUTTON_UP:
+-                    handleJoyButtonEvent(e.jbutton);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_ADDED:
+                 case SDL_EventType.SDL_EVENT_JOYSTICK_REMOVED:
+-                    handleJoyDeviceEvent(e.jdevice);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_GAMEPAD_AXIS_MOTION:
+-                    handleControllerAxisEvent(e.gaxis);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                 case SDL_EventType.SDL_EVENT_GAMEPAD_BUTTON_UP:
+-                    handleControllerButtonEvent(e.gbutton);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_GAMEPAD_ADDED:
+                 case SDL_EventType.SDL_EVENT_GAMEPAD_REMOVED:
+                 case SDL_EventType.SDL_EVENT_GAMEPAD_REMAPPED:
+-                    handleControllerDeviceEvent(e.gdevice);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_FINGER_DOWN:
+                 case SDL_EventType.SDL_EVENT_FINGER_UP:
+                 case SDL_EventType.SDL_EVENT_FINGER_MOTION:
+                 case SDL_EventType.SDL_EVENT_FINGER_CANCELED:
+-                    handleTouchFingerEvent(e.tfinger);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_PEN_PROXIMITY_IN:
+                 case SDL_EventType.SDL_EVENT_PEN_PROXIMITY_OUT:
+-                    handlePenProximityEvent(e.pproximity);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_PEN_DOWN:
+                 case SDL_EventType.SDL_EVENT_PEN_UP:
+-                    handlePenTouchEvent(e.ptouch);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_PEN_BUTTON_DOWN:
+                 case SDL_EventType.SDL_EVENT_PEN_BUTTON_UP:
+-                    handlePenButtonEvent(e.pbutton);
+-                    logFilteredEvent(e);
+-                    return false;
+-
+                 case SDL_EventType.SDL_EVENT_PEN_MOTION:
+-                    handlePenMotionEvent(e.pmotion);
+-                    logFilteredEvent(e);
++                    break;
++
++                default:
++                    return true;
++            }
++
++            // Avoid running managed allocations or handler delegates on native input threads (e.g. Windows raw input thread).
++            int mainTid = mainThreadId;
++            if (mainTid != 0 && Environment.CurrentManagedThreadId != mainTid)
++            {
++                if (tryEnqueueOffThreadEvent(in e))
+                     return false;
++
++                return true;
+             }
+ 
+-            return true;
++            dispatchFilteredInputEvent(in e, 0);
++            return false;
++        }
++
++        private void dispatchFilteredInputEvent(in SDL_Event e, long fallbackTimestamp)
++        {
++            long prevFallback = fallbackEventTimestamp;
++            fallbackEventTimestamp = fallbackTimestamp;
++
++            try
++            {
++                switch (e.Type)
++                {
++                    case SDL_EventType.SDL_EVENT_KEY_DOWN:
++                    case SDL_EventType.SDL_EVENT_KEY_UP:
++                        handleKeyboardEvent(e.key);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_MOUSE_MOTION:
++                        handleMouseMotionEvent(e.motion);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_DOWN:
++                    case SDL_EventType.SDL_EVENT_MOUSE_BUTTON_UP:
++                        handleMouseButtonEvent(e.button);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_MOUSE_WHEEL:
++                        handleMouseWheelEvent(e.wheel);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_AXIS_MOTION:
++                        handleJoyAxisEvent(e.jaxis);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_BALL_MOTION:
++                        handleJoyBallEvent(e.jball);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_HAT_MOTION:
++                        handleJoyHatEvent(e.jhat);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_BUTTON_DOWN:
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_BUTTON_UP:
++                        handleJoyButtonEvent(e.jbutton);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_ADDED:
++                    case SDL_EventType.SDL_EVENT_JOYSTICK_REMOVED:
++                        handleJoyDeviceEvent(e.jdevice);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_GAMEPAD_AXIS_MOTION:
++                        handleControllerAxisEvent(e.gaxis);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++                    case SDL_EventType.SDL_EVENT_GAMEPAD_BUTTON_UP:
++                        handleControllerButtonEvent(e.gbutton);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_GAMEPAD_ADDED:
++                    case SDL_EventType.SDL_EVENT_GAMEPAD_REMOVED:
++                    case SDL_EventType.SDL_EVENT_GAMEPAD_REMAPPED:
++                        handleControllerDeviceEvent(e.gdevice);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_FINGER_DOWN:
++                    case SDL_EventType.SDL_EVENT_FINGER_UP:
++                    case SDL_EventType.SDL_EVENT_FINGER_MOTION:
++                    case SDL_EventType.SDL_EVENT_FINGER_CANCELED:
++                        handleTouchFingerEvent(e.tfinger);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_PEN_PROXIMITY_IN:
++                    case SDL_EventType.SDL_EVENT_PEN_PROXIMITY_OUT:
++                        handlePenProximityEvent(e.pproximity);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_PEN_DOWN:
++                    case SDL_EventType.SDL_EVENT_PEN_UP:
++                        handlePenTouchEvent(e.ptouch);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_PEN_BUTTON_DOWN:
++                    case SDL_EventType.SDL_EVENT_PEN_BUTTON_UP:
++                        handlePenButtonEvent(e.pbutton);
++                        break;
++
++                    case SDL_EventType.SDL_EVENT_PEN_MOTION:
++                        handlePenMotionEvent(e.pmotion);
++                        break;
++                }
++
++                logFilteredEvent(e);
++            }
++            finally
++            {
++                fallbackEventTimestamp = prevFallback;
++            }
+         }
+ 
+         protected void HandleEventFromWatch(SDL_Event evt)
+@@ -623,7 +787,9 @@ private void setSDLIcon(Image<Rgba32> image)
+         /// </summary>
+         private void pollSDLEvents()
+         {
++            drainOffThreadEvents();
+             SDL_PumpEvents();
++            drainOffThreadEvents();
+ 
+             int eventsRead;
+ 
+@@ -767,6 +933,12 @@ public void Dispose()
+             Close();
+             releaseSdlSubsystems();
+ 
++            if (offThreadEventRing != null)
++            {
++                NativeMemory.Free(offThreadEventRing);
++                offThreadEventRing = null;
++            }
++
+             ObjectHandle.Dispose();
+         }
+ 
+diff --git a/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs b/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs
+index ae9cb3c7f..a9ed284c3 100644
+--- a/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs
++++ b/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs
+@@ -128,12 +128,12 @@ private unsafe IntPtr onWndProcSDL2(IntPtr userData, IntPtr hWnd, uint message,
+                 position -= new Vector2(window.Position.X, window.Position.Y);
+                 position *= window.Scale;
+ 
+-                PendingInputs.Enqueue(new MousePositionAbsoluteInput { Position = position });
++                EnqueueInput(new MousePositionAbsoluteInput { Position = position });
+                 statistic_absolute_events.Value++;
+             }
+             else
+             {
+-                PendingInputs.Enqueue(new MousePositionRelativeInput { Delta = new Vector2(mouse.LastX, mouse.LastY) * sensitivity });
++                EnqueueInput(new MousePositionRelativeInput { Delta = new Vector2(mouse.LastX, mouse.LastY) * sensitivity });
+                 statistic_relative_events.Value++;
+             }
+ 
+diff --git a/osu.Framework/Testing/Input/ManualInputManager.cs b/osu.Framework/Testing/Input/ManualInputManager.cs
+index 544b67044..5a3fd8199 100644
+--- a/osu.Framework/Testing/Input/ManualInputManager.cs
++++ b/osu.Framework/Testing/Input/ManualInputManager.cs
+@@ -76,7 +76,13 @@ public ManualInputManager()
+         public void Input(IInput input)
+         {
+             UseParentInput = false;
+-            handler.EnqueueInput(input);
++            handler.Enqueue(input);
++        }
++
++        public void Input(IInput input, long timestamp)
++        {
++            UseParentInput = false;
++            handler.Enqueue(input, timestamp);
+         }
+ 
+         /// <summary>
+@@ -198,10 +204,7 @@ private class ManualInputHandler : InputHandler
+             public override bool Initialize(GameHost host) => true;
+             public override bool IsActive => true;
+ 
+-            public void EnqueueInput(IInput input)
+-            {
+-                PendingInputs.Enqueue(input);
+-            }
++            public void Enqueue(IInput input, long timestamp = 0) => EnqueueInput(input, timestamp, enforceMonotonic: timestamp == 0);
+         }
+     }
+ }
