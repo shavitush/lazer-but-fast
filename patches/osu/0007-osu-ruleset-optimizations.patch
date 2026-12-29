@@ -1,42 +1,35 @@
-From 67a0e94a3320b7e54233992b2e48343766d6d9ea Mon Sep 17 00:00:00 2001
+From 2c37285652c9186badb5353498aed224b39647cc Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 16:12:58 +0200
-Subject: [PATCH] Playfield: centralize one-shot hit samples and cull
- off-screen slider ticks
+Date: Wed, 30 Dec 2026 01:24:02 +0200
+Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
+ centralized hit samples, and tick culling
 
-- Add PlayfieldHitSamplePlayer to play one-shot hit object samples at the
-  playfield level, removing per-object PausableSkinnableSound subtrees
-  while preserving mixer routing, pause suppression, skin reloads,
-  positional balance, frequency overrides, and GameplayState sample
-  notifications.
-- Add SliderTickContainer to cull off-screen DrawableSliderTick visuals
-  and defer their skin drawable creation and state transforms until they
-  intersect the viewport, while judging all ticks in chronological order
-  via an O(1) cursor.
-- Cull off-screen osu! judgement visuals after HitPolicy.HandleHit,
-  attach and detach above-hit-object judgement proxies dynamically,
-  replace linear judgement lookup in JudgementContainer with a
-  dictionary, prune input propagation on ticks and judgements, and size
-  slider pools by peak concurrent overlap.
-- Skip empty BeginAbsoluteSequence calls on slider break in FollowCircle
-  for Argon and Default skins.
+- Stream culled CursorTrail quads from a ring buffer, skip blank legacy trail textures, and skip RecyclePath on pooled slider kill.
+- Move one-shot hit samples into a shared PlayfieldHitSamplePlayer with allocation-free IList iteration and ApplyInitialAdjustments.
+- Cull off-screen slider tick and judgement visuals, optimize SliderTickContainer and JudgementContainer lookups, size slider pools by peak concurrency, render ArgonMainCirclePiece with hollow FastCircle, cut SnakingSliderBody churn, and remove LINQ scans in hit policies.
 ---
  .../Objects/Drawables/DrawableBanana.cs       |   6 +-
  .../Objects/Drawables/DrawableOsuJudgement.cs |   4 +
- .../Objects/Drawables/DrawableSlider.cs       |   9 +-
- .../Objects/Drawables/DrawableSliderTick.cs   | 124 +++++++++-
- .../Objects/Drawables/SliderTickContainer.cs  | 230 ++++++++++++++++++
+ .../Objects/Drawables/DrawableSlider.cs       |  18 +-
+ .../Objects/Drawables/DrawableSliderTick.cs   | 124 +++++-
+ .../Objects/Drawables/SliderTickContainer.cs  | 230 ++++++++++
+ osu.Game.Rulesets.Osu/Objects/Slider.cs       |   8 +-
  .../Skinning/Argon/ArgonFollowCircle.cs       |   2 +
+ .../Skinning/Argon/ArgonMainCirclePiece.cs    |  51 ++-
  .../Skinning/Default/DefaultFollowCircle.cs   |   2 +
  .../Skinning/FollowCircle.cs                  |   5 +
- osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs      | 129 ++++++++--
+ .../Skinning/SnakingSliderBody.cs             |  16 +
+ .../UI/Cursor/CursorTrail.cs                  | 398 ++++++++++++++----
+ osu.Game.Rulesets.Osu/UI/LegacyHitPolicy.cs   |  42 +-
+ osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs      | 129 +++++-
+ .../UI/StartTimeOrderedHitPolicy.cs           |  52 +--
  .../Editing/TestSceneEditorSamplePlayback.cs  |  12 +-
  .../Rulesets/Judgements/DrawableJudgement.cs  |  11 +
- .../Objects/Drawables/DrawableHitObject.cs    |  74 ++++--
- osu.Game/Rulesets/UI/JudgementContainer.cs    |  48 +++-
+ .../Objects/Drawables/DrawableHitObject.cs    |  74 ++--
+ osu.Game/Rulesets/UI/JudgementContainer.cs    |  48 ++-
  osu.Game/Rulesets/UI/Playfield.cs             |  12 +-
- .../Rulesets/UI/PlayfieldHitSamplePlayer.cs   | 226 +++++++++++++++++
- 15 files changed, 828 insertions(+), 66 deletions(-)
+ .../Rulesets/UI/PlayfieldHitSamplePlayer.cs   | 233 ++++++++++
+ 21 files changed, 1257 insertions(+), 220 deletions(-)
  create mode 100644 osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs
  create mode 100644 osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
 
@@ -72,7 +65,7 @@ index 0f7812d91a..a26247fec6 100644
                      screenSpacePosition = osuObject.ToScreenSpace(osuObject.OriginPosition);
                      break;
 diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs
-index b39a2073f3..de80feb775 100644
+index e22e1d2001..de80feb775 100644
 --- a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs
 +++ b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSlider.cs
 @@ -67,7 +67,7 @@ public partial class DrawableSlider : DrawableOsuHitObject
@@ -108,6 +101,25 @@ index b39a2073f3..de80feb775 100644
              slidingSample.Samples = HitObject.CreateSlidingSamples().Cast<ISampleInfo>().ToArray();
          }
  
+@@ -284,10 +285,17 @@ protected override void UpdateAfterChildren()
+             }
+         }
+ 
++        /// <summary>
++        /// When enabled, skips recycling slider path geometry on kill since pooled sliders refresh on reuse.
++        /// </summary>
++        public static volatile bool SkipRecyclePathOnKill;
++
+         public override void OnKilled()
+         {
+             base.OnKilled();
+-            SliderBody?.RecyclePath();
++
++            if (!SkipRecyclePathOnKill)
++                SliderBody?.RecyclePath();
+         }
+ 
+         protected override void CheckForResult(bool userTriggered, double timeOffset)
 diff --git a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs b/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs
 index 73c061afbd..d93d8cbd3d 100644
 --- a/osu.Game.Rulesets.Osu/Objects/Drawables/DrawableSliderTick.cs
@@ -509,6 +521,25 @@ index 0000000000..90fecc31f8
 +        }
 +    }
 +}
+diff --git a/osu.Game.Rulesets.Osu/Objects/Slider.cs b/osu.Game.Rulesets.Osu/Objects/Slider.cs
+index 83ff73d45d..a4235a1637 100644
+--- a/osu.Game.Rulesets.Osu/Objects/Slider.cs
++++ b/osu.Game.Rulesets.Osu/Objects/Slider.cs
+@@ -47,13 +47,7 @@ public double Duration
+         public SliderPath Path
+         {
+             get => path;
+-            set
+-            {
+-                path.ControlPoints.Clear();
+-                path.ControlPoints.AddRange(value.ControlPoints.Select(c => new PathControlPoint(c.Position, c.Type)));
+-
+-                path.ExpectedDistance.Value = value.ExpectedDistance.Value;
+-            }
++            set => path.CopyFrom(value);
+         }
+ 
+         public double Distance => Path.Distance;
 diff --git a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs b/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs
 index ea21d71d5f..a1a9033401 100644
 --- a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs
@@ -522,6 +553,119 @@ index ea21d71d5f..a1a9033401 100644
          protected override void OnSliderBreak()
          {
          }
+diff --git a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonMainCirclePiece.cs b/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonMainCirclePiece.cs
+index 7508a689d2..92c213c662 100644
+--- a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonMainCirclePiece.cs
++++ b/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonMainCirclePiece.cs
+@@ -33,12 +33,12 @@ public partial class ArgonMainCirclePiece : CompositeDrawable
+         public const float INNER_GRADIENT_SIZE = OUTER_GRADIENT_SIZE - GRADIENT_THICKNESS * 2;
+         public const float INNER_FILL_SIZE = INNER_GRADIENT_SIZE - GRADIENT_THICKNESS * 2;
+ 
+-        private readonly Circle outerFill;
+-        private readonly Circle outerGradient;
+-        private readonly Circle innerGradient;
+-        private readonly Circle innerFill;
++        private readonly FastCircle outerFill;
++        private readonly FastCircle outerGradient;
++        private readonly FastCircle innerGradient;
++        private readonly FastCircle innerFill;
+ 
+-        private readonly RingPiece border;
++        private readonly FastCircle border;
+         private readonly OsuSpriteText number;
+ 
+         private readonly IBindable<Color4> accentColour = new Bindable<Color4>();
+@@ -62,7 +62,7 @@ public ArgonMainCirclePiece(bool withOuterFill)
+ 
+             InternalChildren = new Drawable[]
+             {
+-                outerFill = new Circle // renders dark fill
++                outerFill = new FastCircle // renders dark fill
+                 {
+                     Anchor = Anchor.Centre,
+                     Origin = Anchor.Centre,
+@@ -70,19 +70,19 @@ public ArgonMainCirclePiece(bool withOuterFill)
+                     Size = circle_size - new Vector2(1),
+                     Alpha = withOuterFill ? 1 : 0,
+                 },
+-                outerGradient = new Circle // renders the outer bright gradient
++                outerGradient = new FastCircle // renders the outer bright gradient
+                 {
+                     Size = new Vector2(OUTER_GRADIENT_SIZE),
+                     Anchor = Anchor.Centre,
+                     Origin = Anchor.Centre,
+                 },
+-                innerGradient = new Circle // renders the inner bright gradient
++                innerGradient = new FastCircle // renders the inner bright gradient
+                 {
+                     Size = new Vector2(INNER_GRADIENT_SIZE),
+                     Anchor = Anchor.Centre,
+                     Origin = Anchor.Centre,
+                 },
+-                innerFill = new Circle // renders the inner dark fill
++                innerFill = new FastCircle // renders the inner dark fill
+                 {
+                     Size = new Vector2(INNER_FILL_SIZE),
+                     Anchor = Anchor.Centre,
+@@ -108,7 +108,14 @@ public ArgonMainCirclePiece(bool withOuterFill)
+                     Text = @"1",
+                 },
+                 flash = new FlashPiece(),
+-                border = new RingPiece(BORDER_THICKNESS),
++                border = new FastCircle
++                {
++                    Size = circle_size,
++                    Anchor = Anchor.Centre,
++                    Origin = Anchor.Centre,
++                    BorderThickness = BORDER_THICKNESS,
++                    Colour = Color4.White,
++                },
+             };
+         }
+ 
+@@ -185,8 +192,7 @@ private void updateStateTransforms(DrawableHitObject drawableHitObject, ArmedSta
+                         // The border is always white, but after hit it gets coloured by the skin/beatmap's colouring.
+                         // A gradient is applied to make the border less prominent over the course of the animation.
+                         // Without this, the border dominates the visual presence of the explosion animation in a bad way.
+-                        border.TransformTo(nameof
+-                            (BorderColour), ColourInfo.GradientVertical(
++                        border.TransformTo(nameof(Colour), ColourInfo.GradientVertical(
+                             accentColour.Value.Opacity(0.5f),
+                             accentColour.Value.Opacity(0)), fade_out_time);
+ 
+@@ -260,16 +266,27 @@ public FlashPiece()
+ 
+             public bool HitLighting { get; set; }
+ 
++            private ColourInfo lastEdgeColour;
++            private bool lastHitLighting;
++            private bool hasEdgeEffect;
++
+             protected override void Update()
+             {
+                 base.Update();
+ 
+-                EdgeEffect = new EdgeEffectParameters
++                if (!hasEdgeEffect || lastHitLighting != HitLighting || !lastEdgeColour.Equals(Colour))
+                 {
+-                    Type = EdgeEffectType.Glow,
+-                    Colour = Colour,
+-                    Radius = OsuHitObject.OBJECT_RADIUS * (HitLighting ? 1.2f : 0.6f),
+-                };
++                    hasEdgeEffect = true;
++                    lastHitLighting = HitLighting;
++                    lastEdgeColour = Colour;
++
++                    EdgeEffect = new EdgeEffectParameters
++                    {
++                        Type = EdgeEffectType.Glow,
++                        Colour = Colour,
++                        Radius = OsuHitObject.OBJECT_RADIUS * (HitLighting ? 1.2f : 0.6f),
++                    };
++                }
+             }
+         }
+     }
 diff --git a/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs b/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs
 index 4adbfc3928..71c315e9b8 100644
 --- a/osu.Game.Rulesets.Osu/Skinning/Default/DefaultFollowCircle.cs
@@ -558,6 +702,641 @@ index db789166c6..544af777f9 100644
          protected abstract void OnSliderBreak();
      }
  }
+diff --git a/osu.Game.Rulesets.Osu/Skinning/SnakingSliderBody.cs b/osu.Game.Rulesets.Osu/Skinning/SnakingSliderBody.cs
+index 4645987a9f..b45079269b 100644
+--- a/osu.Game.Rulesets.Osu/Skinning/SnakingSliderBody.cs
++++ b/osu.Game.Rulesets.Osu/Skinning/SnakingSliderBody.cs
+@@ -148,6 +148,22 @@ private void setRange(double p0, double p1)
+ 
+             if (SnakedStart == p0 && SnakedEnd == p1) return;
+ 
++            if (SnakedStart != null && SnakedEnd != null && p0 != p1)
++            {
++                bool hittingBoundary = (p0 == 0 && SnakedStart.Value != 0)
++                                       || (p0 == 1 && SnakedStart.Value != 1)
++                                       || (p1 == 0 && SnakedEnd.Value != 0)
++                                       || (p1 == 1 && SnakedEnd.Value != 1);
++
++                if (!hittingBoundary)
++                {
++                    double totalLength = drawableSlider.HitObject.Path.Distance;
++
++                    if (Math.Abs(p0 - SnakedStart.Value) * totalLength < 0.5 && Math.Abs(p1 - SnakedEnd.Value) * totalLength < 0.5)
++                        return;
++                }
++            }
++
+             SnakedStart = p0;
+             SnakedEnd = p1;
+ 
+diff --git a/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs b/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs
+index 173b70f8ec..019226b86d 100644
+--- a/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs
++++ b/osu.Game.Rulesets.Osu/UI/Cursor/CursorTrail.cs
+@@ -17,6 +17,7 @@
+ using osu.Framework.Graphics.Visualisation;
+ using osu.Framework.Input;
+ using osu.Framework.Input.Events;
++using osu.Framework.Platform;
+ using osu.Framework.Timing;
+ using osuTK;
+ using osuTK.Graphics;
+@@ -26,7 +27,13 @@ namespace osu.Game.Rulesets.Osu.UI.Cursor
+     [DrawVisualiserHidden]
+     public partial class CursorTrail : Drawable, IRequireHighFrequencyMousePosition
+     {
++        /// <summary>
++        /// When enabled, skips generating and drawing cursor trails whose texture is narrower than 5px (e.g. 1x1 blank legacy textures).
++        /// </summary>
++        public static volatile bool SkipTinyTrailTextures;
++
+         private const int max_sprites = 2048;
++        private const int max_sprites_mask = max_sprites - 1;
+ 
+         /// <summary>
+         /// An exponentiating factor to ease the trail fade.
+@@ -75,32 +82,58 @@ protected Anchor TrailOrigin
+ 
+         private readonly TrailPart[] parts = new TrailPart[max_sprites];
+         private Anchor trailOrigin = Anchor.Centre;
+-        private int currentIndex;
++        private long headSeq;
++        private long tailSeq;
++        private long timeResetVersion;
+         private IShader shader;
+         private double timeOffset;
+         private float time;
++        private bool wasSkippingTrail;
++        private float lastFadeExponent = float.NaN;
++        private float cachedMinVisibleDelta;
++
++        private bool shouldSkipTrail => SkipTinyTrailTextures && texture != null && texture.DisplayWidth < 5 && texture.DisplayHeight < 5;
++
++        [Resolved(CanBeNull = true)]
++        private GameHost host { get; set; }
+ 
+         public CursorTrail()
+         {
+-            // as we are currently very dependent on having a running clock, let's make our own clock for the time being.
+-            Clock = new FramedClock();
+-
+             RelativeSizeAxes = Axes.Both;
+-
+-            for (int i = 0; i < max_sprites; i++)
+-            {
+-                // -1 signals that the part is unusable, and should not be drawn
+-                parts[i].InvalidationID = -1;
+-            }
+         }
+ 
+         [BackgroundDependencyLoader]
+         private void load(IRenderer renderer, ShaderManager shaders)
+         {
++            if (host?.UpdateThread?.Clock != null)
++            {
++                Clock = host.UpdateThread.Clock;
++                ProcessCustomClock = false;
++            }
++            else
++            {
++                Clock = new FramedClock();
++                ProcessCustomClock = true;
++            }
++
+             texture ??= renderer.WhitePixel;
+             shader = shaders.Load(@"CursorTrail", FragmentShaderDescriptor.TEXTURE);
+         }
+ 
++        private float getMinVisibleDelta(float exponent)
++        {
++            if (exponent != lastFadeExponent)
++            {
++                lastFadeExponent = exponent;
++                cachedMinVisibleDelta = computeMinVisibleDelta(exponent);
++            }
++
++            return cachedMinVisibleDelta;
++        }
++
++        private static float computeMinVisibleDelta(float exponent)
++            => MathF.Pow(0.5f / 255f, 1f / MathF.Max(0.01f, exponent));
++
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+@@ -133,27 +166,46 @@ protected override void Update()
+         {
+             base.Update();
+ 
+-            Invalidate(Invalidation.DrawNode);
++            bool skip = shouldSkipTrail;
++
++            if (skip != wasSkippingTrail)
++            {
++                wasSkippingTrail = skip;
++                Invalidate(Invalidation.DrawNode);
++            }
++
++            if (skip)
++            {
++                lastPosition = null;
++                headSeq = tailSeq;
++                return;
++            }
+ 
+             const int fade_clock_reset_threshold = 1000000;
+ 
+             time = (float)((Time.Current - timeOffset) / FadeDuration);
+             if (time > fade_clock_reset_threshold)
+                 resetTime();
+-        }
+ 
+-        private void resetTime()
+-        {
+-            for (int i = 0; i < parts.Length; ++i)
++            if (headSeq < tailSeq)
+             {
+-                parts[i].Time -= time;
++                float cutoff = time + getMinVisibleDelta(FadeExponent);
+ 
+-                if (parts[i].InvalidationID != -1)
+-                    ++parts[i].InvalidationID;
++                while (headSeq < tailSeq && parts[(int)(headSeq & max_sprites_mask)].Time <= cutoff)
++                    headSeq++;
++
++                Invalidate(Invalidation.DrawNode);
+             }
++        }
++
++        private void resetTime()
++        {
++            for (long seq = headSeq; seq < tailSeq; ++seq)
++                parts[(int)(seq & max_sprites_mask)].Time -= time;
+ 
+             time = 0;
+             timeOffset = Time.Current;
++            timeResetVersion++;
+         }
+ 
+         /// <summary>
+@@ -177,6 +229,9 @@ protected override bool OnMouseMove(MouseMoveEvent e)
+ 
+         protected void AddTrail(Vector2 position)
+         {
++            if (shouldSkipTrail)
++                return;
++
+             position = ToLocalSpace(position);
+ 
+             if (InterpolateMovements)
+@@ -216,12 +271,17 @@ protected void AddTrail(Vector2 position)
+ 
+         private void addPart(Vector2 localSpacePosition)
+         {
+-            parts[currentIndex].Position = localSpacePosition;
+-            parts[currentIndex].Time = time + 1;
+-            parts[currentIndex].Scale = NewPartScale;
+-            ++parts[currentIndex].InvalidationID;
++            if (tailSeq - headSeq == max_sprites)
++                headSeq++;
++
++            int writeIndex = (int)(tailSeq & max_sprites_mask);
+ 
+-            currentIndex = (currentIndex + 1) % max_sprites;
++            parts[writeIndex].Position = localSpacePosition;
++            parts[writeIndex].Time = time + 1;
++            parts[writeIndex].Scale = NewPartScale;
++            tailSeq++;
++
++            Invalidate(Invalidation.DrawNode);
+         }
+ 
+         protected override DrawNode CreateDrawNode() => new TrailDrawNode(this);
+@@ -231,7 +291,6 @@ private struct TrailPart
+             public Vector2 Position;
+             public float Time;
+             public Vector2 Scale;
+-            public long InvalidationID;
+         }
+ 
+         private class TrailDrawNode : DrawNode
+@@ -247,8 +306,28 @@ private class TrailDrawNode : DrawNode
+             private Vector2 cursorScale;
+ 
+             private readonly TrailPart[] parts = new TrailPart[max_sprites];
++            private readonly TexturedTrailVertex[] vertices = new TexturedTrailVertex[max_sprites * 4];
++            private long syncedTailSeq;
++            private long syncedTimeResetVersion = -1;
++            private long builtTailSeq;
++            private long builtTimeResetVersion = -1;
++            private long drawHeadSeq;
++            private long drawTailSeq;
+             private Vector2 originPosition;
+ 
++            private RectangleF builtTextureRect;
++            private float builtLeftExtent;
++            private float builtRightExtent;
++            private float builtBottomExtent;
++            private float builtTopExtent;
++            private float builtAngle = float.NaN;
++            private Color4 builtColourBL;
++            private Color4 builtColourBR;
++            private Color4 builtColourTR;
++            private Color4 builtColourTL;
++            private float cachedFadeExponent = float.NaN;
++            private float cachedMinVisibleDelta;
++
+             private IVertexBatch<TexturedTrailVertex> vertexBatch;
+ 
+             public TrailDrawNode(CursorTrail source)
+@@ -260,6 +339,13 @@ public override void ApplyState()
+             {
+                 base.ApplyState();
+ 
++                if (Source.shouldSkipTrail)
++                {
++                    drawHeadSeq = 0;
++                    drawTailSeq = 0;
++                    return;
++                }
++
+                 shader = Source.shader;
+                 texture = Source.texture;
+                 time = Source.time;
+@@ -279,7 +365,34 @@ public override void ApplyState()
+                 else if (Source.TrailOrigin.HasFlag(Anchor.y2))
+                     originPosition.Y = 1f;
+ 
+-                Source.parts.CopyTo(parts, 0);
++                long srcHead = Source.headSeq;
++                long srcTail = Source.tailSeq;
++                long srcResetVersion = Source.timeResetVersion;
++
++                if (srcHead < srcTail)
++                {
++                    long copyStart = syncedTimeResetVersion != srcResetVersion || syncedTailSeq < srcHead
++                        ? srcHead
++                        : syncedTailSeq;
++
++                    int countToCopy = (int)(srcTail - copyStart);
++
++                    if (countToCopy > 0)
++                    {
++                        int startSlot = (int)(copyStart & max_sprites_mask);
++                        int firstCopyLength = Math.Min(countToCopy, max_sprites - startSlot);
++                        Array.Copy(Source.parts, startSlot, parts, startSlot, firstCopyLength);
++
++                        int remaining = countToCopy - firstCopyLength;
++                        if (remaining > 0)
++                            Array.Copy(Source.parts, 0, parts, 0, remaining);
++                    }
++                }
++
++                syncedTailSeq = srcTail;
++                syncedTimeResetVersion = srcResetVersion;
++                drawHeadSeq = srcHead;
++                drawTailSeq = srcTail;
+             }
+ 
+             private IUniformBuffer<CursorTrailParameters> cursorTrailParameters;
+@@ -288,6 +401,25 @@ protected override void Draw(IRenderer renderer)
+             {
+                 base.Draw(renderer);
+ 
++                if (drawHeadSeq >= drawTailSeq)
++                    return;
++
++                if (fadeExponent != cachedFadeExponent)
++                {
++                    cachedFadeExponent = fadeExponent;
++                    cachedMinVisibleDelta = computeMinVisibleDelta(fadeExponent);
++                }
++
++                float cutoff = time + cachedMinVisibleDelta;
++                long effectiveHead = drawHeadSeq;
++
++                while (effectiveHead < drawTailSeq && parts[(int)(effectiveHead & max_sprites_mask)].Time <= cutoff)
++                    effectiveHead++;
++
++                int visibleCount = (int)(drawTailSeq - effectiveHead);
++                if (visibleCount <= 0)
++                    return;
++
+                 vertexBatch ??= renderer.CreateQuadBatch<TexturedTrailVertex>(max_sprites, 1);
+ 
+                 cursorTrailParameters ??= renderer.CreateUniformBuffer<CursorTrailParameters>();
+@@ -303,87 +435,181 @@ protected override void Draw(IRenderer renderer)
+                 texture.Bind();
+ 
+                 RectangleF textureRect = texture.GetTextureRect();
+-
+-                renderer.PushLocalMatrix(DrawInfo.Matrix);
+-
+-                float sin = MathF.Sin(angle);
+-                float cos = MathF.Cos(angle);
+-
+-                foreach (var part in parts)
++                var unitTexRect = new Vector4(0, 0, 1, 1);
++
++                float leftExtent = -texture.DisplayWidth * originPosition.X * cursorScale.X;
++                float rightExtent = texture.DisplayWidth * (1 - originPosition.X) * cursorScale.X;
++                float bottomExtent = texture.DisplayHeight * (1 - originPosition.Y) * cursorScale.Y;
++                float topExtent = -texture.DisplayHeight * originPosition.Y * cursorScale.Y;
++
++                Color4 colourBL = DrawColourInfo.Colour.BottomLeft.Linear;
++                Color4 colourBR = DrawColourInfo.Colour.BottomRight.Linear;
++                Color4 colourTR = DrawColourInfo.Colour.TopRight.Linear;
++                Color4 colourTL = DrawColourInfo.Colour.TopLeft.Linear;
++
++                bool fullRebuild = builtTimeResetVersion != syncedTimeResetVersion
++                                   || builtTailSeq < effectiveHead
++                                   || builtTextureRect != textureRect
++                                   || builtLeftExtent != leftExtent
++                                   || builtRightExtent != rightExtent
++                                   || builtBottomExtent != bottomExtent
++                                   || builtTopExtent != topExtent
++                                   || builtAngle != angle
++                                   || builtColourBL != colourBL
++                                   || builtColourBR != colourBR
++                                   || builtColourTR != colourTR
++                                   || builtColourTL != colourTL;
++
++                long buildStart = fullRebuild ? effectiveHead : Math.Max(effectiveHead, builtTailSeq);
++
++                if (buildStart < drawTailSeq)
+                 {
+-                    if (part.InvalidationID == -1)
+-                        continue;
+-
+-                    if (time - part.Time >= 1)
+-                        continue;
+-
+-                    vertexBatch.Add(new TexturedTrailVertex
++                    var v0 = new TexturedTrailVertex
+                     {
+-                        Position = rotateAround(
+-                            new Vector2(
+-                                part.Position.X - texture.DisplayWidth * originPosition.X * part.Scale.X * cursorScale.X,
+-                                part.Position.Y + texture.DisplayHeight * (1 - originPosition.Y) * part.Scale.Y * cursorScale.Y),
+-                            part.Position, sin, cos),
+                         TexturePosition = textureRect.BottomLeft,
+-                        TextureRect = new Vector4(0, 0, 1, 1),
+-                        Colour = DrawColourInfo.Colour.BottomLeft.Linear,
+-                        Time = part.Time
+-                    });
++                        TextureRect = unitTexRect,
++                        Colour = colourBL,
++                    };
+ 
+-                    vertexBatch.Add(new TexturedTrailVertex
++                    var v1 = new TexturedTrailVertex
+                     {
+-                        Position = rotateAround(
+-                            new Vector2(
+-                                part.Position.X + texture.DisplayWidth * (1 - originPosition.X) * part.Scale.X * cursorScale.X,
+-                                part.Position.Y + texture.DisplayHeight * (1 - originPosition.Y) * part.Scale.Y * cursorScale.Y),
+-                            part.Position, sin, cos),
+                         TexturePosition = textureRect.BottomRight,
+-                        TextureRect = new Vector4(0, 0, 1, 1),
+-                        Colour = DrawColourInfo.Colour.BottomRight.Linear,
+-                        Time = part.Time
+-                    });
++                        TextureRect = unitTexRect,
++                        Colour = colourBR,
++                    };
+ 
+-                    vertexBatch.Add(new TexturedTrailVertex
++                    var v2 = new TexturedTrailVertex
+                     {
+-                        Position = rotateAround(
+-                            new Vector2(
+-                                part.Position.X + texture.DisplayWidth * (1 - originPosition.X) * part.Scale.X * cursorScale.X,
+-                                part.Position.Y - texture.DisplayHeight * originPosition.Y * part.Scale.Y * cursorScale.Y),
+-                            part.Position, sin, cos),
+                         TexturePosition = textureRect.TopRight,
+-                        TextureRect = new Vector4(0, 0, 1, 1),
+-                        Colour = DrawColourInfo.Colour.TopRight.Linear,
+-                        Time = part.Time
+-                    });
++                        TextureRect = unitTexRect,
++                        Colour = colourTR,
++                    };
+ 
+-                    vertexBatch.Add(new TexturedTrailVertex
++                    var v3 = new TexturedTrailVertex
+                     {
+-                        Position = rotateAround(
+-                            new Vector2(
+-                                part.Position.X - texture.DisplayWidth * originPosition.X * part.Scale.X * cursorScale.X,
+-                                part.Position.Y - texture.DisplayHeight * originPosition.Y * part.Scale.Y * cursorScale.Y),
+-                            part.Position, sin, cos),
+                         TexturePosition = textureRect.TopLeft,
+-                        TextureRect = new Vector4(0, 0, 1, 1),
+-                        Colour = DrawColourInfo.Colour.TopLeft.Linear,
+-                        Time = part.Time
+-                    });
++                        TextureRect = unitTexRect,
++                        Colour = colourTL,
++                    };
++
++                    if (angle == 0)
++                    {
++                        for (long seq = buildStart; seq < drawTailSeq; seq++)
++                        {
++                            int slot = (int)(seq & max_sprites_mask);
++                            ref readonly TrailPart part = ref parts[slot];
++
++                            float px = part.Position.X;
++                            float py = part.Position.Y;
++                            float left = px + leftExtent * part.Scale.X;
++                            float right = px + rightExtent * part.Scale.X;
++                            float bottom = py + bottomExtent * part.Scale.Y;
++                            float top = py + topExtent * part.Scale.Y;
++                            float partTime = part.Time;
++
++                            int vIdx = slot * 4;
++
++                            v0.Position = new Vector2(left, bottom);
++                            v0.Time = partTime;
++                            vertices[vIdx] = v0;
++
++                            v1.Position = new Vector2(right, bottom);
++                            v1.Time = partTime;
++                            vertices[vIdx + 1] = v1;
++
++                            v2.Position = new Vector2(right, top);
++                            v2.Time = partTime;
++                            vertices[vIdx + 2] = v2;
++
++                            v3.Position = new Vector2(left, top);
++                            v3.Time = partTime;
++                            vertices[vIdx + 3] = v3;
++                        }
++                    }
++                    else
++                    {
++                        float sin = MathF.Sin(angle);
++                        float cos = MathF.Cos(angle);
++
++                        float leftCos = leftExtent * cos;
++                        float leftSin = leftExtent * sin;
++                        float rightCos = rightExtent * cos;
++                        float rightSin = rightExtent * sin;
++                        float bottomCos = bottomExtent * cos;
++                        float bottomSin = bottomExtent * sin;
++                        float topCos = topExtent * cos;
++                        float topSin = topExtent * sin;
++
++                        for (long seq = buildStart; seq < drawTailSeq; seq++)
++                        {
++                            int slot = (int)(seq & max_sprites_mask);
++                            ref readonly TrailPart part = ref parts[slot];
++
++                            float px = part.Position.X;
++                            float py = part.Position.Y;
++                            float sx = part.Scale.X;
++                            float sy = part.Scale.Y;
++
++                            float dxLCos = leftCos * sx;
++                            float dxLSin = leftSin * sx;
++                            float dxRCos = rightCos * sx;
++                            float dxRSin = rightSin * sx;
++                            float dyBCos = bottomCos * sy;
++                            float dyBSin = bottomSin * sy;
++                            float dyTCos = topCos * sy;
++                            float dyTSin = topSin * sy;
++                            float partTime = part.Time;
++
++                            int vIdx = slot * 4;
++
++                            v0.Position = new Vector2(px + dxLCos - dyBSin, py + dxLSin + dyBCos);
++                            v0.Time = partTime;
++                            vertices[vIdx] = v0;
++
++                            v1.Position = new Vector2(px + dxRCos - dyBSin, py + dxRSin + dyBCos);
++                            v1.Time = partTime;
++                            vertices[vIdx + 1] = v1;
++
++                            v2.Position = new Vector2(px + dxRCos - dyTSin, py + dxRSin + dyTCos);
++                            v2.Time = partTime;
++                            vertices[vIdx + 2] = v2;
++
++                            v3.Position = new Vector2(px + dxLCos - dyTSin, py + dxLSin + dyTCos);
++                            v3.Time = partTime;
++                            vertices[vIdx + 3] = v3;
++                        }
++                    }
++
++                    builtTextureRect = textureRect;
++                    builtLeftExtent = leftExtent;
++                    builtRightExtent = rightExtent;
++                    builtBottomExtent = bottomExtent;
++                    builtTopExtent = topExtent;
++                    builtAngle = angle;
++                    builtColourBL = colourBL;
++                    builtColourBR = colourBR;
++                    builtColourTR = colourTR;
++                    builtColourTL = colourTL;
++                    builtTimeResetVersion = syncedTimeResetVersion;
++                    builtTailSeq = drawTailSeq;
+                 }
+ 
++                renderer.PushLocalMatrix(DrawInfo.Matrix);
++
++                int startSlot = (int)(effectiveHead & max_sprites_mask);
++                int firstCount = Math.Min(visibleCount, max_sprites - startSlot);
++                vertexBatch.AddRange(vertices.AsSpan(startSlot * 4, firstCount * 4));
++
++                int secondCount = visibleCount - firstCount;
++                if (secondCount > 0)
++                    vertexBatch.AddRange(vertices.AsSpan(0, secondCount * 4));
++
+                 renderer.PopLocalMatrix();
+ 
+                 vertexBatch.Draw();
+                 shader.Unbind();
+             }
+ 
+-            private static Vector2 rotateAround(Vector2 input, Vector2 origin, float sin, float cos)
+-            {
+-                float xTranslated = input.X - origin.X;
+-                float yTranslated = input.Y - origin.Y;
+-
+-                return new Vector2(xTranslated * cos - yTranslated * sin, xTranslated * sin + yTranslated * cos) + origin;
+-            }
+-
+             protected override void Dispose(bool isDisposing)
+             {
+                 base.Dispose(isDisposing);
+diff --git a/osu.Game.Rulesets.Osu/UI/LegacyHitPolicy.cs b/osu.Game.Rulesets.Osu/UI/LegacyHitPolicy.cs
+index daf498581e..04609b4f5c 100644
+--- a/osu.Game.Rulesets.Osu/UI/LegacyHitPolicy.cs
++++ b/osu.Game.Rulesets.Osu/UI/LegacyHitPolicy.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Linq;
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.Osu.Objects.Drawables;
+@@ -38,12 +37,29 @@ public virtual ClickAction CheckHittable(DrawableHitObject hitObject, double tim
+             if (HitObjectContainer == null)
+                 throw new InvalidOperationException($"{nameof(HitObjectContainer)} should be set before {nameof(CheckHittable)} is called.");
+ 
+-            var aliveObjects = HitObjectContainer.AliveObjects.ToList();
+-            int index = aliveObjects.IndexOf(hitObject);
++            DrawableHitObject? previousObject = null;
++            bool blockedByEarlierObject = false;
++            bool foundHitObject = false;
+ 
+-            if (index > 0)
++            foreach (DrawableHitObject testObject in HitObjectContainer.AliveObjects)
+             {
+-                var previousHitObject = (DrawableOsuHitObject)aliveObjects[index - 1];
++                if (testObject == hitObject)
++                {
++                    foundHitObject = true;
++                    break;
++                }
++
++                previousObject = testObject;
++
++                // for all other objects, we check for validity and block the hit if any are still valid.
++                // 3ms of extra leniency to account for slightly unsnapped objects.
++                if (!blockedByEarlierObject && !testObject.AllJudged && testObject.HitObject.GetEndTime() + 3 < hitObject.HitObject.StartTime)
++                    blockedByEarlierObject = true;
++            }
++
++            if (foundHitObject && previousObject != null)
++            {
++                var previousHitObject = (DrawableOsuHitObject)previousObject;
+                 if (previousHitObject.HitObject.StackHeight > 0 && !previousHitObject.AllJudged)
+                     return ClickAction.Ignore;
+             }
+@@ -51,20 +67,8 @@ public virtual ClickAction CheckHittable(DrawableHitObject hitObject, double tim
+             if (result == HitResult.None)
+                 return ClickAction.Shake;
+ 
+-            foreach (DrawableHitObject testObject in aliveObjects)
+-            {
+-                if (testObject.AllJudged)
+-                    continue;
+-
+-                // if we found the object being checked, we can move on to the final timing test.
+-                if (testObject == hitObject)
+-                    break;
+-
+-                // for all other objects, we check for validity and block the hit if any are still valid.
+-                // 3ms of extra leniency to account for slightly unsnapped objects.
+-                if (testObject.HitObject.GetEndTime() + 3 < hitObject.HitObject.StartTime)
+-                    return ClickAction.Shake;
+-            }
++            if (blockedByEarlierObject)
++                return ClickAction.Shake;
+ 
+             return Math.Abs(hitObject.HitObject.StartTime - time) < hittableRange ? ClickAction.Hit : ClickAction.Shake;
+         }
 diff --git a/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs b/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
 index e379c44314..7f75fe87ab 100644
 --- a/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
@@ -754,6 +1533,99 @@ index e379c44314..7f75fe87ab 100644
          private class OsuHitObjectLifetimeEntry : HitObjectLifetimeEntry
          {
              public OsuHitObjectLifetimeEntry(HitObject hitObject)
+diff --git a/osu.Game.Rulesets.Osu/UI/StartTimeOrderedHitPolicy.cs b/osu.Game.Rulesets.Osu/UI/StartTimeOrderedHitPolicy.cs
+index 8073247c5f..3338a51a14 100644
+--- a/osu.Game.Rulesets.Osu/UI/StartTimeOrderedHitPolicy.cs
++++ b/osu.Game.Rulesets.Osu/UI/StartTimeOrderedHitPolicy.cs
+@@ -2,7 +2,6 @@
+ // See the LICENCE file in the repository root for full licence text.
+ 
+ using System;
+-using System.Collections.Generic;
+ using osu.Game.Rulesets.Objects;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.Osu.Objects.Drawables;
+@@ -29,11 +28,24 @@ public ClickAction CheckHittable(DrawableHitObject hitObject, double time, HitRe
+                 throw new InvalidOperationException($"{nameof(HitObjectContainer)} should be set before {nameof(CheckHittable)} is called.");
+ 
+             DrawableHitObject? blockingObject = null;
++            double targetTime = hitObject.HitObject.StartTime;
+ 
+-            foreach (var obj in enumerateHitObjectsUpTo(hitObject.HitObject.StartTime))
++            foreach (var obj in HitObjectContainer.AliveObjects)
+             {
++                if (obj.HitObject.StartTime >= targetTime)
++                    break;
++
+                 if (hitObjectCanBlockFutureHits(obj))
+                     blockingObject = obj;
++
++                foreach (var nestedObj in obj.NestedHitObjects)
++                {
++                    if (nestedObj.HitObject.StartTime >= targetTime)
++                        break;
++
++                    if (hitObjectCanBlockFutureHits(nestedObj))
++                        blockingObject = nestedObj;
++                }
+             }
+ 
+             if (blockingObject != null)
+@@ -67,40 +79,32 @@ public void HandleHit(DrawableHitObject hitObject)
+                 throw new InvalidOperationException($"A {hitObject} was hit before it became hittable!");
+ 
+             // Miss all hitobjects prior to the hit one.
+-            foreach (var obj in enumerateHitObjectsUpTo(hitObject.HitObject.StartTime))
+-            {
+-                if (obj.Judged)
+-                    continue;
+-
+-                if (hitObjectCanBlockFutureHits(obj))
+-                    ((DrawableOsuHitObject)obj).MissForcefully();
+-            }
+-        }
++            double targetTime = hitObject.HitObject.StartTime;
+ 
+-        /// <summary>
+-        /// Whether a <see cref="HitObject"/> blocks hits on future <see cref="HitObject"/>s until its start time is reached.
+-        /// </summary>
+-        /// <param name="hitObject">The <see cref="HitObject"/> to test.</param>
+-        private static bool hitObjectCanBlockFutureHits(DrawableHitObject hitObject)
+-            => hitObject is DrawableHitCircle;
+-
+-        private IEnumerable<DrawableHitObject> enumerateHitObjectsUpTo(double targetTime)
+-        {
+-            foreach (var obj in HitObjectContainer!.AliveObjects)
++            foreach (var obj in HitObjectContainer.AliveObjects)
+             {
+                 if (obj.HitObject.StartTime >= targetTime)
+-                    yield break;
++                    break;
+ 
+-                yield return obj;
++                if (!obj.Judged && hitObjectCanBlockFutureHits(obj))
++                    ((DrawableOsuHitObject)obj).MissForcefully();
+ 
+                 foreach (var nestedObj in obj.NestedHitObjects)
+                 {
+                     if (nestedObj.HitObject.StartTime >= targetTime)
+                         break;
+ 
+-                    yield return nestedObj;
++                    if (!nestedObj.Judged && hitObjectCanBlockFutureHits(nestedObj))
++                        ((DrawableOsuHitObject)nestedObj).MissForcefully();
+                 }
+             }
+         }
++
++        /// <summary>
++        /// Whether a <see cref="HitObject"/> blocks hits on future <see cref="HitObject"/>s until its start time is reached.
++        /// </summary>
++        /// <param name="hitObject">The <see cref="HitObject"/> to test.</param>
++        private static bool hitObjectCanBlockFutureHits(DrawableHitObject hitObject)
++            => hitObject is DrawableHitCircle;
+     }
+ }
 diff --git a/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs b/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs
 index 092b2bc01c..6674a509d3 100644
 --- a/osu.Game.Tests/Visual/Editing/TestSceneEditorSamplePlayback.cs
@@ -1111,10 +1983,10 @@ index 90a2f63faa..4ab444b646 100644
                  preloadSamples(nestedObject);
 diff --git a/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs b/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
 new file mode 100644
-index 0000000000..71b01748f8
+index 0000000000..65ea4a7e69
 --- /dev/null
 +++ b/osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,233 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
@@ -1228,40 +2100,47 @@ index 0000000000..71b01748f8
 +
 +            double aggregateVolume = audioContainer.AggregateVolume.Value;
 +
-+            foreach (var sampleInfo in samples)
++            if (samples is IList<HitSampleInfo> sampleList)
 +            {
-+                if (appliedArray != null)
-+                    appliedArray[appliedIndex++] = sampleInfo;
-+                else
-+                    appliedList?.Add(sampleInfo);
-+
-+                if (playbackDisabled)
-+                    continue;
-+
-+                double volume = Math.Max(sampleInfo.Volume, minimumSampleVolume) / 100.0;
-+                if (aggregateVolume * volume <= 0)
-+                    continue;
-+
-+                ISample? sample = getOrResolveSample(sampleInfo);
-+                if (sample == null)
-+                    continue;
-+
-+                var channel = sample.GetChannel();
-+                audioContainer.AttachChannel(channel);
-+                channel.Volume.Value = volume;
-+                channel.Balance.Value = balance;
-+
-+                if (frequency != 1)
-+                    channel.Frequency.Value = frequency;
-+
-+                channel.Play();
-+                PlayedCount++;
++                for (int i = 0; i < sampleList.Count; i++)
++                    playSample(sampleList[i], appliedArray, appliedList, ref appliedIndex, playbackDisabled, aggregateVolume, balance, frequency, minimumSampleVolume);
++            }
++            else
++            {
++                foreach (var sampleInfo in samples)
++                    playSample(sampleInfo, appliedArray, appliedList, ref appliedIndex, playbackDisabled, aggregateVolume, balance, frequency, minimumSampleVolume);
 +            }
 +
 +            if (appliedArray != null)
 +                gameplayState!.ApplySamples(appliedArray);
 +            else if (appliedList != null)
 +                gameplayState!.ApplySamples(appliedList.Count == 0 ? Array.Empty<ISampleInfo>() : appliedList.ToArray());
++        }
++
++        private void playSample(HitSampleInfo sampleInfo, ISampleInfo[]? appliedArray, List<ISampleInfo>? appliedList, ref int appliedIndex,
++                                bool playbackDisabled, double aggregateVolume, double balance, double frequency, int minimumSampleVolume)
++        {
++            if (appliedArray != null)
++                appliedArray[appliedIndex++] = sampleInfo;
++            else
++                appliedList?.Add(sampleInfo);
++
++            if (playbackDisabled)
++                return;
++
++            double volume = Math.Max(sampleInfo.Volume, minimumSampleVolume) / 100.0;
++            if (aggregateVolume * volume <= 0)
++                return;
++
++            ISample? sample = getOrResolveSample(sampleInfo);
++            if (sample == null)
++                return;
++
++            var channel = sample.GetChannel();
++            audioContainer.AttachChannel(channel);
++            channel.ApplyInitialAdjustments(volume, balance, frequency);
++            channel.Play();
++            PlayedCount++;
 +        }
 +
 +        private ISample? getOrResolveSample(ISampleInfo sampleInfo)
@@ -1341,6 +2220,3 @@ index 0000000000..71b01748f8
 +        }
 +    }
 +}
--- 
-2.56.1
-
