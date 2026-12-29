@@ -1,0 +1,279 @@
+From f7918fbf5f638455161832560c5811ad1a53b3d7 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:08:06 +0200
+Subject: [PATCH] Audio: lower native latency across CoreAudio, AAudio, WASAPI,
+ and PipeWire
+
+---
+ src/audio/aaudio/SDL_aaudio.c       | 24 +++++++++------
+ src/audio/aaudio/SDL_aaudiofuncs.h  |  2 +-
+ src/audio/coreaudio/SDL_coreaudio.m | 33 +++++++++++++++++++-
+ src/audio/pipewire/SDL_pipewire.c   | 11 +++++++
+ src/audio/wasapi/SDL_wasapi.c       | 48 +++++++++++++++--------------
+ 5 files changed, 83 insertions(+), 35 deletions(-)
+
+diff --git a/src/audio/aaudio/SDL_aaudio.c b/src/audio/aaudio/SDL_aaudio.c
+index 6e92dce..3eb4ff0 100644
+--- a/src/audio/aaudio/SDL_aaudio.c
++++ b/src/audio/aaudio/SDL_aaudio.c
+@@ -106,11 +106,13 @@ static aaudio_data_callback_result_t AAUDIO_dataCallback(AAudioStream *stream, v
+     struct SDL_PrivateAudioData *hidden = device->hidden;
+     size_t framesize = SDL_AUDIO_FRAMESIZE(device->spec);
+     size_t callback_bytes = numFrames * framesize;
++    size_t processed_bytes = __atomic_load_n(&hidden->processed_bytes, __ATOMIC_ACQUIRE);
++    size_t current_callback_bytes = hidden->callback_bytes;
+     size_t available_bytes;
+     if (device->recording) {
+-        available_bytes = hidden->mixbuf_bytes - (hidden->callback_bytes - hidden->processed_bytes);
++        available_bytes = hidden->mixbuf_bytes - (current_callback_bytes - processed_bytes);
+     } else {
+-        available_bytes = (hidden->processed_bytes - hidden->callback_bytes);
++        available_bytes = (processed_bytes - current_callback_bytes);
+     }
+     size_t size = SDL_min(available_bytes, callback_bytes);
+     size_t offset = hidden->callback_offset;
+@@ -131,9 +133,8 @@ static aaudio_data_callback_result_t AAUDIO_dataCallback(AAudioStream *stream, v
+             SDL_memcpy(&hidden->mixbuf[0], &input[partial], end);
+         }
+ 
+-        SDL_MemoryBarrierRelease();
+         hidden->callback_offset = end;
+-        hidden->callback_bytes += size;
++        __atomic_store_n(&hidden->callback_bytes, current_callback_bytes + size, __ATOMIC_RELEASE);
+ 
+         if (size < callback_bytes) {
+             LOGI("Audio recording overflow, dropped %zu frames", (callback_bytes - size) / framesize);
+@@ -143,7 +144,6 @@ static aaudio_data_callback_result_t AAUDIO_dataCallback(AAudioStream *stream, v
+ 
+ //LOGI("Playing %zu frames, %zu available, %zu max (%zu written, %zu read)", callback_bytes / framesize, available_bytes / framesize, hidden->mixbuf_bytes / framesize, hidden->processed_bytes / framesize, hidden->callback_bytes / framesize);
+ 
+-        SDL_MemoryBarrierAcquire();
+         if (offset <= end) {
+             SDL_memcpy(output, &hidden->mixbuf[offset], size);
+         } else {
+@@ -151,8 +151,9 @@ static aaudio_data_callback_result_t AAUDIO_dataCallback(AAudioStream *stream, v
+             SDL_memcpy(&output[0], &hidden->mixbuf[offset], partial);
+             SDL_memcpy(&output[partial], &hidden->mixbuf[0], end);
+         }
++
+         hidden->callback_offset = end;
+-        hidden->callback_bytes += size;
++        __atomic_store_n(&hidden->callback_bytes, current_callback_bytes + size, __ATOMIC_RELEASE);
+ 
+         if (size < callback_bytes) {
+             LOGI("Audio playback underflow, missed %zu frames", (callback_bytes - size) / framesize);
+@@ -253,9 +254,8 @@ static bool AAUDIO_PlayDevice(SDL_AudioDevice *device, const Uint8 *buffer, int
+             return false;  // oh well, we went down hard.
+         }
+     } else {
+-        SDL_MemoryBarrierRelease();
+         hidden->processed_offset = (hidden->processed_offset + buflen) % hidden->mixbuf_bytes;
+-        hidden->processed_bytes += buflen;
++        __atomic_store_n(&hidden->processed_bytes, hidden->processed_bytes + buflen, __ATOMIC_RELEASE);
+     }
+     return true;
+ }
+@@ -275,10 +275,10 @@ static int AAUDIO_RecordDevice(SDL_AudioDevice *device, void *buffer, int buflen
+     }
+ 
+     SDL_assert(buflen == device->buffer_size);  // If this isn't true, we need to change semaphore trigger logic and account for wrapping copies here
+-    SDL_MemoryBarrierAcquire();
++    (void)__atomic_load_n(&hidden->callback_bytes, __ATOMIC_ACQUIRE);
+     SDL_memcpy(buffer, &hidden->mixbuf[hidden->processed_offset], buflen);
+     hidden->processed_offset = (hidden->processed_offset + buflen) % hidden->mixbuf_bytes;
+-    hidden->processed_bytes += buflen;
++    __atomic_store_n(&hidden->processed_bytes, hidden->processed_bytes + buflen, __ATOMIC_RELEASE);
+     return buflen;
+ }
+ 
+@@ -386,6 +386,10 @@ static bool BuildAAudioStream(SDL_AudioDevice *device)
+     if (SDL_GetHintBoolean(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, true)) {
+         SDL_Log("Low latency audio enabled");
+         ctx.AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
++        if (!recording && ctx.AAudioStreamBuilder_setSharingMode && SDL_GetAndroidSDKVersion() >= 29) {
++            // Request exclusive MMAP mode on Android 10+; AAudio falls back to SHARED automatically if unavailable.
++            ctx.AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
++        }
+     } else {
+         SDL_Log("Low latency audio disabled");
+     }
+diff --git a/src/audio/aaudio/SDL_aaudiofuncs.h b/src/audio/aaudio/SDL_aaudiofuncs.h
+index e70338a..4ca51d2 100644
+--- a/src/audio/aaudio/SDL_aaudiofuncs.h
++++ b/src/audio/aaudio/SDL_aaudiofuncs.h
+@@ -33,7 +33,7 @@ SDL_PROC(void, AAudioStreamBuilder_setSampleRate, (AAudioStreamBuilder * builder
+ SDL_PROC(void, AAudioStreamBuilder_setChannelCount, (AAudioStreamBuilder * builder, int32_t channelCount))
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSamplesPerFrame, (AAudioStreamBuilder * builder, int32_t samplesPerFrame))
+ SDL_PROC(void, AAudioStreamBuilder_setFormat, (AAudioStreamBuilder * builder, aaudio_format_t format))
+-SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSharingMode, (AAudioStreamBuilder * builder, aaudio_sharing_mode_t sharingMode))
++SDL_PROC_OPTIONAL(void, AAudioStreamBuilder_setSharingMode, (AAudioStreamBuilder * builder, aaudio_sharing_mode_t sharingMode))
+ SDL_PROC(void, AAudioStreamBuilder_setDirection, (AAudioStreamBuilder * builder, aaudio_direction_t direction))
+ SDL_PROC(void, AAudioStreamBuilder_setBufferCapacityInFrames, (AAudioStreamBuilder * builder, int32_t numFrames))
+ SDL_PROC(void, AAudioStreamBuilder_setPerformanceMode, (AAudioStreamBuilder * builder, aaudio_performance_mode_t mode))
+diff --git a/src/audio/coreaudio/SDL_coreaudio.m b/src/audio/coreaudio/SDL_coreaudio.m
+index 23902df..d83bc42 100644
+--- a/src/audio/coreaudio/SDL_coreaudio.m
++++ b/src/audio/coreaudio/SDL_coreaudio.m
+@@ -961,7 +961,38 @@ static bool PrepareAudioQueue(SDL_AudioDevice *device)
+     // See conversation in #8192 for details.
+     int numAudioBuffers = 3;
+     const double msecs = (device->sample_frames / ((double)device->spec.freq)) * 1000.0;
+-    if (msecs < MINIMUM_AUDIO_BUFFER_TIME_MS) { // use more buffers if we have a VERY small sample set.
++
++    bool low_latency_wired = false;
++    #ifdef MACOSX_COREAUDIO
++    const char *frames_hint = SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
++    if (!recording && frames_hint != NULL && SDL_atoi(frames_hint) > 0) {
++        const AudioObjectPropertyAddress transport_prop = {
++            kAudioDevicePropertyTransportType,
++            kAudioObjectPropertyScopeGlobal,
++            kAudioObjectPropertyElementMain
++        };
++        UInt32 transport = 0;
++        UInt32 transport_size = sizeof(transport);
++        if (AudioObjectGetPropertyData(device->hidden->deviceID, &transport_prop, 0, NULL, &transport_size, &transport) == noErr) {
++            switch (transport) {
++            case kAudioDeviceTransportTypeBuiltIn:
++            case kAudioDeviceTransportTypeUSB:
++            case kAudioDeviceTransportTypePCI:
++            case kAudioDeviceTransportTypeFireWire:
++            case kAudioDeviceTransportTypeThunderbolt:
++            case kAudioDeviceTransportTypeDisplayPort:
++            case kAudioDeviceTransportTypeHDMI:
++            case kAudioDeviceTransportTypeAVB:
++                low_latency_wired = true;
++                break;
++            default:
++                break;
++            }
++        }
++    }
++    #endif
++
++    if (!low_latency_wired && msecs < MINIMUM_AUDIO_BUFFER_TIME_MS) { // use more buffers if we have a VERY small sample set.
+         numAudioBuffers = ((int)SDL_ceil(MINIMUM_AUDIO_BUFFER_TIME_MS / msecs) * 2);
+     }
+ 
+diff --git a/src/audio/pipewire/SDL_pipewire.c b/src/audio/pipewire/SDL_pipewire.c
+index f9ae360..0017a58 100644
+--- a/src/audio/pipewire/SDL_pipewire.c
++++ b/src/audio/pipewire/SDL_pipewire.c
+@@ -1025,6 +1025,17 @@ static Uint8 *PIPEWIRE_GetDeviceBuf(SDL_AudioDevice *device, int *buffer_size)
+         return NULL;
+     }
+ 
++#if PW_CHECK_VERSION(0, 3, 49)
++    if (pw_buf->requested > 0 && *buffer_size > 0) {
++        const Uint64 req_bytes = pw_buf->requested * (Uint64)device->hidden->stride;
++        const Uint32 max_bytes = spa_buf->datas[0].maxsize;
++        const Uint32 clamped = (Uint32)SDL_min(req_bytes, (Uint64)max_bytes);
++        if (clamped > 0 && (int)clamped < *buffer_size) {
++            *buffer_size = (int)clamped;
++        }
++    }
++#endif
++
+     device->hidden->pw_buf = pw_buf;
+     return (Uint8 *) spa_buf->datas[0].data;
+ }
+diff --git a/src/audio/wasapi/SDL_wasapi.c b/src/audio/wasapi/SDL_wasapi.c
+index 54957f4..f50f298 100644
+--- a/src/audio/wasapi/SDL_wasapi.c
++++ b/src/audio/wasapi/SDL_wasapi.c
+@@ -730,18 +730,6 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+ 
+     DWORD streamflags = 0;
+ 
+-    /* we've gotten reports that WASAPI's resampler introduces distortions, but in the short term
+-       it fixes some other WASAPI-specific quirks we haven't quite tracked down.
+-       Refer to bug #6326 for the immediate concern. */
+-#if 1
+-    // favor WASAPI's resampler over our own
+-    if ((DWORD)device->spec.freq != waveformat->nSamplesPerSec) {
+-        streamflags |= (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY);
+-        waveformat->nSamplesPerSec = device->spec.freq;
+-        waveformat->nAvgBytesPerSec = waveformat->nSamplesPerSec * waveformat->nChannels * (waveformat->wBitsPerSample / 8);
+-    }
+-#endif
+-
+     newspec.freq = waveformat->nSamplesPerSec;
+ 
+     if (device->recording && device->hidden->isplayback) {
+@@ -762,25 +750,20 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+         SDL_zero(audioProps);
+         audioProps.a.cbSize = sizeof(audioProps);
+ 
+-// Setting AudioCategory_GameChat breaks audio on several devices, including Behringer U-PHORIA UM2 and RODE NT-USB Mini.
+-// We'll disable this for now until we understand more about what's happening.
+-#if 0
++        // Setting AudioCategory_GameChat breaks audio on several devices, including Behringer U-PHORIA UM2 and RODE NT-USB Mini.
++        // Keep GameChat disabled, but honor Game, Communications, Movie, and Media stream roles.
+         const char *hint = SDL_GetHint(SDL_HINT_AUDIO_DEVICE_STREAM_ROLE);
+         if (hint && *hint) {
+             if (SDL_strcasecmp(hint, "Communications") == 0) {
+                 audioProps.a.eCategory = AudioCategory_Communications;
+             } else if (SDL_strcasecmp(hint, "Game") == 0) {
+-                // We'll add support for GameEffects as distinct from GameMedia later when we add stream roles
+                 audioProps.a.eCategory = AudioCategory_GameEffects;
+-            } else if (SDL_strcasecmp(hint, "GameChat") == 0) {
+-                audioProps.a.eCategory = AudioCategory_GameChat;
+             } else if (SDL_strcasecmp(hint, "Movie") == 0) {
+                 audioProps.a.eCategory = AudioCategory_Movie;
+             } else if (SDL_strcasecmp(hint, "Media") == 0) {
+                 audioProps.a.eCategory = AudioCategory_Media;
+             }
+         }
+-#endif
+ 
+         if (WIN_IsWindows81OrGreater() &&
+             SDL_GetHintBoolean(SDL_HINT_AUDIO_DEVICE_RAW_STREAM, false)) {
+@@ -799,7 +782,9 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+ #endif
+ 
+ #ifdef __IAudioClient3_INTERFACE_DEFINED__
+-    // Try querying IAudioClient3 if sharemode is AUDCLNT_SHAREMODE_SHARED
++    // Try querying IAudioClient3 if sharemode is AUDCLNT_SHAREMODE_SHARED.
++    // Must use the unmodified native mix format without AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
++    // otherwise IAudioClient3 rejects the request and falls back to the 10 ms legacy path.
+     if (sharemode == AUDCLNT_SHAREMODE_SHARED) {
+         IAudioClient3 *client3 = NULL;
+         ret = IAudioClient_QueryInterface(client, &SDL_IID_IAudioClient3, (void **)&client3);
+@@ -810,9 +795,13 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+             UINT32 max_period_in_frames = 0;
+             ret = IAudioClient3_GetSharedModeEnginePeriod(client3, waveformat,
+                                                           &default_period_in_frames, &fundamental_period_in_frames, &min_period_in_frames, &max_period_in_frames);
+-            if (SUCCEEDED(ret)) {
++            if (SUCCEEDED(ret) && fundamental_period_in_frames > 0) {
++                double target_frames = (double)device->sample_frames;
++                if (device->spec.freq > 0 && (DWORD)device->spec.freq != waveformat->nSamplesPerSec) {
++                    target_frames = (target_frames * waveformat->nSamplesPerSec) / device->spec.freq;
++                }
+                 // IAudioClient3_InitializeSharedAudioStream only accepts the integral multiple of fundamental_period_in_frames
+-                UINT32 period_in_frames = fundamental_period_in_frames * (UINT32)SDL_round((double)device->sample_frames / fundamental_period_in_frames);
++                UINT32 period_in_frames = fundamental_period_in_frames * (UINT32)SDL_round(target_frames / fundamental_period_in_frames);
+                 period_in_frames = SDL_clamp(period_in_frames, min_period_in_frames, max_period_in_frames);
+ 
+                 ret = IAudioClient3_InitializeSharedAudioStream(client3, streamflags, period_in_frames, waveformat, NULL);
+@@ -827,8 +816,21 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+     }
+ #endif
+ 
+-    if (!iaudioclient3_initialized)
++    if (!iaudioclient3_initialized) {
++        /* we've gotten reports that WASAPI's resampler introduces distortions, but in the short term
++           it fixes some other WASAPI-specific quirks we haven't quite tracked down.
++           Refer to bug #6326 for the immediate concern. */
++#if 1
++        // favor WASAPI's resampler over our own on the legacy IAudioClient fallback path
++        if ((DWORD)device->spec.freq != waveformat->nSamplesPerSec) {
++            streamflags |= (AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY);
++            waveformat->nSamplesPerSec = device->spec.freq;
++            waveformat->nAvgBytesPerSec = waveformat->nSamplesPerSec * waveformat->nChannels * (waveformat->wBitsPerSample / 8);
++            newspec.freq = waveformat->nSamplesPerSec;
++        }
++#endif
+         ret = IAudioClient_Initialize(client, sharemode, streamflags, 0, 0, waveformat, NULL);
++    }
+ 
+     if (FAILED(ret)) {
+         return WIN_SetErrorFromHRESULT("WASAPI can't initialize audio client", ret);
