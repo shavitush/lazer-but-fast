@@ -1,0 +1,81 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>14.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RollForward>LatestMajor</RollForward>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1902;NU1903</WarningsNotAsErrors>
+    <IsPackable>false</IsPackable>
+    <OsuPath Condition="'$(OsuPath)' == ''">$(MSBuildThisFileDirectory)../../../osu</OsuPath>
+    <OsuPath>$([System.IO.Path]::GetFullPath('$(OsuPath)'))</OsuPath>
+    <FrameworkPath Condition="'$(FrameworkPath)' != ''">$([System.IO.Path]::GetFullPath('$(FrameworkPath)'))</FrameworkPath>
+    <ApplicationManifest Condition="Exists('$(OsuPath)/app.manifest')">$(OsuPath)/app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="Exists('$(OsuPath)/osu.Game/Performance/PerformanceExperimentBinding.cs')">
+    <DefineConstants>$(DefineConstants);LAZER_BUT_FAST</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(OsuPath)/osu.Game/osu.Game.csproj" />
+    <ProjectReference Include="$(OsuPath)/osu.Game.Rulesets.Osu/osu.Game.Rulesets.Osu.csproj" />
+    <ProjectReference Include="$(OsuPath)/osu.Game.Rulesets.Taiko/osu.Game.Rulesets.Taiko.csproj" />
+    <ProjectReference Include="$(OsuPath)/osu.Game.Rulesets.Catch/osu.Game.Rulesets.Catch.csproj" />
+    <ProjectReference Include="$(OsuPath)/osu.Game.Rulesets.Mania/osu.Game.Rulesets.Mania.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LazerBench.Tests" />
+  </ItemGroup>
+
+  <Target Name="_ValidateBenchmarkPaths" BeforeTargets="PrepareForBuild;Restore">
+    <Error Condition="!Exists('$(OsuPath)/osu.Game/osu.Game.csproj')"
+           Text="OsuPath '$(OsuPath)' does not contain osu.Game/osu.Game.csproj. Pass -p:OsuPath=/path/to/osu." />
+    <Error Condition="'$(FrameworkPath)' != '' and !Exists('$(FrameworkPath)/osu.Framework/osu.Framework.csproj')"
+           Text="FrameworkPath '$(FrameworkPath)' does not contain osu.Framework/osu.Framework.csproj." />
+  </Target>
+
+  <Target Name="_VerifyResolvedFramework" AfterTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <_ResolvedFrameworkAssemblies Include="@(ReferencePath)" Condition="'%(ReferencePath.Filename)' == 'osu.Framework'" />
+    </ItemGroup>
+    <Error Condition="'@(_ResolvedFrameworkAssemblies->Count())' != '1'"
+           Text="Expected exactly one resolved osu.Framework assembly, found @(_ResolvedFrameworkAssemblies->Count()): @(_ResolvedFrameworkAssemblies)." />
+    <PropertyGroup>
+      <_ResolvedFrameworkPath>%(_ResolvedFrameworkAssemblies.FullPath)</_ResolvedFrameworkPath>
+      <_ResolvedFrameworkSourceProj>%(_ResolvedFrameworkAssemblies.MSBuildSourceProjectFile)</_ResolvedFrameworkSourceProj>
+      <_ResolvedFrameworkInNuGet>$([System.String]::Copy('$(_ResolvedFrameworkPath)').ToLowerInvariant().Contains('ppy.osu.framework'))</_ResolvedFrameworkInNuGet>
+      <_ExpectedFrameworkProj Condition="'$(FrameworkPath)' != ''">$([System.IO.Path]::GetFullPath('$(FrameworkPath)/osu.Framework/osu.Framework.csproj'))</_ExpectedFrameworkProj>
+      <_ActualFrameworkProj Condition="'$(_ResolvedFrameworkSourceProj)' != ''">$([System.IO.Path]::GetFullPath('$(_ResolvedFrameworkSourceProj)'))</_ActualFrameworkProj>
+    </PropertyGroup>
+    <Error Condition="'$(FrameworkPath)' != '' and '$(_ResolvedFrameworkInNuGet)' == 'True'"
+           Text="FrameworkPath='$(FrameworkPath)' was specified, but osu.Game still resolved NuGet ppy.osu.Framework ($(_ResolvedFrameworkPath)). Pass -p:CustomAfterMicrosoftCommonTargets=$(MSBuildThisFileDirectory)Framework.targets." />
+    <Error Condition="'$(FrameworkPath)' != '' and '$(_ActualFrameworkProj)' != '' and '$(_ActualFrameworkProj)' != '$(_ExpectedFrameworkProj)'"
+           Text="FrameworkPath='$(FrameworkPath)' was specified, but osu.Game resolved a different local framework project: '$(_ActualFrameworkProj)' (expected '$(_ExpectedFrameworkProj)'). Pass -p:CustomAfterMicrosoftCommonTargets=$(MSBuildThisFileDirectory)Framework.targets." />
+  </Target>
+
+  <Target Name="_CollectGitMetadata" BeforeTargets="GetAssemblyAttributes">
+    <Exec Command="git -C &quot;$(OsuPath)&quot; rev-parse --short=12 HEAD" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_OsuGitCommit" />
+    </Exec>
+    <PropertyGroup>
+      <_OsuGameCsprojText Condition="Exists('$(OsuPath)/osu.Game/osu.Game.csproj')">$([System.IO.File]::ReadAllText('$(OsuPath)/osu.Game/osu.Game.csproj'))</_OsuGameCsprojText>
+      <_OsuGameUsesLocalFramework>$([System.String]::Copy('$(_OsuGameCsprojText)').Contains('osu.Framework.csproj'))</_OsuGameUsesLocalFramework>
+      <_EffectiveFrameworkDir Condition="'$(FrameworkPath)' != ''">$(FrameworkPath)</_EffectiveFrameworkDir>
+      <_EffectiveFrameworkDir Condition="'$(_EffectiveFrameworkDir)' == '' and '$(_OsuGameUsesLocalFramework)' == 'True' and Exists('$(OsuPath)/../osu-framework/osu.Framework/osu.Framework.csproj')">$([System.IO.Path]::GetFullPath('$(OsuPath)/../osu-framework'))</_EffectiveFrameworkDir>
+    </PropertyGroup>
+    <Exec Condition="'$(_EffectiveFrameworkDir)' != ''" Command="git -C &quot;$(_EffectiveFrameworkDir)&quot; rev-parse --short=12 HEAD" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_FrameworkGitCommit" />
+    </Exec>
+    <ItemGroup>
+      <AssemblyMetadata Include="OsuPath" Value="$(OsuPath)" />
+      <AssemblyMetadata Include="OsuGitCommit" Value="$(_OsuGitCommit)" />
+      <AssemblyMetadata Include="FrameworkGitCommit" Value="$(_FrameworkGitCommit)" />
+      <AssemblyMetadata Include="PatchedToggles" Value="true" Condition="Exists('$(OsuPath)/osu.Game/Performance/PerformanceExperimentBinding.cs')" />
+      <AssemblyMetadata Include="PatchedToggles" Value="false" Condition="!Exists('$(OsuPath)/osu.Game/Performance/PerformanceExperimentBinding.cs')" />
+    </ItemGroup>
+  </Target>
+</Project>

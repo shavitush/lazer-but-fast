@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <EmbeddedResourceUseDependentUponConvention>false</EmbeddedResourceUseDependentUponConvention>
+    <_LazerBenchFrameworkProj Condition="'$(FrameworkPath)' != ''">$([System.IO.Path]::GetFullPath('$(FrameworkPath)/osu.Framework/osu.Framework.csproj'))</_LazerBenchFrameworkProj>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(_LazerBenchFrameworkProj)') and
+                        ('@(PackageReference->AnyHaveMetadataValue(&quot;Identity&quot;, &quot;ppy.osu.Framework&quot;))' == 'true' or
+                         '@(ProjectReference->AnyHaveMetadataValue(&quot;Filename&quot;, &quot;osu.Framework&quot;))' == 'true')">
+    <PackageReference Remove="ppy.osu.Framework" />
+    <ProjectReference Remove="@(ProjectReference->WithMetadataValue('Filename', 'osu.Framework'))" />
+    <ProjectReference Include="$(_LazerBenchFrameworkProj)" />
+  </ItemGroup>
+</Project>

@@ -54,48 +54,40 @@ Use `-p:RuntimeIdentifier=android-x64` for `x86_64` emulator builds, and run `to
 
 ## Benchmarks
 
-### Gameplay
+Interleaved A/B results from `LazerBench` (upstream vs patched. MultiThreaded, Unlimited frame limiter, Argon skin, 2s warmup, 8s measurement). See [benchmarks/README.md](benchmarks/README.md) for more info and repro instructions.
 
-Benched for 15 seconds.
+### Linux (i9-13900K, Radeon RX 9070 XT, 1280x720, GL/OpenGL vs SdlGpu/Vulkan)
 
-| Ruleset | Steady allocations | Map-start allocations | Map-start GCs | Steady vertex buffer overflows |
+| Scene | Update | Draw | Draw p99 (ms) | Alloc (MB) |
 | --- | --- | --- | --- | --- |
-| osu | 3.1 to 1.5 MB/s | 126 to 56 MB | 8 to 4 | 839 to 0 |
-| taiko | 2.9 to 1.9 MB/s | 115 to 54 MB | 8 to 4 | 0 to 0 |
-| catch | 11.2 to 1.5 MB/s | 123 to 49 MB | 7 to 4 | 0 to 0 |
-| mania | 2.0 to 1.7 MB/s | 130 to 57 MB | 9 to 4 | 9,221 to 3 |
+| `osu` | 4,377 -> 11,384 (+160%) | 2,729 -> 11,129 (+308%) | 0.65 -> 0.15 (-78%) | 28.1 -> 15.2 (-46%) |
+| `taiko` | 2,455 -> 7,154 (+191%) | 2,355 -> 7,150 (+204%) | 0.73 -> 0.17 (-77%) | 29.2 -> 6.4 (-78%) |
+| `catch` | 3,782 -> 7,966 (+111%) | 3,404 -> 7,962 (+134%) | 0.69 -> 0.16 (-77%) | 316.6 -> 10.2 (-97%) |
+| `mania` | 2,349 -> 7,613 (+224%) | 2,119 -> 7,604 (+259%) | 0.74 -> 0.16 (-79%) | 23.6 -> 6.8 (-71%) |
+| `ui-stress` | 2,727 -> 3,665 (+34%) | 1,369 -> 3,379 (+147%) | 1.06 -> 0.41 (-62%) | 0.0 -> 0.0 |
+| `storyboard` | 371 -> 395,634 | 367 -> 5,861 (+1,497%) | 3.65 -> 0.23 (-94%) | 11.6 -> 0.0 (-100%) |
+| `carousel` | 2,504 -> 16,527 (+560%) | 1,439 -> 12,279 (+754%) | 7.16 -> 0.15 (-98%) | 3,429.3 -> 14.2 (-99.6%) |
 
-(yes, it was THAT bad)
+### macOS (Apple M4 Pro, macOS 26.6.2, 2560x1440 Retina, Veldrid/Metal vs SdlGpu/Metal)
 
-### Song Select
+Note: on Metal, Veldrid blocks at 120 Hz (ProMotion) even with vsync off, which severely limits draw FPS there. We use mailbox presentation for Metal which fixes that.
 
-Benched on my own setup (107k maps) for 15 seconds. "Scrub" refers to right-clicking in the screen and dragging around.
-
-- No stutters/stalls/GC pauses when hitting F2/random.
-- Scrub FPS increased from 323 to 1001 on the Update thread and from 307 to 991 on the Draw thread.
-- Scrub allocs decreased from 1,122 MB to 24 MB.
-- Peak alive panels in the song select container dropped from 2,478 to 20.
-
-### Renderer (SDL_GPU vs. Veldrid)
-
-Benched on Linux (AMD RADV/unlimited/multi-threaded) with the other patches as the baseline vs SDL_GPU/Vulkan, using SDL3 window thread swapchain presentation:
-
-| Scene | GLRenderer/OpenGL | Veldrid/OpenGL | Veldrid/Vulkan | Deferred/Vulkan | SDL_GPU/Vulkan |
-| --- | --- | --- | --- | --- | --- |
-| `ui-stress` | 2,334 FPS (1,319 1% low) | 1,742 FPS (1,111 1% low) | 1,836 FPS (1,589 1% low) | 1,913 FPS (1,707 1% low) | **3,034 FPS (1,978 1% low)** |
-| `osu-gameplay` | 2,447 FPS (1,277 1% low) | 1,264 FPS (593 1% low) | 1,536 FPS (816 1% low) | 2,016 FPS (631 1% low) | **3,675 FPS (2,202 1% low)** |
-| `mania-gameplay` | 1,803 FPS (1,146 1% low) | 743 FPS (456 1% low) | 907 FPS (524 1% low) | 2,169 FPS (311 1% low) | **2,600 FPS (1,561 1% low)** |
-
-As in, all other patches from the patchset are enabled *except* for the renderer. You can expect significantly worse 1% lows across the UI, and gameplay across all rulesets (especially mania) on upstream lazer; and even more so if you're on Windows.
-
-SDL_GPU/Vulkan beats the fastest Veldrid renderer by 30%-50% on mean FPS and 36%-72% on 1% lows. It also beats Veldrid Vulkan by 65%-187% on mean FPS.
+| Scene | Update | Draw | Draw p99 (ms) | Alloc (MB) |
+| --- | --- | --- | --- | --- |
+| `osu` | 5,354 -> 9,702 (+81%) | 122 -> 5,521 (+4,432%) | 12.01 -> 2.32 (-81%) | 26.1 -> 13.3 (-49%) |
+| `taiko` | 3,022 -> 6,242 (+107%) | 127 -> 5,133 (+3,950%) | 11.25 -> 1.10 (-90%) | 21.2 -> 6.1 (-71%) |
+| `catch` | 4,404 -> 6,991 (+59%) | 116 -> 5,841 (+4,956%) | 11.70 -> 1.05 (-91%) | 370.7 -> 9.3 (-98%) |
+| `mania` | 2,927 -> 6,727 (+130%) | 122 -> 5,041 (+4,039%) | 11.35 -> 2.35 (-79%) | 24.0 -> 6.4 (-73%) |
+| `ui-stress` | 3,896 -> 5,089 (+31%) | 113 -> 578 (+413%) | 12.13 -> 3.78 (-69%) | 0.1 -> 0.0 (-97%) |
+| `storyboard` | 552 -> 384,860 | 127 -> 460 (+262%) | 11.25 -> 6.16 (-45%) | 11.7 -> 0.0 (-100%) |
+| `carousel` | 3,568 -> 16,867 (+373%) | 118 -> 5,195 (+4,307%) | 18.00 -> 2.32 (-87%) | 855.0 -> 14.5 (-98.3%) |
 
 Renderers:
 
 - Windows: Direct3D 12 (now default) and Vulkan
 - Linux: Vulkan
 - macOS: Metal (now default) and Vulkan (MoltenVK)
-- Android: Vulkan (API 24+, `arm64-v8a` and `x86_64`)
+- Android: Vulkan
 
 ## Patches
 
