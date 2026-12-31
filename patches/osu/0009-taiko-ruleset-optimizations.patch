@@ -1,4 +1,4 @@
-From 1c429d62583346b2ea0ffb332ef6d8d834e44774 Mon Sep 17 00:00:00 2001
+From 79bb5b9108ac322c2d24d0555e17bf6512ba0cc5 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:03 +0200
 Subject: [PATCH] Taiko: reuse pooled drawable pieces and replace masked Argon
@@ -6,33 +6,38 @@ Subject: [PATCH] Taiko: reuse pooled drawable pieces and replace masked Argon
 
 Reuse pooled piece instances across Taiko hit, drumroll, and swell drawables with clean skin invalidation, and replace masked Argon ring and circle containers with hollow FastCircle.
 ---
- .../Objects/Drawables/DrawableDrumRoll.cs     | 35 ++++++++++--
+ .../Objects/Drawables/DrawableDrumRoll.cs     | 19 ++--
  .../Objects/Drawables/DrawableDrumRollTick.cs |  3 +-
- .../Objects/Drawables/DrawableHit.cs          | 56 ++++++++++++++++---
- .../Drawables/DrawableTaikoHitObject.cs       |  6 +-
- .../DrawableTaikoStrongableHitObject.cs       |  1 -
- .../Skinning/Argon/ArgonCentreCirclePiece.cs  | 13 +----
- .../Skinning/Argon/ArgonCirclePiece.cs        | 47 +++++++++++++++-
- .../Skinning/Argon/ArgonRimCirclePiece.cs     | 13 +----
- .../Skinning/Argon/RingPiece.cs               | 22 ++++----
- .../Skinning/Default/DefaultSwell.cs          |  5 ++
+ .../Objects/Drawables/DrawableHit.cs          | 87 ++++++++++++++---
+ .../Drawables/DrawableTaikoHitObject.cs       | 35 +++++--
+ .../DrawableTaikoStrongableHitObject.cs       |  3 +-
+ .../Skinning/Argon/ArgonCentreCirclePiece.cs  | 13 +--
+ .../Skinning/Argon/ArgonCirclePiece.cs        | 47 ++++++++-
+ .../Skinning/Argon/ArgonRimCirclePiece.cs     | 13 +--
+ .../Skinning/Argon/ArgonTickPiece.cs          | 49 ++++++----
+ .../Skinning/Argon/RingPiece.cs               | 22 ++---
+ .../Skinning/Default/DefaultSwell.cs          |  5 +
+ .../Skinning/Legacy/LegacyCirclePiece.cs      | 96 +++++++++++++------
  .../Skinning/Legacy/LegacySwell.cs            |  3 +
- 11 files changed, 147 insertions(+), 57 deletions(-)
+ .../Skinning/Legacy/LegacyTaikoScroller.cs    | 26 ++++-
+ 14 files changed, 302 insertions(+), 119 deletions(-)
 
 diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs
-index f4dc1f18bd..23efa5693d 100644
+index f4dc1f18bd..b970127e79 100644
 --- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs
 +++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableDrumRoll.cs
-@@ -41,6 +41,7 @@ public partial class DrawableDrumRoll : DrawableTaikoStrongableHitObject<DrumRol
+@@ -78,14 +78,23 @@ protected override void LoadComplete()
+             OnNewResult += onNewResult;
+         }
  
-         private readonly Container tickContainer;
-         private SkinnableDrawable headPiece;
-+        private readonly SkinnableDrawable[] cachedHeadPieces = new SkinnableDrawable[2];
- 
-         private Color4 colourIdle;
-         private Color4 colourEngaged;
-@@ -80,17 +81,41 @@ protected override void LoadComplete()
- 
++        protected override void PreloadPieces()
++        {
++            base.PreloadPieces();
++
++            if (headPiece == null)
++                Content.Add(headPiece = createHeadPiece());
++        }
++
          protected override void RecreatePieces()
          {
 -            if (headPiece != null)
@@ -43,40 +48,12 @@ index f4dc1f18bd..23efa5693d 100644
              base.RecreatePieces();
  
 -            Content.Add(headPiece = createHeadPiece());
-+            int headKey = HitObject.IsStrong ? 1 : 0;
-+            if (headPiece != cachedHeadPieces[headKey] || headPiece == null)
-+            {
-+                if (headPiece != null && headPiece.Parent == Content)
-+                    Content.Remove(headPiece, false);
-+
-+                headPiece = cachedHeadPieces[headKey] ??= createHeadPiece();
-+                Content.Add(headPiece);
-+            }
++            if (headPiece == null)
++                Content.Add(headPiece = createHeadPiece());
  
              updateColour();
              Height = HitObject.IsStrong ? TaikoStrongableHitObject.DEFAULT_STRONG_SIZE : TaikoHitObject.DEFAULT_SIZE;
-         }
- 
-+        protected override void Dispose(bool isDisposing)
-+        {
-+            base.Dispose(isDisposing);
-+
-+            if (isDisposing)
-+            {
-+                for (int i = 0; i < cachedHeadPieces.Length; i++)
-+                {
-+                    var piece = cachedHeadPieces[i];
-+                    if (piece != null && piece != headPiece && piece.Parent == null)
-+                        piece.Dispose();
-+                    cachedHeadPieces[i] = null;
-+                }
-+            }
-+        }
-+
-         protected override void OnFree()
-         {
-             base.OnFree();
-@@ -190,9 +215,7 @@ private void updateColour(double fadeDuration = 0)
+@@ -190,9 +199,7 @@ private void updateColour(double fadeDuration = 0)
  
              if (fadeDuration == 0)
              {
@@ -102,22 +79,23 @@ index 0f0e2e849c..455c017c94 100644
  
          protected override void CheckForResult(bool userTriggered, double timeOffset)
 diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs
-index 4bf762a510..90f7c636e7 100644
+index 4bf762a510..a927012ad8 100644
 --- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs
 +++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableHit.cs
-@@ -43,6 +43,11 @@ public TaikoAction? HitAction
+@@ -43,6 +43,12 @@ public TaikoAction? HitAction
          private readonly Bindable<bool> hitAnimations = new Bindable<bool>(true);
          private readonly Bindable<HitType> type = new Bindable<HitType>();
  
 +        private static readonly TaikoAction[] centre_actions = { TaikoAction.LeftCentre, TaikoAction.RightCentre };
 +        private static readonly TaikoAction[] rim_actions = { TaikoAction.LeftRim, TaikoAction.RightRim };
 +
-+        private readonly SkinnableDrawable[] cachedPieces = new SkinnableDrawable[4];
++        private SkinnableDrawable centrePiece;
++        private SkinnableDrawable rimPiece;
 +
          private bool validActionPressed;
          private double? lastPressHandleTime;
  
-@@ -67,7 +72,6 @@ private void load()
+@@ -67,16 +73,75 @@ private void load()
          protected override void OnApply()
          {
              type.BindTo(HitObject.TypeBindable);
@@ -125,8 +103,40 @@ index 4bf762a510..90f7c636e7 100644
              type.BindValueChanged(_ => Scheduler.AddOnce(RecreatePieces));
  
              base.OnApply();
-@@ -75,8 +79,30 @@ protected override void OnApply()
+         }
  
++        protected override void PreloadPieces()
++        {
++            if (IsInPool || HitObject == null)
++            {
++                if (centrePiece == null)
++                    Content.Add(centrePiece = createPiece(HitType.Centre));
++
++                if (rimPiece == null)
++                {
++                    rimPiece = createPiece(HitType.Rim);
++                    rimPiece.Alpha = 0;
++                    Content.Add(rimPiece);
++                }
++
++                MainPiece ??= centrePiece;
++                return;
++            }
++
++            if (HitObject.Type == HitType.Centre)
++            {
++                if (centrePiece == null)
++                    Content.Add(centrePiece = createPiece(HitType.Centre));
++                MainPiece = centrePiece;
++            }
++            else
++            {
++                if (rimPiece == null)
++                    Content.Add(rimPiece = createPiece(HitType.Rim));
++                MainPiece = rimPiece;
++            }
++        }
++
          protected override void RecreatePieces()
          {
 -            updateActionsFromType();
@@ -134,31 +144,37 @@ index 4bf762a510..90f7c636e7 100644
 +            if (HitObject == null)
 +                return;
 +
-+            HitActions = HitObject.Type == HitType.Centre ? centre_actions : rim_actions;
++            bool isRim = HitObject.Type == HitType.Rim;
++            HitActions = isRim ? rim_actions : centre_actions;
 +
-+            int key = (HitObject.Type == HitType.Rim ? 2 : 0) | (HitObject.IsStrong ? 1 : 0);
++            SkinnableDrawable targetPiece;
 +
-+            if (MainPiece == null || MainPiece != cachedPieces[key])
++            if (isRim)
 +            {
-+                if (MainPiece != null && MainPiece.Parent == Content)
-+                    Content.Remove(MainPiece, false);
-+
-+                MainPiece = cachedPieces[key] ??= CreateMainPiece();
-+
-+                if (MainPiece != null)
-+                    Content.Add(MainPiece);
++                if (rimPiece == null)
++                    Content.Add(rimPiece = createPiece(HitType.Rim));
++                targetPiece = rimPiece;
++            }
++            else
++            {
++                if (centrePiece == null)
++                    Content.Add(centrePiece = createPiece(HitType.Centre));
++                targetPiece = centrePiece;
 +            }
 +
-+            if (MainPiece != null)
-+            {
-+                MainPiece.ClearTransforms();
-+                MainPiece.X = 0;
-+            }
++            MainPiece = targetPiece;
++            MainPiece.ClearTransforms();
++            MainPiece.X = 0;
++
++            if (centrePiece != null)
++                centrePiece.Alpha = isRim ? 0 : 1;
++            if (rimPiece != null)
++                rimPiece.Alpha = isRim ? 1 : 0;
 +
              Size = new Vector2(HitObject.IsStrong ? TaikoStrongableHitObject.DEFAULT_STRONG_SIZE : TaikoHitObject.DEFAULT_SIZE);
          }
  
-@@ -89,18 +115,32 @@ protected override void OnFree()
+@@ -89,21 +154,21 @@ protected override void OnFree()
  
              UnproxyContent();
  
@@ -175,43 +191,62 @@ index 4bf762a510..90f7c636e7 100644
          }
  
 -        private void updateActionsFromType()
-+        protected override void Dispose(bool isDisposing)
-         {
+-        {
 -            HitActions =
 -                HitObject.Type == HitType.Centre
 -                    ? new[] { TaikoAction.LeftCentre, TaikoAction.RightCentre }
 -                    : new[] { TaikoAction.LeftRim, TaikoAction.RightRim };
-+            base.Dispose(isDisposing);
-+
-+            if (isDisposing)
-+            {
-+                for (int i = 0; i < cachedPieces.Length; i++)
-+                {
-+                    var piece = cachedPieces[i];
-+                    if (piece != null && piece != MainPiece && piece.Parent == null)
-+                        piece.Dispose();
-+                    cachedPieces[i] = null;
-+                }
-+            }
-         }
+-        }
++        protected override SkinnableDrawable CreateMainPiece() => createPiece(HitObject?.Type ?? HitType.Centre);
  
-         protected override SkinnableDrawable CreateMainPiece() => HitObject.Type == HitType.Centre
+-        protected override SkinnableDrawable CreateMainPiece() => HitObject.Type == HitType.Centre
++        private static SkinnableDrawable createPiece(HitType hitType) => hitType == HitType.Centre
+             ? new SkinnableDrawable(new TaikoSkinComponentLookup(TaikoSkinComponents.CentreHit), _ => new CentreHitCirclePiece(), confineMode: ConfineMode.ScaleToFit)
+             : new SkinnableDrawable(new TaikoSkinComponentLookup(TaikoSkinComponents.RimHit), _ => new RimHitCirclePiece(), confineMode: ConfineMode.ScaleToFit);
+ 
 diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs
-index b47e8a9d58..deca6f51d1 100644
+index b47e8a9d58..de9eb7f659 100644
 --- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs
 +++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoHitObject.cs
-@@ -148,14 +148,16 @@ protected override void OnApply()
-         {
-             base.OnApply();
+@@ -6,6 +6,8 @@
+ using System.Collections.Generic;
+ using System.Linq;
+ using JetBrains.Annotations;
++using osu.Framework.Allocation;
++using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Primitives;
+@@ -124,6 +126,9 @@ private partial class ProxiedContentContainer : Container
  
--            // TODO: THIS CANNOT BE HERE, it makes pooling pointless (see https://github.com/ppy/osu/issues/21072).
-             RecreatePieces();
+         // osu!taiko hitsounds are managed by the drum (see DrumSampleTriggerSource).
+         public sealed override IEnumerable<HitSampleInfo> GetSamples() => Enumerable.Empty<HitSampleInfo>();
++
++        [CanBeNull]
++        internal virtual IBindable<bool> IsStrongBindable => null;
+     }
+ 
+     public abstract partial class DrawableTaikoHitObject<TObject> : DrawableTaikoHitObject
+@@ -144,18 +149,19 @@ protected DrawableTaikoHitObject([CanBeNull] TObject hitObject)
+             RelativeSizeAxes = Axes.Both;
          }
  
+-        protected override void OnApply()
++        [BackgroundDependencyLoader]
++        private void load()
+         {
+-            base.OnApply();
+-
+-            // TODO: THIS CANNOT BE HERE, it makes pooling pointless (see https://github.com/ppy/osu/issues/21072).
+-            RecreatePieces();
++            PreloadPieces();
+         }
+ 
+-        protected virtual void RecreatePieces()
 +        /// <summary>
-+        /// Ensures pieces match the current <see cref="HitObject"/>, reusing existing pieces when possible.
++        /// Pre-creates skinnable pieces during background loading so pool reuse avoids Update-thread resource loads.
 +        /// </summary>
-         protected virtual void RecreatePieces()
++        protected virtual void PreloadPieces()
          {
              if (MainPiece != null)
 -                Content.Remove(MainPiece, true);
@@ -219,11 +254,42 @@ index b47e8a9d58..deca6f51d1 100644
  
              MainPiece = CreateMainPiece();
  
+@@ -163,6 +169,21 @@ protected virtual void RecreatePieces()
+                 Content.Add(MainPiece);
+         }
+ 
++        protected override void OnApply()
++        {
++            base.OnApply();
++
++            RecreatePieces();
++        }
++
++        /// <summary>
++        /// Ensures pieces match the current <see cref="HitObject"/>, reusing existing pieces when possible.
++        /// </summary>
++        protected virtual void RecreatePieces()
++        {
++            PreloadPieces();
++        }
++
+         [CanBeNull]
+         protected abstract SkinnableDrawable CreateMainPiece();
+     }
 diff --git a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs
-index 7c3ff4f27e..aad3771bc3 100644
+index 7c3ff4f27e..9895b9cdfb 100644
 --- a/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs
 +++ b/osu.Game.Rulesets.Taiko/Objects/Drawables/DrawableTaikoStrongableHitObject.cs
-@@ -28,7 +28,6 @@ protected DrawableTaikoStrongableHitObject([CanBeNull] TObject hitObject)
+@@ -17,6 +17,8 @@ public abstract partial class DrawableTaikoStrongableHitObject<TObject, TStrongN
+     {
+         private readonly Bindable<bool> isStrong = new BindableBool();
+ 
++        internal override IBindable<bool> IsStrongBindable => isStrong;
++
+         private readonly Container<DrawableStrongNestedHit> strongHitContainer;
+ 
+         protected DrawableTaikoStrongableHitObject([CanBeNull] TObject hitObject)
+@@ -28,7 +30,6 @@ protected DrawableTaikoStrongableHitObject([CanBeNull] TObject hitObject)
          protected override void OnApply()
          {
              isStrong.BindTo(HitObject.IsStrongBindable);
@@ -386,6 +452,80 @@ index b32326a90f..a86de1d5d5 100644
          }
      }
  }
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonTickPiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonTickPiece.cs
+index 5baa320201..7bda390ef9 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonTickPiece.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Argon/ArgonTickPiece.cs
+@@ -18,6 +18,9 @@ public partial class ArgonTickPiece : CompositeDrawable
+     {
+         private readonly Bindable<bool> isFirstTick = new Bindable<bool>();
+ 
++        private Circle firstTickCircle = null!;
++        private SpriteIcon subsequentTickIcon = null!;
++
+         public ArgonTickPiece()
+         {
+             const float tick_size = 1 / TaikoHitObject.DEFAULT_SIZE * ArgonCirclePiece.ICON_SIZE;
+@@ -33,6 +36,30 @@ public ArgonTickPiece()
+         [Resolved]
+         private DrawableHitObject drawableHitObject { get; set; } = null!;
+ 
++        [BackgroundDependencyLoader]
++        private void load()
++        {
++            InternalChildren = new Drawable[]
++            {
++                firstTickCircle = new Circle
++                {
++                    Anchor = Anchor.Centre,
++                    Origin = Anchor.Centre,
++                    RelativeSizeAxes = Axes.Both,
++                    Alpha = 0,
++                },
++                subsequentTickIcon = new SpriteIcon
++                {
++                    Anchor = Anchor.Centre,
++                    Origin = Anchor.Centre,
++                    RelativeSizeAxes = Axes.Both,
++                    Icon = FontAwesome.Solid.AngleLeft,
++                    Scale = new Vector2(0.8f, 1),
++                    Alpha = 0,
++                }
++            };
++        }
++
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+@@ -42,26 +69,8 @@ protected override void LoadComplete()
+ 
+             isFirstTick.BindValueChanged(first =>
+             {
+-                if (first.NewValue)
+-                {
+-                    InternalChild = new Circle
+-                    {
+-                        Anchor = Anchor.Centre,
+-                        Origin = Anchor.Centre,
+-                        RelativeSizeAxes = Axes.Both
+-                    };
+-                }
+-                else
+-                {
+-                    InternalChild = new SpriteIcon
+-                    {
+-                        Anchor = Anchor.Centre,
+-                        Origin = Anchor.Centre,
+-                        RelativeSizeAxes = Axes.Both,
+-                        Icon = FontAwesome.Solid.AngleLeft,
+-                        Scale = new Vector2(0.8f, 1)
+-                    };
+-                }
++                firstTickCircle.Alpha = first.NewValue ? 1 : 0;
++                subsequentTickIcon.Alpha = first.NewValue ? 0 : 1;
+             }, true);
+         }
+     }
 diff --git a/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs
 index 719c1c36fa..1a6c73a419 100644
 --- a/osu.Game.Rulesets.Taiko/Skinning/Argon/RingPiece.cs
@@ -455,6 +595,172 @@ index ac72ba73b8..7d603e3506 100644
  
                  const double ring_appear_offset = 100;
  
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyCirclePiece.cs b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyCirclePiece.cs
+index dbc8718f02..ae4f95cda2 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyCirclePiece.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyCirclePiece.cs
+@@ -13,6 +13,7 @@
+ using osu.Game.Graphics;
+ using osu.Game.Rulesets.Objects.Drawables;
+ using osu.Game.Rulesets.Taiko.Objects;
++using osu.Game.Rulesets.Taiko.Objects.Drawables;
+ using osu.Game.Screens.Play;
+ using osu.Game.Skinning;
+ using osuTK;
+@@ -25,15 +26,26 @@ public partial class LegacyCirclePiece : CompositeDrawable, IHasAccentColour
+         private static readonly Vector2 circle_piece_size = new Vector2(128);
+         private static readonly Vector2 max_circle_sprite_size = new Vector2(160);
+ 
+-        private Drawable backgroundLayer = null!;
+-        private Drawable? foregroundLayer;
++        private Container normalContainer = null!;
++        private Drawable normalBackgroundLayer = null!;
++        private Drawable? normalForegroundLayer;
++
++        private Container bigContainer = null!;
++        private Drawable bigBackgroundLayer = null!;
++        private Drawable? bigForegroundLayer;
++
++        private readonly IBindable<bool> isStrong = new BindableBool();
+ 
+         private Bindable<int> currentCombo { get; } = new BindableInt();
+ 
+         private int animationFrame;
+ 
++        private Container activeContainer => isStrong.Value ? bigContainer : normalContainer;
++        private Drawable activeBackgroundLayer => isStrong.Value ? bigBackgroundLayer : normalBackgroundLayer;
++        private Drawable? activeForegroundLayer => isStrong.Value ? bigForegroundLayer : normalForegroundLayer;
++
+         // required for editor blueprints (not sure why these circle pieces are zero size).
+-        public override Quad ScreenSpaceDrawQuad => backgroundLayer.ScreenSpaceDrawQuad;
++        public override Quad ScreenSpaceDrawQuad => activeBackgroundLayer.ScreenSpaceDrawQuad;
+ 
+         private TimingControlPoint timingPoint = TimingControlPoint.DEFAULT;
+ 
+@@ -48,45 +60,59 @@ public LegacyCirclePiece()
+         [BackgroundDependencyLoader]
+         private void load(ISkinSource skin, DrawableHitObject drawableHitObject, IBeatSyncProvider? beatSyncProvider)
+         {
+-            Drawable? getDrawableFor(string lookup, bool animatable)
+-            {
+-                const string normal_hit = "taikohit";
+-                const string big_hit = "taikobig";
+-
+-                string prefix = ((drawableHitObject.HitObject as TaikoStrongableHitObject)?.IsStrong ?? false) ? big_hit : normal_hit;
++            const string normal_hit = "taikohit";
++            const string big_hit = "taikobig";
+ 
++            Drawable? getDrawableFor(string prefix, string lookup, bool animatable)
++            {
+                 return skin.GetAnimation($"{prefix}{lookup}", animatable, false, maxSize: max_circle_sprite_size) ??
+                        // fallback to regular size if "big" version doesn't exist.
+-                       skin.GetAnimation($"{normal_hit}{lookup}", animatable, false, maxSize: max_circle_sprite_size);
++                       (prefix != normal_hit ? skin.GetAnimation($"{normal_hit}{lookup}", animatable, false, maxSize: max_circle_sprite_size) : null);
+             }
+ 
+-            // backgroundLayer is guaranteed to exist due to the pre-check in TaikoLegacySkinTransformer.
+-            AddInternal(backgroundLayer = new LegacyKiaiFlashingDrawable(() => getDrawableFor("circle", false))
++            Container createLayerSet(string prefix, out Drawable background, out Drawable? foreground)
+             {
+-                Anchor = Anchor.Centre,
+-                Origin = Anchor.Centre
+-            });
++                var container = new Container { RelativeSizeAxes = Axes.Both };
+ 
+-            foregroundLayer = getDrawableFor("circleoverlay", true);
++                // backgroundLayer is guaranteed to exist due to the pre-check in TaikoLegacySkinTransformer.
++                container.Add(background = new LegacyKiaiFlashingDrawable(() => getDrawableFor(prefix, "circle", false))
++                {
++                    Anchor = Anchor.Centre,
++                    Origin = Anchor.Centre
++                });
+ 
+-            if (foregroundLayer != null)
+-            {
+-                foregroundLayer.Anchor = Anchor.Centre;
+-                foregroundLayer.Origin = Anchor.Centre;
++                foreground = getDrawableFor(prefix, "circleoverlay", true);
++
++                if (foreground != null)
++                {
++                    foreground.Anchor = Anchor.Centre;
++                    foreground.Origin = Anchor.Centre;
++
++                    // Animations in taiko skins are used in a custom way (>150 combo and animating in time with beat).
++                    // For now just stop at first frame for sanity.
++                    if (foreground is IFramedAnimation animatedForegroundLayer)
++                        animatedForegroundLayer.Stop();
+ 
+-                // Animations in taiko skins are used in a custom way (>150 combo and animating in time with beat).
+-                // For now just stop at first frame for sanity.
+-                if (foregroundLayer is IFramedAnimation animatedForegroundLayer)
+-                    animatedForegroundLayer.Stop();
++                    container.Add(foreground);
++                }
+ 
+-                AddInternal(foregroundLayer);
++                return container;
+             }
+ 
++            AddInternal(normalContainer = createLayerSet(normal_hit, out normalBackgroundLayer, out normalForegroundLayer));
++            AddInternal(bigContainer = createLayerSet(big_hit, out bigBackgroundLayer, out bigForegroundLayer));
++            bigContainer.Alpha = 0;
++
+             drawableHitObject.StartTimeBindable.BindValueChanged(startTime =>
+             {
+                 timingPoint = beatSyncProvider?.ControlPoints?.TimingPointAt(startTime.NewValue) ?? TimingControlPoint.DEFAULT;
+             }, true);
+ 
++            if (drawableHitObject is DrawableTaikoHitObject taikoDrawable && taikoDrawable.IsStrongBindable != null)
++                isStrong.BindTo(taikoDrawable.IsStrongBindable);
++            else if (drawableHitObject.HitObject is TaikoStrongableHitObject strongHitObject)
++                isStrong.BindTo(strongHitObject.IsStrongBindable);
++
+             if (gameplayState != null)
+                 currentCombo.BindTo(gameplayState.ScoreProcessor.Combo);
+         }
+@@ -94,6 +120,13 @@ private void load(ISkinSource skin, DrawableHitObject drawableHitObject, IBeatSy
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
++
++            isStrong.BindValueChanged(strong =>
++            {
++                normalContainer.Alpha = strong.NewValue ? 0 : 1;
++                bigContainer.Alpha = strong.NewValue ? 1 : 0;
++            }, true);
++
+             updateAccentColour();
+         }
+ 
+@@ -103,10 +136,12 @@ protected override void Update()
+ 
+             // Not all skins (including the default osu-stable) have similar sizes for "hitcircle" and "hitcircleoverlay".
+             // This ensures they are scaled relative to each other but also match the expected DrawableHit size.
+-            foreach (var c in InternalChildren)
+-                c.Scale = new Vector2(DrawHeight / circle_piece_size.Y);
++            float scale = DrawHeight / circle_piece_size.Y;
+ 
+-            if (foregroundLayer is IFramedAnimation animatedForegroundLayer)
++            foreach (var c in activeContainer.Children)
++                c.Scale = new Vector2(scale);
++
++            if (activeForegroundLayer is IFramedAnimation animatedForegroundLayer)
+                 animateForegroundLayer(animatedForegroundLayer);
+         }
+ 
+@@ -150,7 +185,10 @@ public Color4 AccentColour
+ 
+         private void updateAccentColour()
+         {
+-            backgroundLayer.Colour = LegacyColourCompatibility.DisallowZeroAlpha(accentColour);
++            var colour = LegacyColourCompatibility.DisallowZeroAlpha(accentColour);
++
++            normalBackgroundLayer.Colour = colour;
++            bigBackgroundLayer.Colour = colour;
+         }
+     }
+ }
 diff --git a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs
 index 9f1b692984..e999d50e7c 100644
 --- a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacySwell.cs
@@ -469,3 +775,85 @@ index 9f1b692984..e999d50e7c 100644
                      remainingHitsText.Text = $"{swell.RequiredHits}";
                      samplePlayed = false;
                  }
+diff --git a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyTaikoScroller.cs b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyTaikoScroller.cs
+index 2964473f89..7d69de7a74 100644
+--- a/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyTaikoScroller.cs
++++ b/osu.Game.Rulesets.Taiko/Skinning/Legacy/LegacyTaikoScroller.cs
+@@ -7,6 +7,7 @@
+ using osu.Framework.Graphics;
+ using osu.Framework.Graphics.Containers;
+ using osu.Framework.Graphics.Sprites;
++using osu.Framework.Graphics.Textures;
+ using osu.Game.Rulesets.Judgements;
+ using osu.Game.Rulesets.Scoring;
+ using osu.Game.Screens.Play;
+@@ -19,14 +20,20 @@ public partial class LegacyTaikoScroller : CompositeDrawable
+     {
+         public Bindable<JudgementResult> LastResult = new Bindable<JudgementResult>();
+ 
++        private Texture? passingTexture;
++        private Texture? failingTexture;
++
+         public LegacyTaikoScroller()
+         {
+             RelativeSizeAxes = Axes.Both;
+         }
+ 
+         [BackgroundDependencyLoader(true)]
+-        private void load(GameplayState? gameplayState)
++        private void load(GameplayState? gameplayState, ISkinSource skin)
+         {
++            passingTexture = skin.GetTexture("taiko-slider");
++            failingTexture = skin.GetTexture("taiko-slider-fail");
++
+             if (gameplayState != null)
+                 ((IBindable<JudgementResult>)LastResult).BindTo(gameplayState.LastJudgementResult);
+         }
+@@ -62,7 +69,7 @@ protected override void Update()
+             // ensure we have enough sprites
+             if (!InternalChildren.Any()
+                 || InternalChildren.First().ScreenSpaceDrawQuad.Width * InternalChildren.Count < ScreenSpaceDrawQuad.Width * 2)
+-                AddInternal(new ScrollerSprite { Passing = passing });
++                AddInternal(new ScrollerSprite(passingTexture, failingTexture) { Passing = passing });
+ 
+             var first = InternalChildren.First();
+             var last = InternalChildren.Last();
+@@ -89,9 +96,18 @@ protected override void Update()
+ 
+         private partial class ScrollerSprite : CompositeDrawable
+         {
++            private readonly Texture? passingTexture;
++            private readonly Texture? failingTexture;
++
+             private Sprite passingSprite = null!;
+             private Sprite failingSprite = null!;
+ 
++            public ScrollerSprite(Texture? passingTexture, Texture? failingTexture)
++            {
++                this.passingTexture = passingTexture;
++                this.failingTexture = failingTexture;
++            }
++
+             private bool passing = true;
+ 
+             public bool Passing
+@@ -110,7 +126,7 @@ public bool Passing
+             }
+ 
+             [BackgroundDependencyLoader]
+-            private void load(ISkinSource skin)
++            private void load()
+             {
+                 AutoSizeAxes = Axes.X;
+                 RelativeSizeAxes = Axes.Y;
+@@ -119,8 +135,8 @@ private void load(ISkinSource skin)
+ 
+                 InternalChildren = new Drawable[]
+                 {
+-                    passingSprite = new Sprite { Texture = skin.GetTexture("taiko-slider") },
+-                    failingSprite = new Sprite { Texture = skin.GetTexture("taiko-slider-fail"), Alpha = 0 },
++                    passingSprite = new Sprite { Texture = passingTexture },
++                    failingSprite = new Sprite { Texture = failingTexture, Alpha = 0 },
+                 };
+ 
+                 updatePassing();

@@ -1,4 +1,4 @@
-From 2914c411210bade9c89f1a1e168e94540102bdb2 Mon Sep 17 00:00:00 2001
+From ff69abc68cdcdb43a653e21d82b37a7f9b22be3d Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:03 +0200
 Subject: [PATCH] Mania: hold note layout, FastCircle Argon pieces, hit policy,
@@ -11,6 +11,7 @@ Subject: [PATCH] Mania: hold note layout, FastCircle Argon pieces, hit policy,
  .../Objects/Drawables/DrawableHoldNote.cs     | 193 +++++----
  .../Objects/Drawables/DrawableHoldNoteHead.cs |   2 +
  .../Objects/Drawables/DrawableHoldNoteTail.cs |   2 +
+ osu.Game.Rulesets.Mania/Objects/HoldNote.cs   |   2 +
  .../Skinning/Argon/ArgonHoldBodyPiece.cs      |  10 +-
  .../Skinning/Argon/ArgonHoldNoteHeadPiece.cs  |   2 +-
  .../Argon/ArgonHoldNoteHittingLayer.cs        |   5 +-
@@ -24,7 +25,7 @@ Subject: [PATCH] Mania: hold note layout, FastCircle Argon pieces, hit policy,
  .../UI/OrderedHitPolicy.cs                    |  29 +-
  osu.Game/Rulesets/UI/HitObjectContainer.cs    |  71 +++
  .../Algorithms/SequentialScrollAlgorithm.cs   |  56 ++-
- 17 files changed, 1027 insertions(+), 335 deletions(-)
+ 18 files changed, 1029 insertions(+), 335 deletions(-)
  create mode 100644 osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
 
 diff --git a/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs b/osu.Game.Rulesets.Mania.Tests/TestSceneHoldNoteOptimizations.cs
@@ -796,6 +797,19 @@ index f435fcacb3..e8475a2aa1 100644
          public override bool OnPressed(KeyBindingPressEvent<ManiaAction> e) => false; // Handled by the hold note
  
          public override void OnReleased(KeyBindingReleaseEvent<ManiaAction> e)
+diff --git a/osu.Game.Rulesets.Mania/Objects/HoldNote.cs b/osu.Game.Rulesets.Mania/Objects/HoldNote.cs
+index a722c00495..61e8b2039a 100644
+--- a/osu.Game.Rulesets.Mania/Objects/HoldNote.cs
++++ b/osu.Game.Rulesets.Mania/Objects/HoldNote.cs
+@@ -86,6 +86,8 @@ public override int Column
+         /// </summary>
+         public bool PlaySlidingSamples { get; init; }
+ 
++        public override IList<HitSampleInfo> AuxiliarySamples => PlaySlidingSamples ? CreateSlidingSamples() : base.AuxiliarySamples;
++
+         public override double MaximumJudgementOffset => Tail.MaximumJudgementOffset;
+ 
+         protected override void CreateNestedHitObjects(CancellationToken cancellationToken)
 diff --git a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs b/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs
 index b0a14d27ab..8d57e65b25 100644
 --- a/osu.Game.Rulesets.Mania/Skinning/Argon/ArgonHoldBodyPiece.cs

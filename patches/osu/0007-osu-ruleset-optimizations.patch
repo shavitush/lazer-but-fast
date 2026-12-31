@@ -1,4 +1,4 @@
-From 2fa66dbad8a665f806ec20849b29362a348856ad Mon Sep 17 00:00:00 2001
+From db379726222567d8fbe38539c26709f14e5facb2 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:02 +0200
 Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
@@ -22,7 +22,7 @@ Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
  .../Skinning/SnakingSliderBody.cs             |  16 +
  .../UI/Cursor/CursorTrail.cs                  | 398 ++++++++++++++----
  osu.Game.Rulesets.Osu/UI/LegacyHitPolicy.cs   |  42 +-
- osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs      | 129 +++++-
+ osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs      | 135 +++++-
  .../UI/StartTimeOrderedHitPolicy.cs           |  52 +--
  .../Editing/TestSceneEditorSamplePlayback.cs  |  12 +-
  .../Rulesets/Judgements/DrawableJudgement.cs  |  11 +
@@ -30,7 +30,7 @@ Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
  osu.Game/Rulesets/UI/JudgementContainer.cs    |  48 ++-
  osu.Game/Rulesets/UI/Playfield.cs             |  12 +-
  .../Rulesets/UI/PlayfieldHitSamplePlayer.cs   | 233 ++++++++++
- 22 files changed, 1259 insertions(+), 221 deletions(-)
+ 22 files changed, 1264 insertions(+), 222 deletions(-)
  create mode 100644 osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs
  create mode 100644 osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
 
@@ -1360,7 +1360,7 @@ index daf498581e..04609b4f5c 100644
              return Math.Abs(hitObject.HitObject.StartTime - time) < hittableRange ? ClickAction.Hit : ClickAction.Shake;
          }
 diff --git a/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs b/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
-index e379c44314..7f75fe87ab 100644
+index e379c44314..d08bed29c2 100644
 --- a/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
 +++ b/osu.Game.Rulesets.Osu/UI/OsuPlayfield.cs
 @@ -2,6 +2,7 @@
@@ -1371,7 +1371,15 @@ index e379c44314..7f75fe87ab 100644
  using System.Diagnostics;
  using System.Diagnostics.CodeAnalysis;
  using System.Linq;
-@@ -69,10 +70,12 @@ public OsuPlayfield()
+@@ -22,6 +23,7 @@
+ using osu.Game.Rulesets.Osu.UI.Cursor;
+ using osu.Game.Rulesets.Scoring;
+ using osu.Game.Rulesets.UI;
++using osu.Game.Skinning;
+ using osuTK;
+ 
+ namespace osu.Game.Rulesets.Osu.UI
+@@ -69,10 +71,12 @@ public OsuPlayfield()
                  FollowPoints = new FollowPointRenderer { RelativeSizeAxes = Axes.Both },
                  judgementLayer = new JudgementContainer<DrawableOsuJudgement> { RelativeSizeAxes = Axes.Both },
                  HitObjectContainer,
@@ -1385,7 +1393,7 @@ index e379c44314..7f75fe87ab 100644
              HitPolicy = new StartTimeOrderedHitPolicy();
  
              AddInternal(judgementPooler = new JudgementPooler<DrawableOsuJudgement>(new[]
-@@ -85,7 +88,7 @@ public OsuPlayfield()
+@@ -85,7 +89,7 @@ public OsuPlayfield()
                  HitResult.SliderTailHit,
                  HitResult.LargeTickMiss,
                  HitResult.IgnoreMiss,
@@ -1394,7 +1402,7 @@ index e379c44314..7f75fe87ab 100644
  
              NewResult += onNewResult;
          }
-@@ -126,9 +129,12 @@ private void onDrawableHitObjectLoaded(Drawable drawable)
+@@ -126,38 +130,39 @@ private void onDrawableHitObjectLoaded(Drawable drawable)
              }
          }
  
@@ -1409,7 +1417,15 @@ index e379c44314..7f75fe87ab 100644
          }
  
          [BackgroundDependencyLoader]
-@@ -140,24 +146,19 @@ private void load(OsuRulesetConfigManager? config, IBeatmap? beatmap)
+-        private void load(OsuRulesetConfigManager? config, IBeatmap? beatmap)
++        private void load(OsuRulesetConfigManager? config, IBeatmap? beatmap, ISkinSource? skin)
+         {
+             config?.BindWith(OsuRulesetSetting.PlayfieldBorderStyle, playfieldBorder.PlayfieldBorderStyle);
+ 
++            // Pooled DrawableSliderTick defers visual creation until a tick nears the viewport; pre-warm the skin texture off-thread here.
++            skin?.GetDrawableComponent(new OsuSkinComponentLookup(OsuSkinComponents.SliderScorePoint))?.Dispose();
++
+             var osuBeatmap = (OsuBeatmap?)beatmap;
  
              RegisterPool<HitCircle, DrawableHitCircle>(20, 100);
  
@@ -1444,7 +1460,7 @@ index e379c44314..7f75fe87ab 100644
  
              RegisterPool<Spinner, DrawableSpinner>(2, 20);
              RegisterPool<SpinnerTick, DrawableSpinnerTick>(10, 200);
-@@ -194,6 +195,9 @@ private void onNewResult(DrawableHitObject judgedObject, JudgementResult result)
+@@ -194,6 +199,9 @@ private void onNewResult(DrawableHitObject judgedObject, JudgementResult result)
              if (!judgedObject.DisplayResult || !DisplayJudgements.Value)
                  return;
  
@@ -1454,7 +1470,7 @@ index e379c44314..7f75fe87ab 100644
              var explosion = judgementPooler.Get(result.Type, doj => doj.Apply(result, judgedObject));
  
              if (explosion == null)
-@@ -201,9 +205,84 @@ private void onNewResult(DrawableHitObject judgedObject, JudgementResult result)
+@@ -201,9 +209,84 @@ private void onNewResult(DrawableHitObject judgedObject, JudgementResult result)
  
              judgementLayer.Add(explosion);
  
@@ -1542,7 +1558,7 @@ index e379c44314..7f75fe87ab 100644
          }
  
          public override bool ReceivePositionalInputAt(Vector2 screenSpacePos) => HitObjectContainer.ReceivePositionalInputAt(screenSpacePos);
-@@ -222,6 +301,12 @@ private partial class ProxyContainer : LifetimeManagementContainer
+@@ -222,6 +305,12 @@ private partial class ProxyContainer : LifetimeManagementContainer
              public void Add(Drawable proxy) => AddInternal(proxy);
          }
  

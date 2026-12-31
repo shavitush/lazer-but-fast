@@ -1,4 +1,4 @@
-From d1a1f74abbe5309155867b5827cfa1d7943f12cb Mon Sep 17 00:00:00 2001
+From 4f2cd864f1f72347e96b9fcfe0aa0e98243d6fb6 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:02 +0200
 Subject: [PATCH] HUD: batched hit error meters, Argon health display cache,
@@ -15,6 +15,7 @@ Subject: [PATCH] HUD: batched hit error meters, Argon health display cache,
  .../UserInterface/PercentageCounter.cs        |  16 +-
  .../Graphics/UserInterface/ScoreCounter.cs    |  15 +-
  .../Graphics/UserInterface/SegmentedGraph.cs  | 119 +++--
+ osu.Game/Rulesets/UI/ModIcon.cs               |   2 +-
  .../Screens/Play/FailAnimationContainer.cs    |  30 +-
  .../Screens/Play/HUD/ArgonAccuracyCounter.cs  |  85 +++-
  .../Screens/Play/HUD/ArgonHealthDisplay.cs    |  27 +-
@@ -25,9 +26,11 @@ Subject: [PATCH] HUD: batched hit error meters, Argon health display cache,
  .../HUD/HitErrorMeters/ColourHitErrorMeter.cs |  34 +-
  .../Play/HUD/HitErrorMeters/HitErrorMeter.cs  |  52 ++-
  .../HitErrorMeters/LegacyBarHitErrorMeter.cs  | 222 +++++++--
+ .../Screens/Play/HUD/KeyCounterDisplay.cs     |  22 +-
  osu.Game/Screens/Play/HUD/SongProgressInfo.cs |  12 +-
- osu.Game/Screens/Play/HUDOverlay.cs           |  41 ++
- 18 files changed, 1288 insertions(+), 290 deletions(-)
+ osu.Game/Screens/Play/HUDOverlay.cs           |  52 ++-
+ osu.Game/Skinning/LegacyKeyCounterDisplay.cs  |  13 +-
+ 21 files changed, 1324 insertions(+), 302 deletions(-)
 
 diff --git a/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs b/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs
 index cde132c4e1..5500eb90c7 100644
@@ -740,6 +743,19 @@ index 9f467687a4..10f2bd19b0 100644
  
              private readonly SegmentInfo?[] pendingSegments;
  
+diff --git a/osu.Game/Rulesets/UI/ModIcon.cs b/osu.Game/Rulesets/UI/ModIcon.cs
+index 79cf073a42..1621134a1a 100644
+--- a/osu.Game/Rulesets/UI/ModIcon.cs
++++ b/osu.Game/Rulesets/UI/ModIcon.cs
+@@ -174,7 +174,7 @@ private void load(TextureStore textures)
+                             // height is divided by 135 rather than by 100, because this entire component is square-sized.
+                             Width = 131 / 135f,
+                             Height = 92 / 135f,
+-                            Icon = FontAwesome.Solid.Question
++                            Icon = mod.Icon ?? FontAwesome.Solid.Question
+                         },
+                         adjustmentMarker = new Container
+                         {
 diff --git a/osu.Game/Screens/Play/FailAnimationContainer.cs b/osu.Game/Screens/Play/FailAnimationContainer.cs
 index 303d46fcf0..af793429ae 100644
 --- a/osu.Game/Screens/Play/FailAnimationContainer.cs
@@ -2320,6 +2336,51 @@ index e448a0760d..75b4e55868 100644
              }
          }
      }
+diff --git a/osu.Game/Screens/Play/HUD/KeyCounterDisplay.cs b/osu.Game/Screens/Play/HUD/KeyCounterDisplay.cs
+index 390aa3f68d..e9e429aa04 100644
+--- a/osu.Game/Screens/Play/HUD/KeyCounterDisplay.cs
++++ b/osu.Game/Screens/Play/HUD/KeyCounterDisplay.cs
+@@ -53,6 +53,9 @@ private void load(OsuConfigManager config, DrawableRuleset? drawableRuleset)
+ 
+             if (drawableRuleset != null)
+                 AlwaysVisible.BindTo(drawableRuleset.HasReplayLoaded);
++
++            foreach (var trigger in controller.Triggers)
++                KeyFlow.Add(CreateCounter(trigger));
+         }
+ 
+         protected override void LoadComplete()
+@@ -60,12 +63,29 @@ protected override void LoadComplete()
+             base.LoadComplete();
+ 
+             triggers.BindTo(controller.Triggers);
+-            triggers.BindCollectionChanged(triggersChanged, true);
++            triggers.BindCollectionChanged(triggersChanged);
++
++            if (!matchesControllerTriggers())
++                triggersChanged(this, new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+ 
+             AlwaysVisible.BindValueChanged(_ => UpdateVisibility());
+             ConfigVisibility.BindValueChanged(_ => UpdateVisibility(), true);
+         }
+ 
++        private bool matchesControllerTriggers()
++        {
++            if (KeyFlow.Count != controller.Triggers.Count)
++                return false;
++
++            for (int i = 0; i < KeyFlow.Count; i++)
++            {
++                if (!ReferenceEquals(KeyFlow[i].Trigger, controller.Triggers[i]))
++                    return false;
++            }
++
++            return true;
++        }
++
+         protected void UpdateVisibility()
+         {
+             bool visible = AlwaysVisible.Value || ConfigVisibility.Value;
 diff --git a/osu.Game/Screens/Play/HUD/SongProgressInfo.cs b/osu.Game/Screens/Play/HUD/SongProgressInfo.cs
 index 5b90c067ec..e4cdd8dde3 100644
 --- a/osu.Game/Screens/Play/HUD/SongProgressInfo.cs
@@ -2351,7 +2412,7 @@ index 5b90c067ec..e4cdd8dde3 100644
              if (currentSecond != previousSecond && songCurrentTime < songLength)
              {
 diff --git a/osu.Game/Screens/Play/HUDOverlay.cs b/osu.Game/Screens/Play/HUDOverlay.cs
-index 7da996c208..c5b5bfe56e 100644
+index 7da996c208..a9b2d06256 100644
 --- a/osu.Game/Screens/Play/HUDOverlay.cs
 +++ b/osu.Game/Screens/Play/HUDOverlay.cs
 @@ -11,6 +11,7 @@
@@ -2362,7 +2423,29 @@ index 7da996c208..c5b5bfe56e 100644
  using osu.Framework.Input.Bindings;
  using osu.Framework.Input.Events;
  using osu.Game.Configuration;
-@@ -455,6 +456,46 @@ protected override void LoadComplete()
+@@ -183,14 +184,17 @@ public HUDOverlay([CanBeNull] DrawableRuleset drawableRuleset, IReadOnlyList<Mod
+             hideTargets.Add(TopLeftElements);
+         }
+ 
+-        [BackgroundDependencyLoader(true)]
+-        private void load(OsuConfigManager config, RealmKeyBindingStore keyBindingStore, INotificationOverlay notificationOverlay)
++        protected override IReadOnlyDependencyContainer CreateChildDependencies(IReadOnlyDependencyContainer parent)
+         {
+             if (drawableRuleset != null)
+-            {
+                 BindDrawableRuleset(drawableRuleset);
+-            }
+ 
++            return base.CreateChildDependencies(parent);
++        }
++
++        [BackgroundDependencyLoader(true)]
++        private void load(OsuConfigManager config, RealmKeyBindingStore keyBindingStore, INotificationOverlay notificationOverlay)
++        {
+             ModDisplay.Current.Value = mods;
+ 
+             configVisibilityMode = config.GetBindable<HUDVisibilityMode>(OsuSetting.HUDVisibilityMode);
+@@ -455,6 +459,46 @@ protected override void LoadComplete()
                  scoringMode = config.GetBindable<ScoringMode>(OsuSetting.ScoreDisplayMode);
                  scoringMode.BindValueChanged(_ => Reload());
              }
@@ -2409,3 +2492,34 @@ index 7da996c208..c5b5bfe56e 100644
          }
      }
  }
+diff --git a/osu.Game/Skinning/LegacyKeyCounterDisplay.cs b/osu.Game/Skinning/LegacyKeyCounterDisplay.cs
+index 4181c2983f..5303b2b81a 100644
+--- a/osu.Game/Skinning/LegacyKeyCounterDisplay.cs
++++ b/osu.Game/Skinning/LegacyKeyCounterDisplay.cs
+@@ -48,19 +48,20 @@ public LegacyKeyCounterDisplay()
+             });
+         }
+ 
+-        [Resolved]
+-        private ISkinSource source { get; set; } = null!;
+-
+-        protected override void LoadComplete()
++        [BackgroundDependencyLoader]
++        private void load(ISkinSource source)
+         {
+-            base.LoadComplete();
+-
+             KeyTextColor = source.GetConfig<SkinCustomColourLookup, Color4>(new SkinCustomColourLookup(SkinConfiguration.LegacySetting.InputOverlayText))?.Value ?? Color4.Black;
+ 
+             Texture? backgroundTexture = source.GetTexture(@"inputoverlay-background");
+ 
+             if (backgroundTexture != null)
+                 backgroundSprite.Texture = backgroundTexture;
++        }
++
++        protected override void LoadComplete()
++        {
++            base.LoadComplete();
+ 
+             for (int i = 0; i < KeyFlow.Count; ++i)
+             {

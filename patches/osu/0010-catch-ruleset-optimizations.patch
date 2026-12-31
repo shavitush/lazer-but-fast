@@ -1,4 +1,4 @@
-From 7214975c9a35f07f1374e6bdafeb84ed0b897edb Mon Sep 17 00:00:00 2001
+From b21d8d798346d8650f62fe19ac567b81beb731ec Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:03 +0200
 Subject: [PATCH] Catch: pre-bake Argon blob textures and cut catcher and
@@ -12,8 +12,11 @@ Add ArgonBlobTextureCache to pre-bake Argon fruit, droplet, and explosion sprite
  .../Skinning/Argon/ArgonDropletPiece.cs       |  32 +--
  .../Skinning/Argon/ArgonFruitPiece.cs         |  38 ++--
  .../Skinning/Argon/ArgonHitExplosion.cs       |  13 --
+ .../Skinning/Legacy/LegacyBananaPiece.cs      |   6 +-
+ .../Skinning/Legacy/LegacyDropletPiece.cs     |   6 +-
+ .../Skinning/Legacy/LegacyFruitPiece.cs       |  54 +++--
  .../UI/CatcherTrailDisplay.cs                 |  14 +-
- 7 files changed, 262 insertions(+), 59 deletions(-)
+ 10 files changed, 301 insertions(+), 86 deletions(-)
  create mode 100644 osu.Game.Rulesets.Catch/Skinning/Argon/ArgonBlobTextureCache.cs
 
 diff --git a/osu.Game.Rulesets.Catch/Objects/JuiceStream.cs b/osu.Game.Rulesets.Catch/Objects/JuiceStream.cs
@@ -514,6 +517,137 @@ index a3c0c8c108..45a73fd20b 100644
                  },
              };
  
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyBananaPiece.cs b/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyBananaPiece.cs
+index ae530e94fc..4960467940 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyBananaPiece.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyBananaPiece.cs
+@@ -1,6 +1,7 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using osu.Framework.Allocation;
+ using osu.Framework.Graphics.Textures;
+ using osu.Game.Skinning;
+ using osuTK;
+@@ -11,10 +12,9 @@ public partial class LegacyBananaPiece : LegacyCatchHitObjectPiece
+     {
+         private static readonly Vector2 banana_max_size = new Vector2(160);
+ 
+-        protected override void LoadComplete()
++        [BackgroundDependencyLoader]
++        private void load()
+         {
+-            base.LoadComplete();
+-
+             Texture? texture = Skin.GetTexture("fruit-bananas")?.WithMaximumSize(banana_max_size);
+             Texture? overlayTexture = Skin.GetTexture("fruit-bananas-overlay")?.WithMaximumSize(banana_max_size);
+ 
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyDropletPiece.cs b/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyDropletPiece.cs
+index a121d20d3d..2ebff4d9a0 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyDropletPiece.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyDropletPiece.cs
+@@ -1,6 +1,7 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using osu.Framework.Allocation;
+ using osu.Framework.Graphics.Textures;
+ using osu.Game.Skinning;
+ using osuTK;
+@@ -16,10 +17,9 @@ public LegacyDropletPiece()
+             Scale = new Vector2(0.8f);
+         }
+ 
+-        protected override void LoadComplete()
++        [BackgroundDependencyLoader]
++        private void load()
+         {
+-            base.LoadComplete();
+-
+             Texture? texture = Skin.GetTexture("fruit-drop")?.WithMaximumSize(droplet_max_size);
+             Texture? overlayTexture = Skin.GetTexture("fruit-drop-overlay")?.WithMaximumSize(droplet_max_size);
+ 
+diff --git a/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyFruitPiece.cs b/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyFruitPiece.cs
+index 3a8b5b427a..d823a34137 100644
+--- a/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyFruitPiece.cs
++++ b/osu.Game.Rulesets.Catch/Skinning/Legacy/LegacyFruitPiece.cs
+@@ -1,6 +1,8 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
++using osu.Framework.Allocation;
++using osu.Framework.Graphics.Textures;
+ using osu.Game.Rulesets.Catch.Objects;
+ using osu.Game.Skinning;
+ using osuTK;
+@@ -11,6 +13,25 @@ internal partial class LegacyFruitPiece : LegacyCatchHitObjectPiece
+     {
+         private static readonly Vector2 fruit_max_size = new Vector2(160);
+ 
++        private (Texture? Base, Texture? Overlay)[] fruitTextures = null!;
++
++        [BackgroundDependencyLoader]
++        private void load()
++        {
++            fruitTextures = new[]
++            {
++                loadTextures("pear"),
++                loadTextures("grapes"),
++                loadTextures("apple"),
++                loadTextures("orange"),
++            };
++
++            (Texture?, Texture?) loadTextures(string fruitName) => (
++                Skin.GetTexture($"fruit-{fruitName}")?.WithMaximumSize(fruit_max_size),
++                Skin.GetTexture($"fruit-{fruitName}-overlay")?.WithMaximumSize(fruit_max_size)
++            );
++        }
++
+         protected override void LoadComplete()
+         {
+             base.LoadComplete();
+@@ -23,29 +44,20 @@ protected override void LoadComplete()
+ 
+         private void setTexture(FruitVisualRepresentation visualRepresentation)
+         {
+-            switch (visualRepresentation)
++            int index = visualRepresentation switch
+             {
+-                case FruitVisualRepresentation.Pear:
+-                    setTextures("pear");
+-                    break;
+-
+-                case FruitVisualRepresentation.Grape:
+-                    setTextures("grapes");
+-                    break;
+-
+-                case FruitVisualRepresentation.Pineapple:
+-                    setTextures("apple");
+-                    break;
+-
+-                case FruitVisualRepresentation.Raspberry:
+-                    setTextures("orange");
+-                    break;
++                FruitVisualRepresentation.Pear => 0,
++                FruitVisualRepresentation.Grape => 1,
++                FruitVisualRepresentation.Pineapple => 2,
++                FruitVisualRepresentation.Raspberry => 3,
++                _ => -1,
++            };
++
++            if (index >= 0)
++            {
++                var (texture, overlayTexture) = fruitTextures[index];
++                SetTexture(texture, overlayTexture);
+             }
+-
+-            void setTextures(string fruitName) => SetTexture(
+-                Skin.GetTexture($"fruit-{fruitName}")?.WithMaximumSize(fruit_max_size),
+-                Skin.GetTexture($"fruit-{fruitName}-overlay")?.WithMaximumSize(fruit_max_size)
+-            );
+         }
+     }
+ }
 diff --git a/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs b/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs
 index 6b888be961..5496de289d 100644
 --- a/osu.Game.Rulesets.Catch/UI/CatcherTrailDisplay.cs

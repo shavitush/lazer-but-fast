@@ -1,4 +1,4 @@
-From 39ed18dcf4f728ef7f9c837e0797e73f594c3d00 Mon Sep 17 00:00:00 2001
+From d47710b0b73754701e2a67bb1ddcf886d0c62e09 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:01 +0200
 Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
@@ -19,8 +19,10 @@ Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
  .../Carousel/Carousel.ScrollContainer.cs      |  19 +-
  osu.Game/Graphics/Carousel/Carousel.cs        | 173 ++++++++++++---
  osu.Game/OsuGame.cs                           |  41 +++-
- osu.Game/OsuGameBase.cs                       |  33 ++-
+ osu.Game/OsuGameBase.cs                       |  58 ++++-
  osu.Game/Overlays/MusicController.cs          | 191 +++++++++++-----
+ osu.Game/Performance/JitProfileManager.cs     |  91 ++++++++
+ osu.Game/Screens/Play/PlayerLoader.cs         |   2 +
  osu.Game/Screens/Select/BeatmapCarousel.cs    |  32 ++-
  .../BeatmapTitleWedge.DifficultyDisplay.cs    |  25 ++-
  ...pTitleWedge.DifficultyStatisticsDisplay.cs |  29 ++-
@@ -36,7 +38,8 @@ Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
  .../Select/PanelUpdateBeatmapButton.cs        |   9 +-
  osu.Game/Screens/Select/SongSelect.cs         |  60 +++--
  osu.Game/Skinning/SkinProvidingContainer.cs   |  78 ++++++-
- 27 files changed, 1274 insertions(+), 294 deletions(-)
+ 29 files changed, 1388 insertions(+), 298 deletions(-)
+ create mode 100644 osu.Game/Performance/JitProfileManager.cs
 
 diff --git a/osu.Game/Audio/SamplePlaybackHelper.cs b/osu.Game/Audio/SamplePlaybackHelper.cs
 index 8c7168e7ed..3735592800 100644
@@ -943,11 +946,36 @@ index fcbb10b21a..e9bcedeb49 100644
  
                          Logger.Log($"Loaded {component}!");
 diff --git a/osu.Game/OsuGameBase.cs b/osu.Game/OsuGameBase.cs
-index b098661614..d458b9ee29 100644
+index b098661614..26b9e69470 100644
 --- a/osu.Game/OsuGameBase.cs
 +++ b/osu.Game/OsuGameBase.cs
-@@ -515,8 +515,39 @@ protected virtual void InitialiseFonts()
+@@ -60,6 +60,7 @@
+ using osu.Game.Overlays.Settings;
+ using osu.Game.Overlays.Settings.Sections;
+ using osu.Game.Overlays.Settings.Sections.Input;
++using osu.Game.Performance;
+ using osu.Game.Resources;
+ using osu.Game.Rulesets;
+ using osu.Game.Rulesets.Mods;
+@@ -488,6 +489,10 @@ protected virtual void InitialiseFonts()
+             AddFont(Resources, @"Fonts/Torus/Torus-SemiBold");
+             AddFont(Resources, @"Fonts/Torus/Torus-Bold");
  
++            AddFont(Resources, @"Fonts/Venera/Venera-Light");
++            AddFont(Resources, @"Fonts/Venera/Venera-Bold");
++            AddFont(Resources, @"Fonts/Venera/Venera-Black");
++
+             AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Regular");
+             AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Light");
+             AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-SemiBold");
+@@ -509,14 +514,55 @@ protected virtual void InitialiseFonts()
+             AddFont(Resources, @"Fonts/Noto/Noto-Hangul");
+             AddFont(Resources, @"Fonts/Noto/Noto-Thai");
+ 
+-            AddFont(Resources, @"Fonts/Venera/Venera-Light");
+-            AddFont(Resources, @"Fonts/Venera/Venera-Bold");
+-            AddFont(Resources, @"Fonts/Venera/Venera-Black");
+-
              Fonts.AddStore(new OsuIcon.OsuIconStore(Textures));
  
 -            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600);
@@ -959,7 +987,8 @@ index b098661614..d458b9ee29 100644
 +
 +        private void preloadCommonHudGlyphs()
 +        {
-+            const string common_hud_glyphs = "0123456789%.:()#*+-,/x ";
++            const string common_hud_glyphs = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ%.:()#*+-,/x";
++            const int batch_size = 24;
 +
 +            string[] fontNames =
 +            [
@@ -969,24 +998,46 @@ index b098661614..d458b9ee29 100644
 +                OsuFont.Numeric.FontName,
 +            ];
 +
-+            Task.Run(() =>
++            Task.Run(async () =>
 +            {
-+                try
++                // Wait for the draw thread to start draining texture uploads so startup does not build a large upload backlog.
++                await Task.Delay(250).ConfigureAwait(false);
++
++                int queued = 0;
++
++                foreach (string fontName in fontNames)
 +                {
-+                    foreach (string fontName in fontNames)
++                    foreach (char c in common_hud_glyphs)
 +                    {
-+                        foreach (char c in common_hud_glyphs)
++                        if (IsDisposed)
++                            return;
++
++                        try
++                        {
 +                            Fonts.Get(fontName, c);
++                        }
++                        catch
++                        {
++                            // best-effort prewarm; ignore zero-size glyphs or disposal races.
++                        }
++
++                        if (++queued % batch_size == 0)
++                            await Task.Delay(16).ConfigureAwait(false);
 +                    }
-+                }
-+                catch
-+                {
-+                    // best-effort prewarm; ignore disposal or shutdown races.
 +                }
 +            });
          }
  
          protected override void LoadComplete()
+@@ -553,6 +599,8 @@ public override void SetHost(GameHost host)
+         {
+             base.SetHost(host);
+ 
++            JitProfileManager.Initialise(host.CacheStorage);
++
+             // may be non-null for certain tests
+             Storage ??= host.Storage;
+ 
 diff --git a/osu.Game/Overlays/MusicController.cs b/osu.Game/Overlays/MusicController.cs
 index 6dc7e60970..6c3129f2b9 100644
 --- a/osu.Game/Overlays/MusicController.cs
@@ -1284,6 +1335,116 @@ index 6dc7e60970..6c3129f2b9 100644
  
              CurrentTrack = queuedTrack;
  
+diff --git a/osu.Game/Performance/JitProfileManager.cs b/osu.Game/Performance/JitProfileManager.cs
+new file mode 100644
+index 0000000000..3083b4bf37
+--- /dev/null
++++ b/osu.Game/Performance/JitProfileManager.cs
+@@ -0,0 +1,91 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Runtime;
++using System.Text;
++using osu.Framework.Development;
++using osu.Framework.Logging;
++using osu.Framework.Platform;
++
++namespace osu.Game.Performance
++{
++    /// <summary>
++    /// Manages .NET Multicore JIT (<see cref="ProfileOptimization"/>) profiles to pre-JIT startup and per-ruleset gameplay methods on a background thread.
++    /// </summary>
++    internal static class JitProfileManager
++    {
++        private static readonly object sync_lock = new object();
++        private static readonly HashSet<string> started_profiles = new HashSet<string>(StringComparer.Ordinal);
++        private static bool initialised;
++
++        public static void Initialise(Storage? cacheStorage)
++        {
++            if (DebugUtils.IsNUnitRunning || cacheStorage == null)
++                return;
++
++            lock (sync_lock)
++            {
++                if (initialised)
++                    return;
++
++                try
++                {
++                    string root = cacheStorage.GetStorageForDirectory(@"jit-profiles").GetFullPath(string.Empty);
++                    Directory.CreateDirectory(root);
++                    ProfileOptimization.SetProfileRoot(root);
++                    initialised = true;
++                }
++                catch (Exception e)
++                {
++                    Logger.Log($@"Failed to initialise JIT profile root: {e.Message}", LoggingTarget.Runtime);
++                    return;
++                }
++            }
++
++            StartProfile(@"startup");
++        }
++
++        public static void StartGameplayProfile(string? rulesetShortName)
++        {
++            string suffix = sanitiseName(rulesetShortName);
++            StartProfile($@"gameplay-{suffix}");
++        }
++
++        public static void StartProfile(string profileName)
++        {
++            lock (sync_lock)
++            {
++                if (!initialised || !started_profiles.Add(profileName))
++                    return;
++
++                try
++                {
++                    ProfileOptimization.StartProfile($@"{profileName}.jitprofile");
++                }
++                catch (Exception e)
++                {
++                    Logger.Log($@"Failed to start JIT profile '{profileName}': {e.Message}", LoggingTarget.Runtime);
++                }
++            }
++        }
++
++        private static string sanitiseName(string? name)
++        {
++            if (string.IsNullOrWhiteSpace(name))
++                return @"default";
++
++            var sb = new StringBuilder(name.Length);
++
++            foreach (char c in name)
++            {
++                if (char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_')
++                    sb.Append(char.ToLowerInvariant(c));
++            }
++
++            return sb.Length > 0 ? sb.ToString() : @"default";
++        }
++    }
++}
+diff --git a/osu.Game/Screens/Play/PlayerLoader.cs b/osu.Game/Screens/Play/PlayerLoader.cs
+index faa8c075ae..04b37d2b7f 100644
+--- a/osu.Game/Screens/Play/PlayerLoader.cs
++++ b/osu.Game/Screens/Play/PlayerLoader.cs
+@@ -203,6 +203,8 @@ public PlayerLoader(Func<Player> createPlayer)
+         [BackgroundDependencyLoader]
+         private void load(SessionStatics sessionStatics, OsuConfigManager config, IAPIProvider api)
+         {
++            JitProfileManager.StartGameplayProfile(Ruleset.Value?.ShortName);
++
+             muteWarningShownOnce = sessionStatics.GetBindable<bool>(Static.MutedAudioNotificationShownOnce);
+             batteryWarningShownOnce = sessionStatics.GetBindable<bool>(Static.LowBatteryNotificationShownOnce);
+             showStoryboards = config.GetBindable<bool>(OsuSetting.ShowStoryboard);
 diff --git a/osu.Game/Screens/Select/BeatmapCarousel.cs b/osu.Game/Screens/Select/BeatmapCarousel.cs
 index 7fb8883dbc..cb32a7e7c4 100644
 --- a/osu.Game/Screens/Select/BeatmapCarousel.cs
@@ -2676,3 +2837,6 @@ index 0b025f37d5..5390f68eae 100644
  
              base.Dispose(isDisposing);
  
+-- 
+2.56.1
+

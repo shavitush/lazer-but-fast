@@ -1,4 +1,4 @@
-From 2897fd6cda1647e2318baac2ff449e8574cd1716 Mon Sep 17 00:00:00 2001
+From c714d661a60b9d292289f6876c9a20afa05cadc2 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:22 +0200
 Subject: [PATCH] Copyright: replace commercial fonts, osu! branding, logos,
@@ -16158,10 +16158,10 @@ index e3e74f728a..544f209243 100644
                      default:
                          return Name;
 diff --git a/osu.Game/OsuGameBase.cs b/osu.Game/OsuGameBase.cs
-index d458b9ee29..5159e8e0f6 100644
+index 6653c18e11..d75539814b 100644
 --- a/osu.Game/OsuGameBase.cs
 +++ b/osu.Game/OsuGameBase.cs
-@@ -79,9 +79,9 @@ namespace osu.Game
+@@ -80,9 +80,9 @@ namespace osu.Game
      public partial class OsuGameBase : Framework.Game, ICanAcceptFiles, IBeatSyncProvider
      {
  #if DEBUG
@@ -16173,7 +16173,7 @@ index d458b9ee29..5159e8e0f6 100644
  #endif
  
          public const string OSU_PROTOCOL = "osu://";
-@@ -282,6 +282,7 @@ private void load(ReadableKeyCombinationProvider keyCombinationProvider, Framewo
+@@ -283,6 +283,7 @@ private void load(ReadableKeyCombinationProvider keyCombinationProvider, Framewo
                  VersionHash = $"{Version}-{RuntimeInfo.OS}".ComputeMD5Hash();
              }
  
@@ -16181,7 +16181,7 @@ index d458b9ee29..5159e8e0f6 100644
              Resources.AddStore(new DllResourceStore(OsuResources.ResourceAssembly));
  
              dependencies.Cache(realm = new RealmAccess(Storage, CLIENT_DATABASE_FILENAME, Host.UpdateThread));
-@@ -483,15 +484,15 @@ private void addFilesWarning()
+@@ -484,19 +485,19 @@ private void addFilesWarning()
  
          protected virtual void InitialiseFonts()
          {
@@ -16194,6 +16194,13 @@ index d458b9ee29..5159e8e0f6 100644
 +            AddFont(Resources, @"Fonts/Outfit/Outfit-SemiBold");
 +            AddFont(Resources, @"Fonts/Outfit/Outfit-Bold");
  
+-            AddFont(Resources, @"Fonts/Venera/Venera-Light");
+-            AddFont(Resources, @"Fonts/Venera/Venera-Bold");
+-            AddFont(Resources, @"Fonts/Venera/Venera-Black");
++            AddFont(Resources, @"Fonts/Orbitron/Orbitron-Light");
++            AddFont(Resources, @"Fonts/Orbitron/Orbitron-Bold");
++            AddFont(Resources, @"Fonts/Orbitron/Orbitron-Black");
+ 
 -            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Regular");
 -            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Light");
 -            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-SemiBold");
@@ -16205,16 +16212,7 @@ index d458b9ee29..5159e8e0f6 100644
  
              AddFont(Resources, @"Fonts/Inter/Inter-Regular");
              AddFont(Resources, @"Fonts/Inter/Inter-RegularItalic");
-@@ -509,13 +510,13 @@ protected virtual void InitialiseFonts()
-             AddFont(Resources, @"Fonts/Noto/Noto-Hangul");
-             AddFont(Resources, @"Fonts/Noto/Noto-Thai");
- 
--            AddFont(Resources, @"Fonts/Venera/Venera-Light");
--            AddFont(Resources, @"Fonts/Venera/Venera-Bold");
--            AddFont(Resources, @"Fonts/Venera/Venera-Black");
-+            AddFont(Resources, @"Fonts/Orbitron/Orbitron-Light");
-+            AddFont(Resources, @"Fonts/Orbitron/Orbitron-Bold");
-+            AddFont(Resources, @"Fonts/Orbitron/Orbitron-Black");
+@@ -516,7 +517,7 @@ protected virtual void InitialiseFonts()
  
              Fonts.AddStore(new OsuIcon.OsuIconStore(Textures));
  
@@ -16223,7 +16221,7 @@ index d458b9ee29..5159e8e0f6 100644
              Fonts.AddStore(numericStore);
  
              preloadCommonHudGlyphs();
-@@ -639,7 +640,7 @@ public void CancelRestartOnExit()
+@@ -646,7 +647,7 @@ public void CancelRestartOnExit()
          /// <exception cref="TimeoutException"></exception>
          public bool MigrateUserData(string path)
          {
