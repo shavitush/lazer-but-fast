@@ -1,4 +1,4 @@
-From 67cf6814929dd1825ee4fab274350c1f657218a9 Mon Sep 17 00:00:00 2001
+From 291f9768d4b5b1cbc47b58f32a38d7d5d314897a Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 00:11:00 +0200
 Subject: [PATCH] Renderer: add cross-platform SDL_GPU renderer, bulk quad
@@ -26,7 +26,7 @@ Subject: [PATCH] Renderer: add cross-platform SDL_GPU renderer, bulk quad
  .../Graphics/Rendering/INativeTexture.cs      |   10 +
  osu.Framework/Graphics/Rendering/IRenderer.cs |   68 +-
  .../Graphics/Rendering/IVertexBatch.cs        |   20 +
- osu.Framework/Graphics/Rendering/Renderer.cs  |  423 +-
+ osu.Framework/Graphics/Rendering/Renderer.cs  |  424 +-
  .../Rendering/RendererDisposalQueue.cs        |   27 +-
  .../Graphics/Rendering/RendererExtensions.cs  |  123 +-
  .../Graphics/Rendering/TexturedAtlasQuad2D.cs |   36 +
@@ -41,14 +41,14 @@ Subject: [PATCH] Renderer: add cross-platform SDL_GPU renderer, bulk quad
  .../SdlGpu/MacOSMetalMailboxPresenter.cs      |  777 ++++
  .../Graphics/SdlGpu/SdlGpuFrameBuffer.cs      |  148 +
  osu.Framework/Graphics/SdlGpu/SdlGpuNative.cs |  750 ++++
- .../Graphics/SdlGpu/SdlGpuPipelineCache.cs    |  321 ++
- .../Graphics/SdlGpu/SdlGpuRenderer.cs         | 3633 +++++++++++++++++
- osu.Framework/Graphics/SdlGpu/SdlGpuShader.cs |  841 ++++
+ .../Graphics/SdlGpu/SdlGpuPipelineCache.cs    |  590 +++
+ .../Graphics/SdlGpu/SdlGpuRenderer.cs         | 3635 +++++++++++++++++
+ osu.Framework/Graphics/SdlGpu/SdlGpuShader.cs |  854 ++++
  .../Graphics/SdlGpu/SdlGpuShaderPart.cs       |  423 ++
  .../Graphics/SdlGpu/SdlGpuTexture.cs          |  350 ++
  .../Graphics/SdlGpu/SdlGpuUniformBuffer.cs    |  180 +
  .../Graphics/SdlGpu/SdlGpuVertexBatch.cs      |  258 ++
- .../Graphics/SdlGpu/SdlGpuVertexUtils.cs      |  134 +
+ .../Graphics/SdlGpu/SdlGpuVertexUtils.cs      |  148 +
  .../Graphics/SdlGpu/SdlGpuVideoTexture.cs     |  114 +
  .../Graphics/SdlGpu/SdlShaderCross.cs         |  141 +
  .../Graphics/SdlGpu/ShadercCompiler.cs        |  115 +
@@ -80,7 +80,7 @@ Subject: [PATCH] Renderer: add cross-platform SDL_GPU renderer, bulk quad
  osu.Framework/Threading/GameThread.cs         |    4 +-
  osu.Framework/Timing/ThrottledFrameClock.cs   |   26 +-
  osu.Framework/osu.Framework.csproj            |    6 +-
- 71 files changed, 9925 insertions(+), 1442 deletions(-)
+ 71 files changed, 10224 insertions(+), 1442 deletions(-)
  create mode 100644 osu.Framework.Tests/Graphics/TestMetalMailboxSlots.cs
  create mode 100644 osu.Framework.Tests/Shaders/TestSdlGpuShaderStageLinkage.cs
  create mode 100644 osu.Framework/Graphics/Rendering/TexturedAtlasQuad2D.cs
@@ -1609,7 +1609,7 @@ index 28d51b501..8a834104f 100644
 +    }
  }
 diff --git a/osu.Framework/Graphics/Rendering/Renderer.cs b/osu.Framework/Graphics/Rendering/Renderer.cs
-index 6fb1b4034..a74bbefd3 100644
+index 6fb1b4034..8d2a0c98c 100644
 --- a/osu.Framework/Graphics/Rendering/Renderer.cs
 +++ b/osu.Framework/Graphics/Rendering/Renderer.cs
 @@ -12,15 +12,13 @@
@@ -1651,9 +1651,11 @@ index 6fb1b4034..a74bbefd3 100644
          public Texture WhitePixel => whitePixel.Value;
          DepthValue IRenderer.BackbufferDepth => backBufferDepth;
  
-@@ -97,23 +90,17 @@ protected internal Storage? CacheStorage
+@@ -96,24 +89,19 @@ protected internal Storage? CacheStorage
+         protected IShader? Shader { get; private set; }
  
          private readonly ShaderCompilationStore shaderCompilationStore = new ShaderCompilationStore();
++        internal ShaderCompilationStore ShaderCompilationStore => shaderCompilationStore;
  
 -        private readonly GlobalStatistic<int> statExpensiveOperationsQueued;
          private readonly GlobalStatistic<int> statTextureUploadsQueued;
@@ -1675,7 +1677,7 @@ index 6fb1b4034..a74bbefd3 100644
          private readonly List<IVertexBatch> batchResetList = new List<IVertexBatch>();
          private readonly Stack<RectangleI> viewportStack = new Stack<RectangleI>();
          private readonly Stack<Matrix4> projectionMatrixStack = new Stack<Matrix4>();
-@@ -134,11 +121,13 @@ protected internal Storage? CacheStorage
+@@ -134,11 +122,13 @@ protected internal Storage? CacheStorage
          private readonly LockedWeakList<Texture> allTextures = new LockedWeakList<Texture>();
  
          private IUniformBuffer<GlobalUniformData>? globalUniformBuffer;
@@ -1689,7 +1691,7 @@ index 6fb1b4034..a74bbefd3 100644
  
          private static readonly GlobalStatistic<int>[] flush_source_statistics;
  
-@@ -156,8 +145,6 @@ protected Renderer()
+@@ -156,8 +146,6 @@ protected Renderer()
              statTextureUploadsPerformed = GlobalStatistics.Get<int>(GetType().Name, "Texture uploads performed");
              statTextureUploadsDequeued = GlobalStatistics.Get<int>(GetType().Name, "Texture uploads dequeued");
              statTextureUploadsQueued = GlobalStatistics.Get<int>(GetType().Name, "Texture upload queue length");
@@ -1698,7 +1700,7 @@ index 6fb1b4034..a74bbefd3 100644
  
              whitePixel = new Lazy<TextureWhitePixel>(() =>
                  new TextureAtlas(this, TextureAtlas.WHITE_PIXEL_SIZE + TextureAtlas.PADDING, TextureAtlas.WHITE_PIXEL_SIZE + TextureAtlas.PADDING, true).WhitePixel);
-@@ -165,21 +152,9 @@ protected Renderer()
+@@ -165,21 +153,9 @@ protected Renderer()
  
          void IRenderer.Initialise(IGraphicsSurface graphicsSurface)
          {
@@ -1721,7 +1723,7 @@ index 6fb1b4034..a74bbefd3 100644
  
              IsInitialised = true;
          }
-@@ -201,22 +176,13 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
+@@ -201,22 +177,13 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
  
              backBufferDepth.Reset();
  
@@ -1747,7 +1749,7 @@ index 6fb1b4034..a74bbefd3 100644
              currentMaskingInfo = default;
  
              foreach (var b in batchResetList)
-@@ -267,9 +233,6 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
+@@ -267,9 +234,6 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
  
              Clear(new ClearInfo(Color4.Black));
  
@@ -1757,7 +1759,7 @@ index 6fb1b4034..a74bbefd3 100644
              statTextureUploadsQueued.Value = textureUploadQueue.Count;
              statTextureUploadsDequeued.Value = 0;
              statTextureUploadsPerformed.Value = 0;
-@@ -282,6 +245,7 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
+@@ -282,6 +246,7 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
              // continue attempting to upload textures until enough uploads have been performed.
              while (textureUploadQueue.TryDequeue(out INativeTexture? texture))
              {
@@ -1765,7 +1767,7 @@ index 6fb1b4034..a74bbefd3 100644
                  statTextureUploadsDequeued.Value++;
  
                  if (!texture.Upload())
-@@ -298,6 +262,7 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
+@@ -298,6 +263,7 @@ protected internal virtual void BeginFrame(Vector2 windowSize)
  
              lastBoundTexture.AsSpan().Clear();
              lastBoundTextureIsAtlas.AsSpan().Clear();
@@ -1773,7 +1775,7 @@ index 6fb1b4034..a74bbefd3 100644
          }
  
          /// <summary>
-@@ -308,10 +273,19 @@ protected internal virtual void FinishFrame()
+@@ -308,10 +274,19 @@ protected internal virtual void FinishFrame()
              FlushCurrentBatch(FlushBatchSource.FinishFrame);
          }
  
@@ -1796,7 +1798,7 @@ index 6fb1b4034..a74bbefd3 100644
          }
  
          public void ScheduleDisposal<T>(Action<T> disposalAction, T target)
-@@ -338,31 +312,29 @@ public void ScheduleDisposal<T>(Action<T> disposalAction, T target)
+@@ -338,31 +313,29 @@ public void ScheduleDisposal<T>(Action<T> disposalAction, T target)
          protected abstract void Initialise(IGraphicsSurface graphicsSurface);
  
          /// <summary>
@@ -1843,7 +1845,7 @@ index 6fb1b4034..a74bbefd3 100644
  
          #region Clear
  
-@@ -537,16 +509,8 @@ private void setScissor(RectangleI scissor)
+@@ -537,16 +510,8 @@ private void setScissor(RectangleI scissor)
              if (Scissor == scissor)
                  return;
  
@@ -1861,7 +1863,7 @@ index 6fb1b4034..a74bbefd3 100644
              Scissor = scissor;
          }
  
-@@ -732,18 +696,14 @@ private void setStencilInfo(StencilInfo stencilInfo)
+@@ -732,18 +697,14 @@ private void setStencilInfo(StencilInfo stencilInfo)
  
          #region Batches
  
@@ -1882,7 +1884,7 @@ index 6fb1b4034..a74bbefd3 100644
          /// <summary>
          /// Sets the last vertex batch used for drawing.
          /// <para>
-@@ -774,20 +734,6 @@ protected internal void FlushCurrentBatch(FlushBatchSource? source)
+@@ -774,20 +735,6 @@ protected internal void FlushCurrentBatch(FlushBatchSource? source)
                  flush_source_statistics[(int)source].Value++;
          }
  
@@ -1903,7 +1905,7 @@ index 6fb1b4034..a74bbefd3 100644
          #endregion
  
          #region Textures
-@@ -799,6 +745,8 @@ public bool BindTexture(Texture texture, int unit, WrapMode? wrapModeS, WrapMode
+@@ -799,6 +746,8 @@ public bool BindTexture(Texture texture, int unit, WrapMode? wrapModeS, WrapMode
              if (texture is TextureWhitePixel && lastBoundTextureIsAtlas[unit])
              {
                  setWrapMode(wrapModeS ?? texture.WrapModeS, wrapModeT ?? texture.WrapModeT);
@@ -1912,7 +1914,7 @@ index 6fb1b4034..a74bbefd3 100644
  
                  // We can use the special white space from any atlas texture.
                  return true;
-@@ -808,6 +756,8 @@ public bool BindTexture(Texture texture, int unit, WrapMode? wrapModeS, WrapMode
+@@ -808,6 +757,8 @@ public bool BindTexture(Texture texture, int unit, WrapMode? wrapModeS, WrapMode
  
              bool didBind = BindTexture(texture.NativeTexture, unit, wrapModeS ?? texture.WrapModeS, wrapModeT ?? texture.WrapModeT);
              lastBoundTextureIsAtlas[unit] = texture.IsAtlasTexture;
@@ -1921,7 +1923,7 @@ index 6fb1b4034..a74bbefd3 100644
  
              return didBind;
          }
-@@ -825,6 +775,8 @@ public bool BindTexture(INativeTexture texture, int unit = 0, WrapMode wrapModeS
+@@ -825,6 +776,8 @@ public bool BindTexture(INativeTexture texture, int unit = 0, WrapMode wrapModeS
              if (lastActiveTextureUnit == unit && lastBoundTexture[unit] == texture)
              {
                  setWrapMode(wrapModeS, wrapModeT);
@@ -1930,7 +1932,7 @@ index 6fb1b4034..a74bbefd3 100644
                  return true;
              }
  
-@@ -837,6 +789,8 @@ public bool BindTexture(INativeTexture texture, int unit = 0, WrapMode wrapModeS
+@@ -837,6 +790,8 @@ public bool BindTexture(INativeTexture texture, int unit = 0, WrapMode wrapModeS
  
              lastBoundTexture[unit] = texture;
              lastBoundTextureIsAtlas[unit] = false;
@@ -1939,7 +1941,7 @@ index 6fb1b4034..a74bbefd3 100644
              lastActiveTextureUnit = unit;
  
              FrameStatistics.Increment(StatisticsCounterType.TextureBinds);
-@@ -864,6 +818,24 @@ private void setWrapMode(WrapMode wrapModeS, WrapMode wrapModeT)
+@@ -864,6 +819,24 @@ private void setWrapMode(WrapMode wrapModeS, WrapMode wrapModeT)
              }
          }
  
@@ -1964,7 +1966,7 @@ index 6fb1b4034..a74bbefd3 100644
          /// <summary>
          /// Unbinds any bound texture.
          /// </summary>
-@@ -878,6 +850,8 @@ public void UnbindTexture(int unit = 0)
+@@ -878,6 +851,8 @@ public void UnbindTexture(int unit = 0)
  
              lastBoundTexture[unit] = null;
              lastBoundTextureIsAtlas[unit] = false;
@@ -1973,7 +1975,7 @@ index 6fb1b4034..a74bbefd3 100644
          }
  
          /// <summary>
-@@ -886,7 +860,7 @@ public void UnbindTexture(int unit = 0)
+@@ -886,7 +861,7 @@ public void UnbindTexture(int unit = 0)
          /// <param name="texture">The texture to be uploaded.</param>
          internal void EnqueueTextureUpload(INativeTexture texture)
          {
@@ -1982,7 +1984,7 @@ index 6fb1b4034..a74bbefd3 100644
                  return;
  
              textureUploadQueue.Enqueue(texture);
-@@ -919,6 +893,12 @@ public void UnbindFrameBuffer(IFrameBuffer? frameBuffer)
+@@ -919,6 +894,12 @@ public void UnbindFrameBuffer(IFrameBuffer? frameBuffer)
              setFrameBuffer(frameBufferStack.TryPeek(out var lastFramebuffer) ? lastFramebuffer : null);
          }
  
@@ -1995,7 +1997,7 @@ index 6fb1b4034..a74bbefd3 100644
          private void setFrameBuffer(IFrameBuffer? frameBuffer, bool force = false)
          {
              if (frameBuffer == FrameBuffer && !force)
-@@ -962,61 +942,71 @@ public void DrawVertices(PrimitiveTopology topology, int vertexStart, int vertic
+@@ -962,61 +943,71 @@ public void DrawVertices(PrimitiveTopology topology, int vertexStart, int vertic
  
              if (globalUniformsChanged)
              {
@@ -2117,7 +2119,7 @@ index 6fb1b4034..a74bbefd3 100644
  
              DrawVerticesImplementation(topology, vertexStart, verticesCount);
  
-@@ -1113,34 +1103,77 @@ public void BindUniformBuffer(string blockName, IUniformBuffer buffer)
+@@ -1113,34 +1104,77 @@ public void BindUniformBuffer(string blockName, IUniformBuffer buffer)
          /// <inheritdoc cref="IRenderer.CreateShader"/>
          protected abstract IShader CreateShader(string name, IShaderPart[] parts, ShaderCompilationStore compilationStore);
  
@@ -2215,7 +2217,7 @@ index 6fb1b4034..a74bbefd3 100644
  
          /// <inheritdoc cref="IRenderer.CreateUniformBuffer{TData}"/>
          protected abstract IUniformBuffer<TData> CreateUniformBuffer<TData>() where TData : unmanaged, IEquatable<TData>;
-@@ -1200,26 +1233,22 @@ bool IRenderer.VerticalSync
+@@ -1200,26 +1234,22 @@ bool IRenderer.VerticalSync
              set => VerticalSync = value;
          }
  
@@ -2248,7 +2250,7 @@ index 6fb1b4034..a74bbefd3 100644
          void IRenderer.SetUniform<T>(IUniformWithValue<T> uniform) => SetUniform(uniform);
          void IRenderer.PushQuadBatch(IVertexBatch<TexturedVertex2D> quadBatch) => PushQuadBatch(quadBatch);
          void IRenderer.PopQuadBatch() => PopQuadBatch();
-@@ -1256,6 +1285,38 @@ IVertexBatch<TVertex> IRenderer.CreateQuadBatch<TVertex>(int size, int maxBuffer
+@@ -1256,6 +1286,38 @@ IVertexBatch<TVertex> IRenderer.CreateQuadBatch<TVertex>(int size, int maxBuffer
              return CreateQuadBatch<TVertex>(size, maxBuffers);
          }
  
@@ -2287,7 +2289,7 @@ index 6fb1b4034..a74bbefd3 100644
          private readonly HashSet<Type> validUboTypes = new HashSet<Type>();
  
          IUniformBuffer<TData> IRenderer.CreateUniformBuffer<TData>()
-@@ -1368,17 +1429,5 @@ event Action<Texture>? IRenderer.TextureCreated
+@@ -1368,17 +1430,5 @@ event Action<Texture>? IRenderer.TextureCreated
          Texture[] IRenderer.GetAllTextures() => allTextures.ToArray();
  
          #endregion
@@ -4578,17 +4580,23 @@ index 000000000..f4199910e
 +}
 diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuPipelineCache.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuPipelineCache.cs
 new file mode 100644
-index 000000000..5bc86e6d0
+index 000000000..a38bcd2f6
 --- /dev/null
 +++ b/osu.Framework/Graphics/SdlGpu/SdlGpuPipelineCache.cs
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,590 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
 +using System;
++using System.Collections.Concurrent;
 +using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
 +using System.Runtime.CompilerServices;
++using System.Threading;
 +using osu.Framework.Graphics.Rendering;
++using osu.Framework.Graphics.Shaders;
++using osu.Framework.Logging;
 +using static SDL.SDL3;
 +
 +namespace osu.Framework.Graphics.SdlGpu
@@ -4608,13 +4616,17 @@ index 000000000..5bc86e6d0
 +            BlendingMask blendMask,
 +            in DepthInfo depth,
 +            in StencilInfo stencil)
++            : this(shaderId, vertexLayoutId, primitiveType, colorFormat, depthFormat, packStatePart1(depthFormat, in blend, blendMask, in depth, in stencil))
 +        {
-+            Part0 = ((ulong)(uint)shaderId)
-+                    | ((ulong)(ushort)vertexLayoutId << 32)
-+                    | ((ulong)(byte)primitiveType << 48)
-+                    | ((ulong)(byte)colorFormat << 51)
-+                    | ((ulong)(byte)depthFormat << 57);
++        }
 +
++        private static ulong packStatePart1(
++            SDL_GPUTextureFormat depthFormat,
++            in BlendingParameters blend,
++            BlendingMask blendMask,
++            in DepthInfo depth,
++            in StencilInfo stencil)
++        {
 +            bool hasDepth = depthFormat != SDL_GPUTextureFormat.Invalid;
 +            bool blendEnabled = !blend.IsDisabled && blend.Source != BlendingType.Inherit;
 +
@@ -4636,23 +4648,39 @@ index 000000000..5bc86e6d0
 +            uint stencilDepthFail = stencilTest ? (uint)ToStencilOp(stencil.DepthTestFailOperation) : (uint)SDL_GPUStencilOp.Keep;
 +            uint stencilMask = stencilTest ? (uint)(byte)stencil.Mask : 0u;
 +
-+            Part1 = (blendEnabled ? 1UL : 0UL)
-+                    | ((ulong)(blendMask & BlendingMask.All) << 1)
-+                    | ((ulong)(srcC & 0xF) << 5)
-+                    | ((ulong)(dstC & 0xF) << 9)
-+                    | ((ulong)(opC & 0x7) << 13)
-+                    | ((ulong)(srcA & 0xF) << 16)
-+                    | ((ulong)(dstA & 0xF) << 20)
-+                    | ((ulong)(opA & 0x7) << 24)
-+                    | ((depthTest ? 1UL : 0UL) << 27)
-+                    | ((depthWrite ? 1UL : 0UL) << 28)
-+                    | ((ulong)(depthCompare & 0xF) << 29)
-+                    | ((stencilTest ? 1UL : 0UL) << 33)
-+                    | ((ulong)(stencilCompare & 0xF) << 34)
-+                    | ((ulong)(stencilFail & 0xF) << 38)
-+                    | ((ulong)(stencilPass & 0xF) << 42)
-+                    | ((ulong)(stencilDepthFail & 0xF) << 46)
-+                    | ((ulong)(stencilMask & 0xFF) << 50);
++            return (blendEnabled ? 1UL : 0UL)
++                   | ((ulong)(blendMask & BlendingMask.All) << 1)
++                   | ((ulong)(srcC & 0xF) << 5)
++                   | ((ulong)(dstC & 0xF) << 9)
++                   | ((ulong)(opC & 0x7) << 13)
++                   | ((ulong)(srcA & 0xF) << 16)
++                   | ((ulong)(dstA & 0xF) << 20)
++                   | ((ulong)(opA & 0x7) << 24)
++                   | ((depthTest ? 1UL : 0UL) << 27)
++                   | ((depthWrite ? 1UL : 0UL) << 28)
++                   | ((ulong)(depthCompare & 0xF) << 29)
++                   | ((stencilTest ? 1UL : 0UL) << 33)
++                   | ((ulong)(stencilCompare & 0xF) << 34)
++                   | ((ulong)(stencilFail & 0xF) << 38)
++                   | ((ulong)(stencilPass & 0xF) << 42)
++                   | ((ulong)(stencilDepthFail & 0xF) << 46)
++                   | ((ulong)(stencilMask & 0xFF) << 50);
++        }
++
++        public SdlGpuPipelineKey(
++            int shaderId,
++            int vertexLayoutId,
++            SDL_GPUPrimitiveType primitiveType,
++            SDL_GPUTextureFormat colorFormat,
++            SDL_GPUTextureFormat depthFormat,
++            ulong statePart1)
++        {
++            Part0 = ((ulong)(uint)shaderId)
++                    | ((ulong)(ushort)vertexLayoutId << 32)
++                    | ((ulong)(byte)primitiveType << 48)
++                    | ((ulong)(byte)colorFormat << 51)
++                    | ((ulong)(byte)depthFormat << 57);
++            Part1 = statePart1;
 +        }
 +
 +        [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -4750,15 +4778,34 @@ index 000000000..5bc86e6d0
 +
 +    internal sealed unsafe class SdlGpuPipelineCache
 +    {
++        private const int format_version = 1;
++        private const int max_persisted_entries = 2048;
++        private const int max_vertex_attributes = 16;
++
 +        private readonly IntPtr device;
-+        private readonly Dictionary<SdlGpuPipelineKey, IntPtr> cache = new Dictionary<SdlGpuPipelineKey, IntPtr>(128);
++        private readonly ShaderCompilationStore? compilationStore;
++        private readonly string? cacheKey;
++        private readonly ConcurrentDictionary<SdlGpuPipelineKey, IntPtr> cache = new ConcurrentDictionary<SdlGpuPipelineKey, IntPtr>();
++        private readonly Lock createLock = new Lock();
++
++        private readonly Dictionary<string, HashSet<PersistedPipelineSpec>> persistedByShader = new Dictionary<string, HashSet<PersistedPipelineSpec>>(StringComparer.Ordinal);
++        private volatile int persistedCount;
++        private bool persistedDirty;
++        private bool disposed;
 +
 +        private SdlGpuPipelineKey lastKey;
 +        private IntPtr lastPipeline;
 +
-+        public SdlGpuPipelineCache(IntPtr device)
++        public SdlGpuPipelineCache(IntPtr device, ShaderCompilationStore? compilationStore = null, string? driverName = null)
 +        {
 +            this.device = device;
++            this.compilationStore = compilationStore;
++
++            if (compilationStore != null && !string.IsNullOrEmpty(driverName))
++            {
++                cacheKey = $"pipelines-{driverName}";
++                loadPersistedCache();
++            }
 +        }
 +
 +        [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -4779,10 +4826,7 @@ index 000000000..5bc86e6d0
 +                return lastPipeline;
 +
 +            if (!cache.TryGetValue(key, out IntPtr pipeline))
-+            {
-+                pipeline = createPipeline(shader, vertexLayoutId, primitiveType, colorFormat, depthFormat, in blend, blendMask, in depth, in stencil);
-+                cache[key] = pipeline;
-+            }
++                pipeline = getOrCreateSlow(key, shader, vertexLayoutId, primitiveType, colorFormat, depthFormat);
 +
 +            lastKey = key;
 +            lastPipeline = pipeline;
@@ -4790,20 +4834,118 @@ index 000000000..5bc86e6d0
 +        }
 +
 +        [MethodImpl(MethodImplOptions.NoInlining)]
-+        private IntPtr createPipeline(
++        private IntPtr getOrCreateSlow(
++            SdlGpuPipelineKey key,
++            SdlGpuShader shader,
++            int vertexLayoutId,
++            SDL_GPUPrimitiveType primitiveType,
++            SDL_GPUTextureFormat colorFormat,
++            SDL_GPUTextureFormat depthFormat)
++        {
++            lock (createLock)
++            {
++                if (cache.TryGetValue(key, out IntPtr existing))
++                    return existing;
++
++                long start = Stopwatch.GetTimestamp();
++                IntPtr pipeline = createPipelineFromState(shader, vertexLayoutId, primitiveType, colorFormat, depthFormat, key.Part1, throwOnFailure: true);
++                double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
++
++                cache[key] = pipeline;
++                recordSpec(shader.Name, new PersistedPipelineSpec(vertexLayoutId, primitiveType, colorFormat, depthFormat, key.Part1));
++
++                if (elapsedMs >= 1.0)
++                {
++                    Logger.Log(
++                        $"SdlGpuPipeline created for '{shader.Name}' in {elapsedMs:0.00}ms (color={colorFormat}, depth={depthFormat}, prim={primitiveType}, blend={(key.Part1 & 1UL) != 0}, layout={vertexLayoutId})",
++                        LoggingTarget.Performance);
++                }
++
++                return pipeline;
++            }
++        }
++
++        public void WarmUpShader(SdlGpuShader shader)
++        {
++            if (persistedCount == 0)
++                return;
++
++            long start = Stopwatch.GetTimestamp();
++            int warmed = 0;
++
++            warmSingleShader(shader, ref warmed);
++            warmSingleShader(shader.FlatUnmaskedVariant, ref warmed);
++            warmSingleShader(shader.FlatSolidUnmaskedVariant, ref warmed);
++            if (!ReferenceEquals(shader.UnmaskedVariant, shader.FlatUnmaskedVariant))
++                warmSingleShader(shader.UnmaskedVariant, ref warmed);
++            warmSingleShader(shader.SimpleRoundedNoBlendVariant, ref warmed);
++            warmSingleShader(shader.SimpleRoundedSolidVariant, ref warmed);
++            warmSingleShader(shader.SimpleBorderedSolidVariant, ref warmed);
++            warmSingleShader(shader.SimpleGlowSolidVariant, ref warmed);
++            warmSingleShader(shader.SimpleRoundedVariant, ref warmed);
++
++            if (warmed > 0)
++            {
++                double elapsedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
++                if (elapsedMs >= 1.0)
++                    Logger.Log($"SdlGpuPipeline pre-warmed {warmed} pipeline(s) for '{shader.Name}' in {elapsedMs:0.00}ms", LoggingTarget.Performance);
++            }
++        }
++
++        private void warmSingleShader(SdlGpuShader? shader, ref int warmed)
++        {
++            if (shader == null)
++                return;
++
++            PersistedPipelineSpec[] specs;
++
++            lock (createLock)
++            {
++                if (disposed || !persistedByShader.TryGetValue(shader.Name, out var set) || set.Count == 0)
++                    return;
++
++                specs = new PersistedPipelineSpec[set.Count];
++                set.CopyTo(specs);
++            }
++
++            foreach (PersistedPipelineSpec spec in specs)
++            {
++                var key = new SdlGpuPipelineKey(shader.ShaderId, spec.VertexLayoutId, spec.PrimitiveType, spec.ColorFormat, spec.DepthFormat, spec.StatePart1);
++                if (cache.ContainsKey(key))
++                    continue;
++
++                lock (createLock)
++                {
++                    if (disposed || cache.ContainsKey(key))
++                        continue;
++
++                    IntPtr pipeline = createPipelineFromState(shader, spec.VertexLayoutId, spec.PrimitiveType, spec.ColorFormat, spec.DepthFormat, spec.StatePart1, throwOnFailure: false);
++                    if (pipeline != IntPtr.Zero)
++                    {
++                        cache[key] = pipeline;
++                        warmed++;
++                    }
++                }
++            }
++        }
++
++        [MethodImpl(MethodImplOptions.NoInlining)]
++        private IntPtr createPipelineFromState(
 +            SdlGpuShader shader,
 +            int vertexLayoutId,
 +            SDL_GPUPrimitiveType primitiveType,
 +            SDL_GPUTextureFormat colorFormat,
 +            SDL_GPUTextureFormat depthFormat,
-+            in BlendingParameters blend,
-+            BlendingMask blendMask,
-+            in DepthInfo depth,
-+            in StencilInfo stencil)
++            ulong statePart1,
++            bool throwOnFailure)
 +        {
-+            var layout = SdlGpuVertexLayoutRegistry.Get(vertexLayoutId);
++            SdlGpuVertexLayout layout = SdlGpuVertexLayoutRegistry.Get(vertexLayoutId);
 +            bool hasDepth = depthFormat != SDL_GPUTextureFormat.Invalid;
-+            bool blendEnabled = !blend.IsDisabled && blend.Source != BlendingType.Inherit;
++            bool blendEnabled = (statePart1 & 1UL) != 0;
++            bool depthTest = hasDepth && ((statePart1 >> 27) & 1UL) != 0;
++            bool depthWrite = hasDepth && ((statePart1 >> 28) & 1UL) != 0;
++            bool stencilEnabled = SdlGpuPipelineKey.HasStencil(depthFormat) && ((statePart1 >> 33) & 1UL) != 0;
++            byte stencilMask = stencilEnabled ? (byte)((statePart1 >> 50) & 0xFF) : (byte)0xFF;
 +
 +            var vertexBufferDesc = new SDL_GPUVertexBufferDescription
 +            {
@@ -4818,25 +4960,24 @@ index 000000000..5bc86e6d0
 +                Format = colorFormat,
 +                BlendState = new SDL_GPUColorTargetBlendState
 +                {
-+                    SrcColorBlendFactor = blendEnabled ? SdlGpuPipelineKey.ToBlendFactor(blend.Source) : SDL_GPUBlendFactor.One,
-+                    DstColorBlendFactor = blendEnabled ? SdlGpuPipelineKey.ToBlendFactor(blend.Destination) : SDL_GPUBlendFactor.Zero,
-+                    ColorBlendOp = blendEnabled ? SdlGpuPipelineKey.ToBlendOp(blend.RGBEquation) : SDL_GPUBlendOp.Add,
-+                    SrcAlphaBlendFactor = blendEnabled ? SdlGpuPipelineKey.ToAlphaBlendFactor(blend.SourceAlpha) : SDL_GPUBlendFactor.One,
-+                    DstAlphaBlendFactor = blendEnabled ? SdlGpuPipelineKey.ToAlphaBlendFactor(blend.DestinationAlpha) : SDL_GPUBlendFactor.Zero,
-+                    AlphaBlendOp = blendEnabled ? SdlGpuPipelineKey.ToBlendOp(blend.AlphaEquation) : SDL_GPUBlendOp.Add,
-+                    ColorWriteMask = (byte)blendMask,
++                    SrcColorBlendFactor = blendEnabled ? (SDL_GPUBlendFactor)((statePart1 >> 5) & 0xF) : SDL_GPUBlendFactor.One,
++                    DstColorBlendFactor = blendEnabled ? (SDL_GPUBlendFactor)((statePart1 >> 9) & 0xF) : SDL_GPUBlendFactor.Zero,
++                    ColorBlendOp = blendEnabled ? (SDL_GPUBlendOp)((statePart1 >> 13) & 0x7) : SDL_GPUBlendOp.Add,
++                    SrcAlphaBlendFactor = blendEnabled ? (SDL_GPUBlendFactor)((statePart1 >> 16) & 0xF) : SDL_GPUBlendFactor.One,
++                    DstAlphaBlendFactor = blendEnabled ? (SDL_GPUBlendFactor)((statePart1 >> 20) & 0xF) : SDL_GPUBlendFactor.Zero,
++                    AlphaBlendOp = blendEnabled ? (SDL_GPUBlendOp)((statePart1 >> 24) & 0x7) : SDL_GPUBlendOp.Add,
++                    ColorWriteMask = (byte)((statePart1 >> 1) & 0xF),
 +                    EnableBlend = blendEnabled ? (byte)1 : (byte)0,
 +                    EnableColorWriteMask = 1,
 +                },
 +            };
 +
-+            bool stencilEnabled = SdlGpuPipelineKey.HasStencil(depthFormat) && stencil.StencilTest;
 +            var stencilOp = new SDL_GPUStencilOpState
 +            {
-+                FailOp = stencilEnabled ? SdlGpuPipelineKey.ToStencilOp(stencil.StencilTestFailOperation) : SDL_GPUStencilOp.Keep,
-+                PassOp = stencilEnabled ? SdlGpuPipelineKey.ToStencilOp(stencil.TestPassedOperation) : SDL_GPUStencilOp.Keep,
-+                DepthFailOp = stencilEnabled ? SdlGpuPipelineKey.ToStencilOp(stencil.DepthTestFailOperation) : SDL_GPUStencilOp.Keep,
-+                CompareOp = stencilEnabled ? SdlGpuPipelineKey.ToCompareOp(stencil.TestFunction) : SDL_GPUCompareOp.Always,
++                FailOp = stencilEnabled ? (SDL_GPUStencilOp)((statePart1 >> 38) & 0xF) : SDL_GPUStencilOp.Keep,
++                PassOp = stencilEnabled ? (SDL_GPUStencilOp)((statePart1 >> 42) & 0xF) : SDL_GPUStencilOp.Keep,
++                DepthFailOp = stencilEnabled ? (SDL_GPUStencilOp)((statePart1 >> 46) & 0xF) : SDL_GPUStencilOp.Keep,
++                CompareOp = stencilEnabled ? (SDL_GPUCompareOp)((statePart1 >> 34) & 0xF) : SDL_GPUCompareOp.Always,
 +            };
 +
 +            fixed (SDL_GPUVertexAttribute* attrsPtr = layout.Attributes)
@@ -4867,13 +5008,13 @@ index 000000000..5bc86e6d0
 +                    },
 +                    DepthStencilState = new SDL_GPUDepthStencilState
 +                    {
-+                        CompareOp = hasDepth && depth.DepthTest ? SdlGpuPipelineKey.ToCompareOp(depth.Function) : SDL_GPUCompareOp.Always,
++                        CompareOp = depthTest ? (SDL_GPUCompareOp)((statePart1 >> 29) & 0xF) : SDL_GPUCompareOp.Always,
 +                        FrontStencilState = stencilOp,
 +                        BackStencilState = stencilOp,
-+                        CompareMask = stencilEnabled ? (byte)stencil.Mask : (byte)0xFF,
-+                        WriteMask = stencilEnabled ? (byte)stencil.Mask : (byte)0xFF,
-+                        EnableDepthTest = hasDepth && depth.DepthTest ? (byte)1 : (byte)0,
-+                        EnableDepthWrite = hasDepth && depth.WriteDepth ? (byte)1 : (byte)0,
++                        CompareMask = stencilMask,
++                        WriteMask = stencilMask,
++                        EnableDepthTest = depthTest ? (byte)1 : (byte)0,
++                        EnableDepthWrite = depthWrite ? (byte)1 : (byte)0,
 +                        EnableStencilTest = stencilEnabled ? (byte)1 : (byte)0,
 +                    },
 +                    TargetInfo = new SDL_GPUGraphicsPipelineTargetInfo
@@ -4887,28 +5028,158 @@ index 000000000..5bc86e6d0
 +                };
 +
 +                IntPtr pipeline = SdlGpuNative.SDL_CreateGPUGraphicsPipeline(device, &info);
-+                if (pipeline == IntPtr.Zero)
++                if (pipeline == IntPtr.Zero && throwOnFailure)
 +                    throw new InvalidOperationException($"SDL_CreateGPUGraphicsPipeline failed for shader '{shader.Name}': {SDL_GetError()}");
 +
 +                return pipeline;
 +            }
 +        }
 +
++        private void recordSpec(string shaderName, PersistedPipelineSpec spec)
++        {
++            if (cacheKey == null || persistedCount >= max_persisted_entries)
++                return;
++
++            if (!persistedByShader.TryGetValue(shaderName, out var set))
++                persistedByShader[shaderName] = set = new HashSet<PersistedPipelineSpec>();
++
++            if (!set.Add(spec))
++                return;
++
++            persistedCount++;
++            persistedDirty = true;
++        }
++
++        private void loadPersistedCache()
++        {
++            if (compilationStore == null || cacheKey == null || !compilationStore.TryGetCachedBinary(cacheKey, out byte[]? payload))
++                return;
++
++            try
++            {
++                using var br = new BinaryReader(new MemoryStream(payload, writable: false));
++
++                if (br.ReadInt32() != format_version)
++                    return;
++
++                int count = br.ReadInt32();
++                if (count <= 0 || count > max_persisted_entries)
++                    return;
++
++                for (int i = 0; i < count; i++)
++                {
++                    string shaderName = br.ReadString();
++                    int stride = br.ReadInt32();
++                    int attrCount = br.ReadInt32();
++                    if (stride <= 0 || attrCount <= 0 || attrCount > max_vertex_attributes)
++                        throw new InvalidDataException("Invalid vertex layout entry.");
++
++                    var attrs = new SDL_GPUVertexAttribute[attrCount];
++                    for (int a = 0; a < attrCount; a++)
++                    {
++                        attrs[a] = new SDL_GPUVertexAttribute
++                        {
++                            Location = br.ReadUInt32(),
++                            BufferSlot = br.ReadUInt32(),
++                            Format = (SDL_GPUVertexElementFormat)br.ReadInt32(),
++                            Offset = br.ReadUInt32(),
++                        };
++                    }
++
++                    int layoutId = SdlGpuVertexLayoutRegistry.Register(stride, attrs);
++                    var spec = new PersistedPipelineSpec(
++                        layoutId,
++                        (SDL_GPUPrimitiveType)br.ReadInt32(),
++                        (SDL_GPUTextureFormat)br.ReadInt32(),
++                        (SDL_GPUTextureFormat)br.ReadInt32(),
++                        br.ReadUInt64());
++
++                    if (!persistedByShader.TryGetValue(shaderName, out var set))
++                        persistedByShader[shaderName] = set = new HashSet<PersistedPipelineSpec>();
++
++                    if (set.Add(spec))
++                        persistedCount++;
++                }
++            }
++            catch (Exception e)
++            {
++                Logger.Log($"Failed to decode SDL_GPU pipeline cache: {e.Message}", LoggingTarget.Performance);
++                persistedByShader.Clear();
++                persistedCount = 0;
++            }
++        }
++
++        private void savePersistedCache()
++        {
++            if (compilationStore == null || cacheKey == null || !persistedDirty || persistedCount == 0)
++                return;
++
++            using var ms = new MemoryStream(persistedCount * 64);
++            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
++            {
++                bw.Write(format_version);
++                bw.Write(persistedCount);
++
++                foreach (var (shaderName, specs) in persistedByShader)
++                {
++                    foreach (PersistedPipelineSpec spec in specs)
++                    {
++                        SdlGpuVertexLayout layout = SdlGpuVertexLayoutRegistry.Get(spec.VertexLayoutId);
++                        bw.Write(shaderName);
++                        bw.Write(layout.Stride);
++                        bw.Write(layout.Attributes.Length);
++
++                        for (int a = 0; a < layout.Attributes.Length; a++)
++                        {
++                            bw.Write(layout.Attributes[a].Location);
++                            bw.Write(layout.Attributes[a].BufferSlot);
++                            bw.Write((int)layout.Attributes[a].Format);
++                            bw.Write(layout.Attributes[a].Offset);
++                        }
++
++                        bw.Write((int)spec.PrimitiveType);
++                        bw.Write((int)spec.ColorFormat);
++                        bw.Write((int)spec.DepthFormat);
++                        bw.Write(spec.StatePart1);
++                    }
++                }
++            }
++
++            compilationStore.SaveCachedBinary(cacheKey, ms.ToArray());
++            persistedDirty = false;
++        }
++
 +        public void Dispose()
 +        {
-+            foreach (IntPtr pipeline in cache.Values)
-+                SdlGpuNative.SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
-+            cache.Clear();
-+            lastPipeline = IntPtr.Zero;
++            lock (createLock)
++            {
++                if (disposed)
++                    return;
++
++                disposed = true;
++                savePersistedCache();
++
++                foreach (IntPtr pipeline in cache.Values)
++                    SdlGpuNative.SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
++                cache.Clear();
++                lastPipeline = IntPtr.Zero;
++            }
 +        }
++
++        private readonly record struct PersistedPipelineSpec(
++            int VertexLayoutId,
++            SDL_GPUPrimitiveType PrimitiveType,
++            SDL_GPUTextureFormat ColorFormat,
++            SDL_GPUTextureFormat DepthFormat,
++            ulong StatePart1);
 +    }
 +}
 diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
 new file mode 100644
-index 000000000..07c858c05
+index 000000000..710c30344
 --- /dev/null
 +++ b/osu.Framework/Graphics/SdlGpu/SdlGpuRenderer.cs
-@@ -0,0 +1,3633 @@
+@@ -0,0 +1,3635 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
@@ -5315,7 +5586,7 @@ index 000000000..07c858c05
 +                throw new InvalidOperationException($"SDL_GetGPUSwapchainTextureFormat failed: {SDL_GetError()}");
 +
 +            MaxTextureSize = RuntimeInfo.IsMobile ? 4096 : 16384;
-+            pipelineCache = new SdlGpuPipelineCache(Device);
++            pipelineCache = new SdlGpuPipelineCache(Device, ShaderCompilationStore, preferredDriver);
 +
 +            recordingFrame = createRecordedFrame();
 +            presentingFrame = createRecordedFrame();
@@ -8204,7 +8475,9 @@ index 000000000..07c858c05
 +            lock (shaderLock)
 +            {
 +                ObjectDisposedException.ThrowIf(isDisposed, this);
-+                return new SdlGpuShader(this, name, parts, compilationStore);
++                var shader = new SdlGpuShader(this, name, parts, compilationStore);
++                pipelineCache.WarmUpShader(shader);
++                return shader;
 +            }
 +        }
 +
@@ -8544,19 +8817,21 @@ index 000000000..07c858c05
 +}
 diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuShader.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuShader.cs
 new file mode 100644
-index 000000000..5d4172f19
+index 000000000..e635fb5ba
 --- /dev/null
 +++ b/osu.Framework/Graphics/SdlGpu/SdlGpuShader.cs
-@@ -0,0 +1,841 @@
+@@ -0,0 +1,854 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
 +using System;
 +using System.Buffers.Binary;
 +using System.Collections.Generic;
++using System.Diagnostics;
 +using System.Threading;
 +using osu.Framework.Graphics.Rendering;
 +using osu.Framework.Graphics.Shaders;
++using osu.Framework.Logging;
 +
 +namespace osu.Framework.Graphics.SdlGpu
 +{
@@ -9087,9 +9362,11 @@ index 000000000..5d4172f19
 +                return (cachedCode, activeInputs);
 +            }
 +
++            long compileStart = Stopwatch.GetTimestamp();
 +            byte[] spirv = renderer.Compiler.CompileGlslToSpirv(processedSource, SDL_GPUShaderStage.Fragment, debugName);
 +            HashSet<uint> inputs = SdlGpuSpirvInspector.GetActiveInputLocations(spirv);
 +            byte[] payload = transpileFromSpirv(spirv, format, SDL_GPUShaderStage.Fragment, debugName);
++            logSlowCompile(debugName, format, compileStart);
 +
 +            store.SaveCachedBinary(codeKey, payload);
 +            store.SaveCachedBinary(inputsKey, encodeLocations(inputs));
@@ -9103,11 +9380,20 @@ index 000000000..5d4172f19
 +            if (store.TryGetCachedBinary(key, out byte[]? cached))
 +                return cached;
 +
++            long compileStart = Stopwatch.GetTimestamp();
 +            byte[] spirv = renderer.Compiler.CompileGlslToSpirv(processedSource, stage, debugName);
 +            byte[] payload = transpileFromSpirv(spirv, format, stage, debugName);
++            logSlowCompile(debugName, format, compileStart);
 +
 +            store.SaveCachedBinary(key, payload);
 +            return payload;
++        }
++
++        private static void logSlowCompile(string debugName, SDL_GPUShaderFormat format, long startTimestamp)
++        {
++            double compileMs = Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds;
++            if (compileMs >= 2.0)
++                Logger.Log($"SdlGpuShader compiled '{debugName}' ({format}) in {compileMs:0.00}ms", LoggingTarget.Performance);
 +        }
 +
 +        private static byte[] transpileFromSpirv(byte[] spirv, SDL_GPUShaderFormat format, SDL_GPUShaderStage stage, string debugName) => format switch
@@ -10626,10 +10912,10 @@ index 000000000..8d0aadc8a
 +}
 diff --git a/osu.Framework/Graphics/SdlGpu/SdlGpuVertexUtils.cs b/osu.Framework/Graphics/SdlGpu/SdlGpuVertexUtils.cs
 new file mode 100644
-index 000000000..8224f8974
+index 000000000..1482990f9
 --- /dev/null
 +++ b/osu.Framework/Graphics/SdlGpu/SdlGpuVertexUtils.cs
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,148 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
@@ -10659,19 +10945,33 @@ index 000000000..8224f8974
 +    internal static class SdlGpuVertexLayoutRegistry
 +    {
 +        private static int nextId;
-+        private static SdlGpuVertexLayout?[] layouts = new SdlGpuVertexLayout?[32];
++        private static volatile SdlGpuVertexLayout?[] layouts = new SdlGpuVertexLayout?[32];
 +        private static readonly Lock registryLock = new Lock();
 +
 +        public static int Register(int stride, SDL_GPUVertexAttribute[] attributes)
 +        {
 +            lock (registryLock)
 +            {
++                SdlGpuVertexLayout?[] current = layouts;
++                ReadOnlySpan<byte> attrBytes = MemoryMarshal.AsBytes(attributes.AsSpan());
++
++                for (int i = 0; i < nextId; i++)
++                {
++                    SdlGpuVertexLayout existing = current[i]!;
++                    if (existing.Stride == stride && MemoryMarshal.AsBytes(existing.Attributes.AsSpan()).SequenceEqual(attrBytes))
++                        return i;
++                }
++
 +                int id = checked((ushort)nextId++);
 +
-+                if (id >= layouts.Length)
-+                    Array.Resize(ref layouts, layouts.Length * 2);
++                if (id >= current.Length)
++                {
++                    var grown = new SdlGpuVertexLayout?[current.Length * 2];
++                    Array.Copy(current, grown, current.Length);
++                    layouts = current = grown;
++                }
 +
-+                layouts[id] = new SdlGpuVertexLayout(stride, attributes);
++                current[id] = new SdlGpuVertexLayout(stride, attributes);
 +                return id;
 +            }
 +        }
