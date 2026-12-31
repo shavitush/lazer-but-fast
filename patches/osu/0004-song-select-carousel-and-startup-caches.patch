@@ -1,4 +1,4 @@
-From 8b72ff8e8481f2ac79687dadfe4358e78629615c Mon Sep 17 00:00:00 2001
+From 39ed18dcf4f728ef7f9c837e0797e73f594c3d00 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:01 +0200
 Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
@@ -19,7 +19,7 @@ Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
  .../Carousel/Carousel.ScrollContainer.cs      |  19 +-
  osu.Game/Graphics/Carousel/Carousel.cs        | 173 ++++++++++++---
  osu.Game/OsuGame.cs                           |  41 +++-
- osu.Game/OsuGameBase.cs                       |   2 +-
+ osu.Game/OsuGameBase.cs                       |  33 ++-
  osu.Game/Overlays/MusicController.cs          | 191 +++++++++++-----
  osu.Game/Screens/Select/BeatmapCarousel.cs    |  32 ++-
  .../BeatmapTitleWedge.DifficultyDisplay.cs    |  25 ++-
@@ -36,7 +36,7 @@ Subject: [PATCH] SongSelect and Startup: carousel pooling, panel caches, and
  .../Select/PanelUpdateBeatmapButton.cs        |   9 +-
  osu.Game/Screens/Select/SongSelect.cs         |  60 +++--
  osu.Game/Skinning/SkinProvidingContainer.cs   |  78 ++++++-
- 27 files changed, 1243 insertions(+), 294 deletions(-)
+ 27 files changed, 1274 insertions(+), 294 deletions(-)
 
 diff --git a/osu.Game/Audio/SamplePlaybackHelper.cs b/osu.Game/Audio/SamplePlaybackHelper.cs
 index 8c7168e7ed..3735592800 100644
@@ -943,18 +943,50 @@ index fcbb10b21a..e9bcedeb49 100644
  
                          Logger.Log($"Loaded {component}!");
 diff --git a/osu.Game/OsuGameBase.cs b/osu.Game/OsuGameBase.cs
-index b098661614..482c28084e 100644
+index b098661614..d458b9ee29 100644
 --- a/osu.Game/OsuGameBase.cs
 +++ b/osu.Game/OsuGameBase.cs
-@@ -515,7 +515,7 @@ protected virtual void InitialiseFonts()
+@@ -515,8 +515,39 @@ protected virtual void InitialiseFonts()
  
              Fonts.AddStore(new OsuIcon.OsuIconStore(Textures));
  
 -            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600);
 +            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600, minFilterMode: TextureFilteringMode.Linear);
              Fonts.AddStore(numericStore);
++
++            preloadCommonHudGlyphs();
++        }
++
++        private void preloadCommonHudGlyphs()
++        {
++            const string common_hud_glyphs = "0123456789%.:()#*+-,/x ";
++
++            string[] fontNames =
++            [
++                OsuFont.GetFont(weight: FontWeight.Regular).FontName,
++                OsuFont.GetFont(weight: FontWeight.SemiBold).FontName,
++                OsuFont.GetFont(weight: FontWeight.Bold).FontName,
++                OsuFont.Numeric.FontName,
++            ];
++
++            Task.Run(() =>
++            {
++                try
++                {
++                    foreach (string fontName in fontNames)
++                    {
++                        foreach (char c in common_hud_glyphs)
++                            Fonts.Get(fontName, c);
++                    }
++                }
++                catch
++                {
++                    // best-effort prewarm; ignore disposal or shutdown races.
++                }
++            });
          }
  
+         protected override void LoadComplete()
 diff --git a/osu.Game/Overlays/MusicController.cs b/osu.Game/Overlays/MusicController.cs
 index 6dc7e60970..6c3129f2b9 100644
 --- a/osu.Game/Overlays/MusicController.cs

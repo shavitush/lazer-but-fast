@@ -1,4 +1,4 @@
-From 5a1f0ced6b3080df8a36d6b164b009f2ab445c23 Mon Sep 17 00:00:00 2001
+From 2897fd6cda1647e2318baac2ff449e8574cd1716 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:22 +0200
 Subject: [PATCH] Copyright: replace commercial fonts, osu! branding, logos,
@@ -16158,7 +16158,7 @@ index e3e74f728a..544f209243 100644
                      default:
                          return Name;
 diff --git a/osu.Game/OsuGameBase.cs b/osu.Game/OsuGameBase.cs
-index 482c28084e..8bdf18997b 100644
+index d458b9ee29..5159e8e0f6 100644
 --- a/osu.Game/OsuGameBase.cs
 +++ b/osu.Game/OsuGameBase.cs
 @@ -79,9 +79,9 @@ namespace osu.Game
@@ -16221,9 +16221,9 @@ index 482c28084e..8bdf18997b 100644
 -            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600, minFilterMode: TextureFilteringMode.Linear);
 +            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Outfit/Outfit-Light-Numeric"), scaleAdjust: 600, minFilterMode: TextureFilteringMode.Linear);
              Fonts.AddStore(numericStore);
-         }
  
-@@ -608,7 +609,7 @@ public void CancelRestartOnExit()
+             preloadCommonHudGlyphs();
+@@ -639,7 +640,7 @@ public void CancelRestartOnExit()
          /// <exception cref="TimeoutException"></exception>
          public bool MigrateUserData(string path)
          {

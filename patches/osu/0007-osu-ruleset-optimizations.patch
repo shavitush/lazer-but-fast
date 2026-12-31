@@ -1,4 +1,4 @@
-From 2c37285652c9186badb5353498aed224b39647cc Mon Sep 17 00:00:00 2001
+From 2fa66dbad8a665f806ec20849b29362a348856ad Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:02 +0200
 Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
@@ -14,6 +14,7 @@ Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
  .../Objects/Drawables/DrawableSliderTick.cs   | 124 +++++-
  .../Objects/Drawables/SliderTickContainer.cs  | 230 ++++++++++
  osu.Game.Rulesets.Osu/Objects/Slider.cs       |   8 +-
+ osu.Game.Rulesets.Osu/Objects/Spinner.cs      |   3 +-
  .../Skinning/Argon/ArgonFollowCircle.cs       |   2 +
  .../Skinning/Argon/ArgonMainCirclePiece.cs    |  51 ++-
  .../Skinning/Default/DefaultFollowCircle.cs   |   2 +
@@ -29,7 +30,7 @@ Subject: [PATCH] osu!: CursorTrail streaming, slider optimizations,
  osu.Game/Rulesets/UI/JudgementContainer.cs    |  48 ++-
  osu.Game/Rulesets/UI/Playfield.cs             |  12 +-
  .../Rulesets/UI/PlayfieldHitSamplePlayer.cs   | 233 ++++++++++
- 21 files changed, 1257 insertions(+), 220 deletions(-)
+ 22 files changed, 1259 insertions(+), 221 deletions(-)
  create mode 100644 osu.Game.Rulesets.Osu/Objects/Drawables/SliderTickContainer.cs
  create mode 100644 osu.Game/Rulesets/UI/PlayfieldHitSamplePlayer.cs
 
@@ -540,6 +541,27 @@ index 83ff73d45d..a4235a1637 100644
          }
  
          public double Distance => Path.Distance;
+diff --git a/osu.Game.Rulesets.Osu/Objects/Spinner.cs b/osu.Game.Rulesets.Osu/Objects/Spinner.cs
+index 6f6b848b38..d0369d0dd5 100644
+--- a/osu.Game.Rulesets.Osu/Objects/Spinner.cs
++++ b/osu.Game.Rulesets.Osu/Objects/Spinner.cs
+@@ -11,6 +11,7 @@
+ using osu.Game.Rulesets.Judgements;
+ using osu.Game.Rulesets.Objects.Types;
+ using osu.Game.Rulesets.Osu.Judgements;
++using osu.Game.Rulesets.Osu.Objects.Drawables;
+ using osu.Game.Rulesets.Scoring;
+ using osuTK;
+ 
+@@ -99,7 +100,7 @@ protected override void CreateNestedHitObjects(CancellationToken cancellationTok
+ 
+         protected override HitWindows CreateHitWindows() => HitWindows.Empty;
+ 
+-        public override IList<HitSampleInfo> AuxiliarySamples => CreateSpinningSamples();
++        public override IList<HitSampleInfo> AuxiliarySamples => [..CreateSpinningSamples(), new DrawableSpinner.SpinnerBonusMaxSampleInfo(CreateHitSampleInfo())];
+ 
+         public HitSampleInfo[] CreateSpinningSamples()
+         {
 diff --git a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs b/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs
 index ea21d71d5f..a1a9033401 100644
 --- a/osu.Game.Rulesets.Osu/Skinning/Argon/ArgonFollowCircle.cs

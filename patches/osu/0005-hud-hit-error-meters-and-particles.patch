@@ -1,4 +1,4 @@
-From b2350da9e088bced4c9d736655c4fe12cd15c2a6 Mon Sep 17 00:00:00 2001
+From d1a1f74abbe5309155867b5827cfa1d7943f12cb Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:24:02 +0200
 Subject: [PATCH] HUD: batched hit error meters, Argon health display cache,
@@ -10,24 +10,24 @@ Subject: [PATCH] HUD: batched hit error meters, Argon health display cache,
 - Remove steady-state allocations and redundant invalidations across counters, SongProgressInfo, ClicksPerSecondController, SegmentedGraph, particles, and FailAnimationContainer.
 ---
  .../Visual/Gameplay/TestSceneHitErrorMeter.cs |  30 +-
- osu.Game/Graphics/ParticleExplosion.cs        | 135 +++---
+ osu.Game/Graphics/ParticleExplosion.cs        | 135 ++++--
  osu.Game/Graphics/ParticleSpewer.cs           | 108 +++--
  .../UserInterface/PercentageCounter.cs        |  16 +-
  .../Graphics/UserInterface/ScoreCounter.cs    |  15 +-
- .../Graphics/UserInterface/SegmentedGraph.cs  | 119 ++++--
+ .../Graphics/UserInterface/SegmentedGraph.cs  | 119 +++--
  .../Screens/Play/FailAnimationContainer.cs    |  30 +-
  .../Screens/Play/HUD/ArgonAccuracyCounter.cs  |  85 +++-
  .../Screens/Play/HUD/ArgonHealthDisplay.cs    |  27 +-
- .../ArgonHealthDisplayBar.cs                  | 168 +++++++-
+ .../ArgonHealthDisplayBar.cs                  | 168 ++++++-
  .../Screens/Play/HUD/ArgonScoreCounter.cs     |  15 +-
- .../ClicksPerSecondController.cs              |  48 ++-
- .../HUD/HitErrorMeters/BarHitErrorMeter.cs    | 394 +++++++++++++++---
+ .../ClicksPerSecondController.cs              |  48 +-
+ .../HUD/HitErrorMeters/BarHitErrorMeter.cs    | 421 +++++++++++++++---
  .../HUD/HitErrorMeters/ColourHitErrorMeter.cs |  34 +-
  .../Play/HUD/HitErrorMeters/HitErrorMeter.cs  |  52 ++-
- .../HitErrorMeters/LegacyBarHitErrorMeter.cs  | 222 ++++++++--
+ .../HitErrorMeters/LegacyBarHitErrorMeter.cs  | 222 +++++++--
  osu.Game/Screens/Play/HUD/SongProgressInfo.cs |  12 +-
  osu.Game/Screens/Play/HUDOverlay.cs           |  41 ++
- 18 files changed, 1265 insertions(+), 286 deletions(-)
+ 18 files changed, 1288 insertions(+), 290 deletions(-)
 
 diff --git a/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs b/osu.Game.Tests/Visual/Gameplay/TestSceneHitErrorMeter.cs
 index cde132c4e1..5500eb90c7 100644
@@ -1310,7 +1310,7 @@ index f2dd20cc8e..28fbce4c88 100644
      }
  }
 diff --git a/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs b/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs
-index e27a7544c9..cabce47c4a 100644
+index e27a7544c9..25ef1d1de8 100644
 --- a/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs
 +++ b/osu.Game/Screens/Play/HUD/HitErrorMeters/BarHitErrorMeter.cs
 @@ -2,6 +2,7 @@
@@ -1365,7 +1365,16 @@ index e27a7544c9..cabce47c4a 100644
  
          private Container colourBars = null!;
          private Container arrowContainer = null!;
-@@ -96,7 +102,6 @@ private void load()
+@@ -75,6 +81,8 @@ public partial class BarHitErrorMeter : HitErrorMeter
+ 
+         private Drawable[]? centreMarkerDrawables;
+ 
++        private LabelStyles loadedLabelStyle;
++
+         public BarHitErrorMeter()
+         {
+             AutoSizeAxes = Axes.Both;
+@@ -96,7 +104,6 @@ private void load()
                  Margin = new MarginPadding(2),
                  Children = new Drawable[]
                  {
@@ -1373,7 +1382,7 @@ index e27a7544c9..cabce47c4a 100644
                      colourBars = new Container
                      {
                          Name = "colour axis",
-@@ -126,7 +131,7 @@ private void load()
+@@ -126,7 +133,7 @@ private void load()
                                  RelativeSizeAxes = Axes.Y,
                                  Height = 0.5f,
                              },
@@ -1382,15 +1391,64 @@ index e27a7544c9..cabce47c4a 100644
                              {
                                  Name = "judgements",
                                  Anchor = Anchor.TopCentre,
-@@ -185,6 +190,7 @@ protected override void LoadComplete()
+@@ -174,6 +181,7 @@ private void load()
+             };
+ 
+             createColourBars(hitWindows);
++            populateLabels(LabelStyle.Value);
+         }
+ 
+         protected override void LoadComplete()
+@@ -184,7 +192,17 @@ protected override void LoadComplete()
+             colourBars.ResizeHeightTo(1, 800, Easing.OutQuint);
  
              CentreMarkerStyle.BindValueChanged(style => recreateCentreMarker(style.NewValue), true);
-             LabelStyle.BindValueChanged(style => recreateLabels(style.NewValue), true);
+-            LabelStyle.BindValueChanged(style => recreateLabels(style.NewValue), true);
++
++            if (LabelStyle.Value != loadedLabelStyle)
++                recreateLabels(LabelStyle.Value);
++            else
++            {
++                labelEarly.FadeInFromZero(500);
++                labelLate.FadeInFromZero(500);
++            }
++
++            LabelStyle.BindValueChanged(style => recreateLabels(style.NewValue));
 +            JudgementLineThickness.BindValueChanged(thickness => judgementsBatch.LineThickness = thickness.NewValue, true);
              ColourBarVisibility.BindValueChanged(visible =>
              {
                  colourBarsEarly.FadeTo(visible.NewValue ? 1 : 0, 500, Easing.OutQuint);
-@@ -405,27 +411,7 @@ protected override void OnNewJudgement(JudgementResult judgement)
+@@ -289,9 +307,19 @@ private void recreateCentreMarker(CentreMarkerStyles style)
+         }
+ 
+         private void recreateLabels(LabelStyles style)
++        {
++            populateLabels(style);
++
++            labelEarly.FadeInFromZero(500);
++            labelLate.FadeInFromZero(500);
++        }
++
++        private void populateLabels(LabelStyles style)
+         {
+             const float icon_size = 14;
+ 
++            loadedLabelStyle = style;
++
+             switch (style)
+             {
+                 case LabelStyles.None:
+@@ -334,9 +362,6 @@ private void recreateLabels(LabelStyles style)
+                 default:
+                     throw new ArgumentOutOfRangeException(nameof(style), style, null);
+             }
+-
+-            labelEarly.FadeInFromZero(500);
+-            labelLate.FadeInFromZero(500);
+         }
+ 
+         private void createColourBars((HitResult result, double length)[] windows)
+@@ -405,27 +430,7 @@ protected override void OnNewJudgement(JudgementResult judgement)
              if (!judgement.Type.IsScorable() || judgement.Type.IsBonus())
                  return;
  
@@ -1419,7 +1477,7 @@ index e27a7544c9..cabce47c4a 100644
  
              arrow.MoveToY(
                  getRelativeJudgementPosition(floatingAverage = floatingAverage * 0.9 + judgement.TimeOffset * 0.1)
-@@ -434,63 +420,347 @@ protected override void OnNewJudgement(JudgementResult judgement)
+@@ -434,63 +439,347 @@ protected override void OnNewJudgement(JudgementResult judgement)
  
          private float getRelativeJudgementPosition(double value) => Math.Clamp((float)((value / maxHitWindow) + 1) / 2, 0, 1);
  
@@ -1427,7 +1485,8 @@ index e27a7544c9..cabce47c4a 100644
 +        public override void Clear() => judgementsBatch.Clear();
 +
 +        private struct JudgementEntry
-+        {
+         {
+-            public readonly BindableNumber<float> JudgementLineThickness = new BindableFloat();
 +            public double StartTime;
 +            public float RelativeY;
 +            public Color4 Colour;
@@ -1438,8 +1497,7 @@ index e27a7544c9..cabce47c4a 100644
 +        }
 +
 +        private partial class JudgementLineBatch : Drawable
-         {
--            public readonly BindableNumber<float> JudgementLineThickness = new BindableFloat();
++        {
 +            private const double fade_in_duration = 100;
 +            private const double fade_out_duration = 5000;
 +            private const double quick_fade_duration = 100;
@@ -1538,43 +1596,30 @@ index e27a7544c9..cabce47c4a 100644
 -                base.LoadComplete();
 +                if (entries.Count == 0)
 +                    return;
- 
--                JudgementLineThickness.BindTo(barHitErrorMeter.JudgementLineThickness);
--                JudgementLineThickness.BindValueChanged(thickness => Height = thickness.NewValue, true);
++
 +                entries.Clear();
 +                earliestLifetimeEnd = double.PositiveInfinity;
 +                entriesVersion++;
 +                Invalidate(Invalidation.DrawNode);
-             }
- 
--            protected override void PrepareForUse()
++            }
++
 +            protected override void Update()
-             {
--                base.PrepareForUse();
++            {
 +                base.Update();
- 
--                const int judgement_fade_in_duration = 100;
--                const int judgement_fade_out_duration = 5000;
++
 +                int count = entries.Count;
 +                if (count == 0)
 +                    return;
- 
--                Alpha = 0;
--                Width = 0;
++
 +                double now = Time.Current;
- 
--                this
--                    .FadeTo(0.6f, judgement_fade_in_duration, Easing.OutQuint)
--                    .ResizeWidthTo(1, judgement_fade_in_duration, Easing.OutQuint)
--                    .Then()
--                    .FadeOut(judgement_fade_out_duration)
--                    .ResizeWidthTo(0, judgement_fade_out_duration, Easing.InQuint)
--                    .Expire();
++
 +                if (now >= earliestLifetimeEnd)
 +                {
 +                    int writeIndex = 0;
 +                    double nextEarliest = double.PositiveInfinity;
-+
+ 
+-                JudgementLineThickness.BindTo(barHitErrorMeter.JudgementLineThickness);
+-                JudgementLineThickness.BindValueChanged(thickness => Height = thickness.NewValue, true);
 +                    for (int i = 0; i < count; i++)
 +                    {
 +                        var entry = entries[i];
@@ -1601,31 +1646,38 @@ index e27a7544c9..cabce47c4a 100644
 +
 +                Invalidate(Invalidation.DrawNode);
              }
--        }
  
--        public override void Clear()
--        {
--            foreach (var j in judgementsContainer)
+-            protected override void PrepareForUse()
 +            private static bool evaluateEntry(in JudgementEntry entry, double time, out float alpha, out float widthFactor)
              {
--                j.ClearTransforms();
--                j.Expire();
+-                base.PrepareForUse();
 +                if (time >= entry.LifetimeEnd)
 +                {
 +                    alpha = 0;
 +                    widthFactor = 0;
 +                    return false;
 +                }
-+
+ 
+-                const int judgement_fade_in_duration = 100;
+-                const int judgement_fade_out_duration = 5000;
 +                if (time >= entry.EvictTime)
 +                {
 +                    alpha = entry.EvictAlpha * (float)(1.0 - (time - entry.EvictTime) / quick_fade_duration);
 +                    widthFactor = entry.EvictWidthFactor;
 +                    return alpha > 0 && widthFactor > 0;
 +                }
-+
+ 
+-                Alpha = 0;
+-                Width = 0;
 +                double elapsed = Math.Max(0, time - entry.StartTime);
-+
+ 
+-                this
+-                    .FadeTo(0.6f, judgement_fade_in_duration, Easing.OutQuint)
+-                    .ResizeWidthTo(1, judgement_fade_in_duration, Easing.OutQuint)
+-                    .Then()
+-                    .FadeOut(judgement_fade_out_duration)
+-                    .ResizeWidthTo(0, judgement_fade_out_duration, Easing.InQuint)
+-                    .Expire();
 +                if (elapsed < fade_in_duration)
 +                {
 +                    double t = Interpolation.ApplyEasing(Easing.OutQuint, elapsed / fade_in_duration);
@@ -1638,12 +1690,18 @@ index e27a7544c9..cabce47c4a 100644
 +                alpha = peak_alpha * (float)(1.0 - fadeOutProgress);
 +                widthFactor = (float)(1.0 - Interpolation.ApplyEasing(Easing.InQuint, fadeOutProgress));
 +                return alpha > 0 && widthFactor > 0;
-+            }
-+
+             }
+-        }
+ 
+-        public override void Clear()
+-        {
+-            foreach (var j in judgementsContainer)
 +            protected override DrawNode CreateDrawNode() => new JudgementLineBatchDrawNode(this);
 +
 +            private class JudgementLineBatchDrawNode : DrawNode
-+            {
+             {
+-                j.ClearTransforms();
+-                j.Expire();
 +                protected new JudgementLineBatch Source => (JudgementLineBatch)base.Source;
 +
 +                private JudgementEntry[] entries = Array.Empty<JudgementEntry>();

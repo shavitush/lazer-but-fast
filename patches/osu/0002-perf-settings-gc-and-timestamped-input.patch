@@ -1,4 +1,4 @@
-From 8deea467c374f7d73a05e17040c6d97cd073eb9b Mon Sep 17 00:00:00 2001
+From a0f33bb9e185718d4b0a13a6e2dede9d1f4add12 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 01:23:42 +0200
 Subject: [PATCH] Gameplay and Settings: performance toggles, non-blocking
@@ -17,7 +17,7 @@ Subject: [PATCH] Gameplay and Settings: performance toggles, non-blocking
  osu.Game/OsuGame.cs                           |   5 +
  .../Sections/PerformanceExperimentSection.cs  | 160 +++++
  osu.Game/Overlays/SettingsOverlay.cs          |   1 +
- .../HighPerformanceSessionManager.cs          |  68 ++-
+ .../HighPerformanceSessionManager.cs          |  69 ++-
  .../IHighPerformanceSessionManager.cs         |  15 +
  .../PerformanceExperimentBinding.cs           | 132 ++++
  .../Rulesets/UI/FrameStabilityContainer.cs    | 127 +++-
@@ -26,7 +26,7 @@ Subject: [PATCH] Gameplay and Settings: performance toggles, non-blocking
  osu.Game/Screens/Play/Player.cs               |   7 +-
  osu.Game/Screens/Play/PlayerLoader.cs         |   4 +
  osu.Game/Tests/Visual/OsuGameTestScene.cs     |   4 +
- 17 files changed, 1525 insertions(+), 25 deletions(-)
+ 17 files changed, 1526 insertions(+), 25 deletions(-)
  create mode 100644 osu.Game.Tests/Visual/Gameplay/TestSceneTimestampedInput.cs
  create mode 100644 osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
  create mode 100644 osu.Game/Performance/PerformanceExperimentBinding.cs
@@ -1013,7 +1013,7 @@ index 59148a69c7..fcbb10b21a 100644
          /// <summary>
 diff --git a/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
 new file mode 100644
-index 0000000000..914a9d0927
+index 0000000000..aa0ee150b5
 --- /dev/null
 +++ b/osu.Game/Overlays/Settings/Sections/PerformanceExperimentSection.cs
 @@ -0,0 +1,160 @@
@@ -1163,7 +1163,7 @@ index 0000000000..914a9d0927
 +                    new SettingsItemV2(new FormCheckBox
 +                    {
 +                        Caption = @"Pre-play full GC and pause LowLatency exit",
-+                        HintText = @"Triggers a non-blocking background GC after map load before entering gameplay LowLatency mode and temporarily exits LowLatency while paused.",
++                        HintText = @"Completes a non-compacting Gen 2 GC on the loader screen before entering gameplay LowLatency mode and temporarily exits LowLatency while paused.",
 +                        Current = config.GetBindable<bool>(OsuSetting.PerformanceExperimentPrePlayFullGC),
 +                    }),
 +                    new SettingsItemV2(new FormCheckBox
@@ -1190,7 +1190,7 @@ index a82db88021..2bf7bfeff9 100644
              });
  
 diff --git a/osu.Game/Performance/HighPerformanceSessionManager.cs b/osu.Game/Performance/HighPerformanceSessionManager.cs
-index 4ff8e31093..9f485bec72 100644
+index 4ff8e31093..f8362aa312 100644
 --- a/osu.Game/Performance/HighPerformanceSessionManager.cs
 +++ b/osu.Game/Performance/HighPerformanceSessionManager.cs
 @@ -11,9 +11,15 @@ namespace osu.Game.Performance
@@ -1198,7 +1198,7 @@ index 4ff8e31093..9f485bec72 100644
      public class HighPerformanceSessionManager : IHighPerformanceSessionManager
      {
 +        /// <summary>
-+        /// When enabled, performs a non-blocking pre-play background GC before entering LowLatency mode and temporarily exits LowLatency while paused.
++        /// When enabled, completes a pre-play Gen 2 GC on the loader screen before entering LowLatency mode and temporarily exits LowLatency while paused.
 +        /// </summary>
 +        public static volatile bool UseFullPrePlayGCAndPauseExit;
 +
@@ -1209,7 +1209,7 @@ index 4ff8e31093..9f485bec72 100644
  
          private GCLatencyMode originalGCMode;
  
-@@ -23,6 +29,38 @@ public IDisposable BeginSession()
+@@ -23,6 +29,39 @@ public IDisposable BeginSession()
              return new InvokeOnDisposal<HighPerformanceSessionManager>(this, static m => m.exitSession());
          }
  
@@ -1218,7 +1218,8 @@ index 4ff8e31093..9f485bec72 100644
 +            if (!UseFullPrePlayGCAndPauseExit || activeSessions > 0)
 +                return;
 +
-+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false, false);
++            // Complete the pre-play Gen 2 sweep on PlayerLoader so an in-flight background GC cannot finish mid-map.
++            GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, true, false);
 +        }
 +
 +        public void SetSessionPaused(bool paused)
@@ -1248,7 +1249,7 @@ index 4ff8e31093..9f485bec72 100644
          private void enterSession()
          {
              if (Interlocked.Increment(ref activeSessions) > 1)
-@@ -33,11 +71,8 @@ private void enterSession()
+@@ -33,11 +72,8 @@ private void enterSession()
  
              Logger.Log("Starting high performance session");
  
@@ -1262,7 +1263,7 @@ index 4ff8e31093..9f485bec72 100644
          }
  
          private void exitSession()
-@@ -50,10 +85,29 @@ private void exitSession()
+@@ -50,10 +86,29 @@ private void exitSession()
  
              Logger.Log("Ending high performance session");
  
