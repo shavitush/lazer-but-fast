@@ -1,0 +1,35 @@
+From eb36d49b16c51158f089b8e4097d84c6c61075d8 Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:49:09 +0200
+Subject: [PATCH] GPU Vulkan: recreate swapchain on VK_SUBOPTIMAL_KHR from
+ acquire
+
+Mesa Wayland WSI only reports VK_SUBOPTIMAL_KHR from vkAcquireNextImageKHR
+(never from vkQueuePresentKHR) when zwp_linux_dmabuf_feedback_v1 updates
+scanout format modifiers. Flag needsSwapchainRecreate on suboptimal acquire
+(outside Android, matching VULKAN_Submit) so the next frame reallocates
+scanout-compatible swapchain images.
+---
+ src/gpu/vulkan/SDL_gpu_vulkan.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+index de8ad28..be6a6b5 100644
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -11598,6 +11598,12 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
+             &swapchainImageIndex);
+ 
+         if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR) {
++// On the Android platform, VK_SUBOPTIMAL_KHR is returned whenever the device is rotated. We'll just ignore this for now.
++#ifndef SDL_PLATFORM_ANDROID
++            if (acquireResult == VK_SUBOPTIMAL_KHR) {
++                windowData->needsSwapchainRecreate = true;
++            }
++#endif
+             break;  // we got the next image!
+         }
+ 
+-- 
+2.56.1
+
