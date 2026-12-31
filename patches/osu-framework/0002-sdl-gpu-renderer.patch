@@ -13257,7 +13257,7 @@ index 91232dfb7..931e80dd4 100644
          protected virtual void OnSuspended()
          {
 diff --git a/osu.Framework/Timing/ThrottledFrameClock.cs b/osu.Framework/Timing/ThrottledFrameClock.cs
-index 4be49407e..0157fc304 100644
+index 4be49407e..e68e95a5f 100644
 --- a/osu.Framework/Timing/ThrottledFrameClock.cs
 +++ b/osu.Framework/Timing/ThrottledFrameClock.cs
 @@ -10,6 +10,14 @@
@@ -13307,8 +13307,8 @@ index 4be49407e..0157fc304 100644
  
 -            // Never allow the sleep error to become too negative and induce too many catch-up frames
 -            accumulatedSleepError = Math.Max(-1000 / 30.0, accumulatedSleepError);
-+            // Never allow the sleep error to drift too far in either direction (including after early message wakeups)
-+            accumulatedSleepError = Math.Clamp(accumulatedSleepError, -1000 / 30.0, 1000 / 30.0);
++            // Never allow the sleep error to become too negative (inducing too many catch-up frames) or positive (banking makeup sleep after early wakeups)
++            accumulatedSleepError = Math.Clamp(accumulatedSleepError, -1000 / 30.0, 0);
          }
  
          private double sleepAndUpdateCurrent(double milliseconds)
