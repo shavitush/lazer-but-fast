@@ -71,9 +71,9 @@ if [ -z "$LIB_LIST" ]; then
 fi
 
 for forbidden in 'libbass' 'libmobileffmpeg' 'libavdevice' 'libswresample' 'libcpufeatures' 'libc++_shared' 'libSDL2' '\.so\.[0-9]' '\.dylib$' '\.dll$' '^lib/armeabi-v7a/' '^lib/x86/'; do
-    if printf '%s\n' "$LIB_LIST" | grep -Eq "$forbidden"; then
+    if grep -Eq "$forbidden" <<< "$LIB_LIST"; then
         echo "FAIL: forbidden entry matched '$forbidden':" >&2
-        printf '%s\n' "$LIB_LIST" | grep -E "$forbidden" >&2
+        grep -E "$forbidden" <<< "$LIB_LIST" >&2
         exit 1
     fi
 done
@@ -84,7 +84,7 @@ if [ "$ABI" = "arm64-v8a" ]; then
 fi
 
 for req in "${REQUIRED[@]}"; do
-    if ! printf '%s\n' "$LIB_LIST" | grep -Fxq "lib/$ABI/$req"; then
+    if ! grep -Fxq "lib/$ABI/$req" <<< "$LIB_LIST"; then
         echo "FAIL: missing required native library lib/$ABI/$req" >&2
         exit 1
     fi
@@ -101,7 +101,7 @@ for so in "$TMP_DIR/lib/$ABI/"*.so; do
         exit 1
     fi
 
-    if readelf -d "$so" | grep -q "TEXTREL"; then
+    if grep -q "TEXTREL" <<< "$(readelf -d "$so")"; then
         echo "FAIL: $base has TEXTREL" >&2
         exit 1
     fi
@@ -118,7 +118,7 @@ for so in "$TMP_DIR/lib/$ABI/"*.so; do
 
     while IFS= read -r needed; do
         [ -z "$needed" ] && continue
-        if echo "$needed" | grep -Eq 'libc\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so'; then
+        if grep -Eq 'libc\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so' <<< "$needed"; then
             echo "FAIL: $base depends on desktop glibc/libstdc++ '$needed'" >&2
             exit 1
         fi
@@ -166,14 +166,14 @@ echo "[5/6] Checking APK signature..."
 
 echo "[6/6] Checking manifest badging and branding..."
 BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$APK")"
-echo "$BADGING" | grep -q "package: name='it.shav.lazer.fast'" || { echo "FAIL: unexpected package name" >&2; exit 1; }
-echo "$BADGING" | grep -q "application-label:'lazer'" || { echo "FAIL: unexpected application label" >&2; exit 1; }
-echo "$BADGING" | grep -Eq "(minSdkVersion|sdkVersion):'24'" || { echo "FAIL: minSdkVersion != 24" >&2; exit 1; }
-echo "$BADGING" | grep -q "targetSdkVersion:'36'" || { echo "FAIL: targetSdkVersion != 36" >&2; exit 1; }
+grep -q "package: name='it.shav.lazer.fast'" <<< "$BADGING" || { echo "FAIL: unexpected package name" >&2; exit 1; }
+grep -q "application-label:'lazer'" <<< "$BADGING" || { echo "FAIL: unexpected application label" >&2; exit 1; }
+grep -Eq "(minSdkVersion|sdkVersion):'24'" <<< "$BADGING" || { echo "FAIL: minSdkVersion != 24" >&2; exit 1; }
+grep -q "targetSdkVersion:'36'" <<< "$BADGING" || { echo "FAIL: targetSdkVersion != 36" >&2; exit 1; }
 
 XML_TREE="$("$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml)"
-echo "$XML_TREE" | grep -q "E: profileable" || { echo "FAIL: missing <profileable> element" >&2; exit 1; }
-if echo "$XML_TREE" | grep -q "sh.ppy.osulazer"; then
+grep -q "E: profileable" <<< "$XML_TREE" || { echo "FAIL: missing <profileable> element" >&2; exit 1; }
+if grep -q "sh.ppy.osulazer" <<< "$XML_TREE"; then
     echo "FAIL: found forbidden sh.ppy.osulazer reference in merged manifest" >&2
     exit 1
 fi
