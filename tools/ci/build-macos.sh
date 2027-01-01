@@ -60,7 +60,7 @@ build_native_arch() {
     for dylib in "$outdir"/*.dylib; do
         codesign --force --sign - "$dylib"
         codesign --verify --strict "$dylib"
-        if ! lipo -verify_arch "$arch" "$dylib"; then
+        if ! lipo "$dylib" -verify_arch "$arch"; then
             echo "ERROR: $dylib architecture mismatch (expected $arch)" >&2
             exit 1
         fi
