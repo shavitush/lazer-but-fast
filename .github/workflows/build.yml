@@ -47,10 +47,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -66,14 +66,14 @@ jobs:
             libdbus-1-dev libudev-dev libibus-1.0-dev
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-linux-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
           restore-keys: nuget-linux-
 
       - name: Cache Linux native libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/native-cache/linux-x64
           key: native-linux-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
@@ -85,7 +85,7 @@ jobs:
         run: bash tools/ci/build-linux.sh
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lazer-but-fast-linux-x64
           path: dist/lazer-but-fast-x86_64.AppImage
@@ -97,10 +97,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -113,14 +113,14 @@ jobs:
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-win32
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-win-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
           restore-keys: nuget-win-
 
       - name: Cache Windows native libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/native-cache/win-x64
           key: native-win-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
@@ -132,7 +132,7 @@ jobs:
         run: bash tools/ci/build-win.sh
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lazer-but-fast-win-x64
           path: dist/lazer-but-fast-win-x64.zip
@@ -144,10 +144,10 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -162,14 +162,14 @@ jobs:
           fi
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-macos-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
           restore-keys: nuget-macos-
 
       - name: Cache macOS native libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/native-cache/macos
           key: native-macos-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
@@ -181,7 +181,7 @@ jobs:
         run: bash tools/ci/build-macos.sh
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lazer-but-fast-macos
           path: dist/lazer-but-fast-osx-*.zip
@@ -193,16 +193,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -233,14 +233,14 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Cache NuGet packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-android-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
           restore-keys: nuget-android-
 
       - name: Cache Android native builds
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/native-cache/android
           key: native-android-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
@@ -263,7 +263,7 @@ jobs:
           bash tools/ci/build-android.sh
 
       - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lazer-but-fast-android-arm64
           path: dist/lazer-but-fast-android-arm64.apk
@@ -278,7 +278,7 @@ jobs:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
