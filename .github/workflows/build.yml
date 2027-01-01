@@ -141,7 +141,7 @@ jobs:
   macos:
     name: macOS (arm64 and x64 ZIPs)
     if: github.event_name != 'workflow_dispatch' || inputs.macos
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
