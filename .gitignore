@@ -1,1 +1,3 @@
 /dist
+/tools/strip-resources/bin/
+/tools/strip-resources/obj/

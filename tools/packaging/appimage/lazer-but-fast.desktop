@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=lazer-but-fast
+Comment=Unofficial performance-patched build for lazer
+Exec=lazer %U
+Icon=lazer-but-fast
+Type=Application
+Categories=Game;
+Terminal=false
+StartupWMClass=lazer

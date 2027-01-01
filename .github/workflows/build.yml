@@ -1,0 +1,299 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux:
+        description: Build Linux x86_64 AppImage
+        type: boolean
+        default: true
+      windows:
+        description: Build Windows x64 ZIP
+        type: boolean
+        default: true
+      macos:
+        description: Build macOS app ZIPs (arm64 and x64)
+        type: boolean
+        default: true
+      android:
+        description: Build Android arm64 APK
+        type: boolean
+        default: true
+      force_native:
+        description: Force rebuild cached native libraries
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+      - '20*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  FORCE_NATIVE: ${{ inputs.force_native && '1' || '0' }}
+
+jobs:
+  linux:
+    name: Linux (x86_64 AppImage)
+    if: github.event_name != 'workflow_dispatch' || inputs.linux
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config nasm yasm squashfs-tools \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev libdrm-dev libgbm-dev libvulkan-dev \
+            libdbus-1-dev libudev-dev libibus-1.0-dev
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-linux-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
+          restore-keys: nuget-linux-
+
+      - name: Cache Linux native libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/native-cache/linux-x64
+          key: native-linux-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
+
+      - name: Build Linux AppImage
+        env:
+          WORK_DIR: ${{ runner.temp }}/work-linux
+          NATIVE_CACHE_DIR: ${{ runner.temp }}/native-cache/linux-x64
+        run: bash tools/ci/build-linux.sh
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazer-but-fast-linux-x64
+          path: dist/lazer-but-fast-x86_64.AppImage
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64 ZIP)
+    if: github.event_name != 'workflow_dispatch' || inputs.windows
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install MinGW-w64 win32 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config nasm yasm mingw-w64 zip unzip
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-win32
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-win32
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-win-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
+          restore-keys: nuget-win-
+
+      - name: Cache Windows native libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/native-cache/win-x64
+          key: native-win-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
+
+      - name: Build Windows ZIP
+        env:
+          WORK_DIR: ${{ runner.temp }}/work-win
+          NATIVE_CACHE_DIR: ${{ runner.temp }}/native-cache/win-x64
+        run: bash tools/ci/build-win.sh
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazer-but-fast-win-x64
+          path: dist/lazer-but-fast-win-x64.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS (arm64 and x64 ZIPs)
+    if: github.event_name != 'workflow_dispatch' || inputs.macos
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install native build tools
+        run: |
+          pkgs=()
+          for tool in cmake ninja nasm; do
+            command -v "$tool" >/dev/null 2>&1 || pkgs+=("$tool")
+          done
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            brew install "${pkgs[@]}"
+          fi
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-macos-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
+          restore-keys: nuget-macos-
+
+      - name: Cache macOS native libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/native-cache/macos
+          key: native-macos-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
+
+      - name: Build macOS ZIPs
+        env:
+          WORK_DIR: ${{ runner.temp }}/work-macos
+          NATIVE_CACHE_ROOT: ${{ runner.temp }}/native-cache/macos
+        run: bash tools/ci/build-macos.sh
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazer-but-fast-macos
+          path: dist/lazer-but-fast-osx-*.zip
+          if-no-files-found: error
+
+  android:
+    name: Android (arm64-v8a APK)
+    if: github.event_name != 'workflow_dispatch' || inputs.android
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Android build dependencies and .NET workload
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gawk cmake ninja-build nasm yasm pkg-config zip unzip binutils
+          dotnet workload install android
+
+      - name: Install Android SDK 36 and NDK r29
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdline-tools.zip -d "$SDK_ROOT/cmdline-tools"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            rm -f /tmp/cmdline-tools.zip
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/29.0.14206865"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-android-${{ hashFiles('README.md', 'patches/osu/*.patch', 'patches/osu-framework/*.patch') }}
+          restore-keys: nuget-android-
+
+      - name: Cache Android native builds
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/native-cache/android
+          key: native-android-${{ hashFiles('README.md', 'patches/sdl/*.patch', 'patches/osu-framework/*.patch') }}
+
+      - name: Build and verify Android APK
+        env:
+          WORK_DIR: ${{ runner.temp }}/work-android
+          ANDROID_SDL_CACHE: ${{ runner.temp }}/native-cache/android/sdl
+          ANDROID_NATIVE_OBJ_CACHE: ${{ runner.temp }}/native-cache/android/obj
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            export ANDROID_KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          fi
+          bash tools/ci/build-android.sh
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazer-but-fast-android-arm64
+          path: dist/lazer-but-fast-android-arm64.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, windows, macos, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum lazer-but-fast-* > SHA256SUMS.txt
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" lazer-but-fast-* SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" lazer-but-fast-* SHA256SUMS.txt \
+              --title "$TAG" \
+              --generate-notes
+          fi
