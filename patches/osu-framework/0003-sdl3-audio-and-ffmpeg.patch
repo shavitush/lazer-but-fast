@@ -1,4 +1,4 @@
-From 0f84398e3ea7e314d9f2451c1f5adf910bbf4f1a Mon Sep 17 00:00:00 2001
+From 048c3ef39da12907da34b5a3fcfdd00050542316 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 00:12:00 +0200
 Subject: [PATCH] Audio: replace BASS with SDL3 audio, native C mixer, and
@@ -54,7 +54,7 @@ Subject: [PATCH] Audio: replace BASS with SDL3 audio, native C mixer, and
  .../Audio/DSP/ChannelAmplitudeAnalyzer.cs     |  178 +
  osu.Framework/Audio/Decoding/AudioDecoder.cs  | 1473 ++++++++
  osu.Framework/Audio/Decoding/AudioFormat.cs   |   32 +
- osu.Framework/Audio/Engine/AudioEngine.cs     |  843 +++++
+ osu.Framework/Audio/Engine/AudioEngine.cs     |  840 +++++
  .../Audio/Engine/AudioOutputLatency.cs        |  946 +++++
  osu.Framework/Audio/Engine/NativeAudio.cs     |  342 ++
  osu.Framework/Audio/IBassAudio.cs             |   10 -
@@ -92,7 +92,7 @@ Subject: [PATCH] Audio: replace BASS with SDL3 audio, native C mixer, and
  osu.Framework/Threading/AudioThread.cs        |  224 +-
  .../Timing/InterpolatingFramedClock.cs        |    2 +-
  osu.Framework/osu.Framework.csproj            |   70 +-
- 84 files changed, 11957 insertions(+), 3816 deletions(-)
+ 84 files changed, 11954 insertions(+), 3816 deletions(-)
  create mode 100644 osu.Framework.NativeLibs/native/osu_audio/osu_audio.c
  create mode 100644 osu.Framework.NativeLibs/native/osu_audio/osu_audio.h
  create mode 100755 osu.Framework.NativeLibs/scripts/audio/ensure-osu-audio.sh
@@ -10090,10 +10090,10 @@ index 000000000..9fcc477a5
 +}
 diff --git a/osu.Framework/Audio/Engine/AudioEngine.cs b/osu.Framework/Audio/Engine/AudioEngine.cs
 new file mode 100644
-index 000000000..b644e9cac
+index 000000000..7381897a8
 --- /dev/null
 +++ b/osu.Framework/Audio/Engine/AudioEngine.cs
-@@ -0,0 +1,843 @@
+@@ -0,0 +1,840 @@
 +// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 +// See the LICENCE file in the repository root for full licence text.
 +
@@ -10261,9 +10261,6 @@ index 000000000..b644e9cac
 +
 +                SDL_SetHint(SDL_HINT_AUDIO_DEVICE_STREAM_ROLE, "game"u8);
 +                SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, "1"u8);
-+
-+                if (RuntimeInfo.OS == RuntimeInfo.Platform.Windows)
-+                    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_RAW_STREAM, "1"u8);
 +
 +                if (!SDL3Lifecycle.Acquire(SDL_InitFlags.SDL_INIT_AUDIO))
 +                {

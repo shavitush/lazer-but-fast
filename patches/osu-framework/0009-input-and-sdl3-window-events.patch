@@ -1,4 +1,4 @@
-From ee8319d38e2607379e23bc7602fd7ee95e4e3202 Mon Sep 17 00:00:00 2001
+From a79fb70ef5072ceedd478e23a1ec1505e0154963 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 00:18:00 +0200
 Subject: [PATCH] Input: hardware timestamps, zero-alloc input queues, and SDL3
@@ -27,14 +27,13 @@ Subject: [PATCH] Input: hardware timestamps, zero-alloc input queues, and SDL3
  osu.Framework/Platform/ISDLWindow.cs          |   6 +
  .../Platform/SDL2/SDL2Window.Input.cs         |   2 +
  .../Platform/SDL3/SDL3DesktopWindow.cs        |  19 +-
- .../Platform/SDL3/SDL3Window.Input.cs         | 133 +++++-
- osu.Framework/Platform/SDL3/SDL3Window.cs     | 345 ++++++++++----
- .../Platform/Windows/Native/Execution.cs      |  26 ++
+ .../Platform/SDL3/SDL3Window.Input.cs         | 123 ++++-
+ osu.Framework/Platform/SDL3/SDL3Window.cs     | 336 ++++++++++----
+ .../Platform/Windows/Native/Execution.cs      |   1 +
  .../Windows/Native/WindowsNativeSleep.cs      |   3 +-
- .../Platform/Windows/SDL3WindowsWindow.cs     |  74 ++++
  .../Windows/WindowsMouseHandler.SDL2.cs       |   4 +-
  .../Testing/Input/ManualInputManager.cs       |  13 +-
- 26 files changed, 1534 insertions(+), 206 deletions(-)
+ 25 files changed, 1417 insertions(+), 205 deletions(-)
  create mode 100644 osu.Framework.Tests/Input/TimestampedInputTest.cs
 
 diff --git a/osu.Framework.Android/AndroidGameSurface.cs b/osu.Framework.Android/AndroidGameSurface.cs
@@ -1815,7 +1814,7 @@ index e83e2a30f..76a9143c4 100644
              base.UpdateWindowStateAndSize(state, display, displayMode);
          }
 diff --git a/osu.Framework/Platform/SDL3/SDL3Window.Input.cs b/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
-index caf8cd3b9..67b139e18 100644
+index caf8cd3b9..96c0c7d8f 100644
 --- a/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
 +++ b/osu.Framework/Platform/SDL3/SDL3Window.Input.cs
 @@ -33,6 +33,8 @@ private void setupInput(FrameworkConfigManager config)
@@ -2075,25 +2074,8 @@ index caf8cd3b9..67b139e18 100644
              var button = (TabletPenButton)(evtPenButton.button - first_pen_button);
  
              if (button >= TabletPenButton.Primary && button <= TabletPenButton.Button8)
-@@ -616,7 +719,15 @@ private MouseButton mouseButtonFromEvent(SDLButton button)
-         /// Update the host window manager's cursor position based on a location relative to window coordinates.
-         /// </summary>
-         /// <param name="mousePosition">A position inside the window.</param>
--        public void UpdateMousePosition(Vector2 mousePosition) => ScheduleCommand(() => SDL_WarpMouseInWindow(SDLWindowHandle, mousePosition.X / Scale, mousePosition.Y / Scale));
-+        public void UpdateMousePosition(Vector2 mousePosition) => ScheduleCommand(() =>
-+        {
-+            SDL_WarpMouseInWindow(SDLWindowHandle, mousePosition.X / Scale, mousePosition.Y / Scale);
-+            OnCursorWarped();
-+        });
-+
-+        protected virtual void OnCursorWarped()
-+        {
-+        }
- 
-         private void updateConfineMode()
-         {
 diff --git a/osu.Framework/Platform/SDL3/SDL3Window.cs b/osu.Framework/Platform/SDL3/SDL3Window.cs
-index f6dacf11e..79989bddb 100644
+index f6dacf11e..a179a8cd9 100644
 --- a/osu.Framework/Platform/SDL3/SDL3Window.cs
 +++ b/osu.Framework/Platform/SDL3/SDL3Window.cs
 @@ -2,10 +2,13 @@
@@ -2149,6 +2131,15 @@ index f6dacf11e..79989bddb 100644
                  ObjectHandle.Dispose();
                  throw new InvalidOperationException($"Failed to initialise SDL: {SDL_GetError()}");
              }
+@@ -236,7 +260,7 @@ public virtual void Create()
+             SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS, "0"u8).LogErrorIfFailed();
+             SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0"u8).LogErrorIfFailed();
+             SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition"u8).LogErrorIfFailed();
+-            SDL_SetHint(SDL_HINT_WINDOWS_RAW_KEYBOARD, "1"u8).LogErrorIfFailed();
++            SDL_SetHint(SDL_HINT_WINDOWS_RAW_MOUSE_NOLEGACY, "1"u8).LogErrorIfFailed();
+ 
+             if (int.TryParse(SDL_GetHint(SDL_HINT_EVENT_LOGGING), out int level))
+                 sdlEventLoggingVerbosity = level;
 @@ -246,10 +270,13 @@ public virtual void Create()
              if (SDLWindowHandle == null)
                  throw new InvalidOperationException($"Failed to create SDL window. SDL Error: {SDL_GetError()}");
@@ -2172,7 +2163,7 @@ index f6dacf11e..79989bddb 100644
              if (SDL_AddEventWatch(&eventWatch, ObjectHandle.Handle).LogErrorIfFailed())
                  eventWatchInstalled = true;
  
-@@ -338,131 +367,287 @@ private void logFilteredEvent(SDL_Event e)
+@@ -338,131 +367,280 @@ private void logFilteredEvent(SDL_Event e)
          /// See: https://wiki.libsdl.org/SDL3/SDL_EventType#android_ios_and_winrt_events
          /// </remarks>
          /// <returns>A <c>bool</c> denoting whether to keep the event. <c>false</c> will drop the event.</returns>
@@ -2222,36 +2213,15 @@ index f6dacf11e..79989bddb 100644
 +
 +            int remaining = max_off_thread_events_per_drain;
 +            int head = offThreadRingHead;
-+            int tail = Volatile.Read(ref offThreadRingTail);
-+
-+            while (head != tail && remaining > 0)
-+            {
-+                SDL_Event e = ring[head].Event;
-+                long captureTicks = ring[head].CaptureTimestamp;
-+                head = (head + 1) & off_thread_event_ring_mask;
-+                Volatile.Write(ref offThreadRingHead, head);
-+
-+                dispatchFilteredInputEvent(in e, captureTicks);
-+                remaining--;
-+            }
++            drainOffThreadRing(ring, ref head, Volatile.Read(ref offThreadRingTail), ref remaining);
 +
 +            if (remaining == 0 || Volatile.Read(ref offThreadOverflowCount) == 0)
 +                return;
 +
 +            // Overflow is active, so the producer will not write to the ring until overflow drains to zero.
 +            // Finish any ring entries written before overflow started to preserve strict FIFO order.
-+            tail = Volatile.Read(ref offThreadRingTail);
-+
-+            while (head != tail && remaining > 0)
-+            {
-+                SDL_Event e = ring[head].Event;
-+                long captureTicks = ring[head].CaptureTimestamp;
-+                head = (head + 1) & off_thread_event_ring_mask;
-+                Volatile.Write(ref offThreadRingHead, head);
-+
-+                dispatchFilteredInputEvent(in e, captureTicks);
-+                remaining--;
-+            }
++            int tail = Volatile.Read(ref offThreadRingTail);
++            drainOffThreadRing(ring, ref head, tail, ref remaining);
 +
 +            if (head != tail || remaining == 0)
 +                return;
@@ -2282,6 +2252,20 @@ index f6dacf11e..79989bddb 100644
 +                    return;
 +
 +                dispatchFilteredInputEvent(in overflowItem.Event, overflowItem.CaptureTimestamp);
++                remaining--;
++            }
++        }
++
++        private void drainOffThreadRing(BufferedRawEvent* ring, ref int head, int tail, ref int remaining)
++        {
++            while (head != tail && remaining > 0)
++            {
++                SDL_Event e = ring[head].Event;
++                long captureTicks = ring[head].CaptureTimestamp;
++                head = (head + 1) & off_thread_event_ring_mask;
++                Volatile.Write(ref offThreadRingHead, head);
++
++                dispatchFilteredInputEvent(in e, captureTicks);
 +                remaining--;
 +            }
 +        }
@@ -2534,25 +2518,17 @@ index f6dacf11e..79989bddb 100644
          }
  
          protected void HandleEventFromWatch(SDL_Event evt)
-@@ -618,12 +803,16 @@ private void setSDLIcon(Image<Rgba32> image)
-         private const int events_per_peep = 64;
-         private readonly SDL_Event[] events = new SDL_Event[events_per_peep];
- 
-+        protected virtual void PumpSDLEvents() => SDL_PumpEvents();
-+
-         /// <summary>
-         /// Poll for all pending events.
+@@ -623,7 +801,9 @@ private void setSDLIcon(Image<Rgba32> image)
          /// </summary>
          private void pollSDLEvents()
          {
--            SDL_PumpEvents();
 +            drainOffThreadEvents();
-+            PumpSDLEvents();
+             SDL_PumpEvents();
 +            drainOffThreadEvents();
  
              int eventsRead;
  
-@@ -767,6 +956,12 @@ public void Dispose()
+@@ -767,6 +947,12 @@ public void Dispose()
              Close();
              releaseSdlSubsystems();
  
@@ -2566,50 +2542,17 @@ index f6dacf11e..79989bddb 100644
          }
  
 diff --git a/osu.Framework/Platform/Windows/Native/Execution.cs b/osu.Framework/Platform/Windows/Native/Execution.cs
-index ef0edb4a3..b9cd04bf8 100644
+index ef0edb4a3..49b464b12 100644
 --- a/osu.Framework/Platform/Windows/Native/Execution.cs
 +++ b/osu.Framework/Platform/Windows/Native/Execution.cs
-@@ -46,7 +46,22 @@ internal enum CreateWaitableTimerFlags : uint
+@@ -46,6 +46,7 @@ internal enum CreateWaitableTimerFlags : uint
          internal const uint WAIT_OBJECT_0 = 0x00000000;
          internal const uint WAIT_TIMEOUT = 0x00000102;
          internal const uint WAIT_FAILED = 0xffffffff;
 +        internal const uint QS_MOUSEMOVE = 0x0002;
          internal const uint QS_ALLINPUT = 0x04ff;
-+        internal const uint PM_REMOVE = 0x0001;
-+        internal const uint WM_MOUSEMOVE = 0x0200;
-+
-+        [StructLayout(LayoutKind.Sequential)]
-+        internal struct MSG
-+        {
-+            public IntPtr HWnd;
-+            public uint Message;
-+            public nuint WParam;
-+            public nint LParam;
-+            public uint Time;
-+            public int PtX;
-+            public int PtY;
-+        }
  
          [DllImport("kernel32.dll")]
-         internal static extern bool WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-@@ -57,6 +72,17 @@ internal enum CreateWaitableTimerFlags : uint
-         [DllImport("user32.dll")]
-         internal static extern uint MsgWaitForMultipleObjects(uint nCount, [In] IntPtr[] lpHandles, bool bWaitAll, uint dwMilliseconds, uint dwWakeMask);
- 
-+        [DllImport("user32.dll", ExactSpelling = true)]
-+        [return: MarshalAs(UnmanagedType.Bool)]
-+        internal static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
-+
-+        [DllImport("user32.dll", ExactSpelling = true)]
-+        [return: MarshalAs(UnmanagedType.Bool)]
-+        internal static extern bool TranslateMessage(in MSG lpMsg);
-+
-+        [DllImport("user32.dll", ExactSpelling = true)]
-+        internal static extern nint DispatchMessageW(in MSG lpMsg);
-+
-         internal static FILETIME CreateFileTime(TimeSpan ts)
-         {
-             ulong ul = unchecked((ulong)-ts.Ticks);
 diff --git a/osu.Framework/Platform/Windows/Native/WindowsNativeSleep.cs b/osu.Framework/Platform/Windows/Native/WindowsNativeSleep.cs
 index 803df2b3f..262b0429c 100644
 --- a/osu.Framework/Platform/Windows/Native/WindowsNativeSleep.cs
@@ -2624,112 +2567,6 @@ index 803df2b3f..262b0429c 100644
  
                  if (result == Execution.WAIT_OBJECT_0 || result == Execution.WAIT_TIMEOUT)
                      return NativeSleepWakeReason.Timer;
-diff --git a/osu.Framework/Platform/Windows/SDL3WindowsWindow.cs b/osu.Framework/Platform/Windows/SDL3WindowsWindow.cs
-index d9eda8c1f..f945ebfae 100644
---- a/osu.Framework/Platform/Windows/SDL3WindowsWindow.cs
-+++ b/osu.Framework/Platform/Windows/SDL3WindowsWindow.cs
-@@ -2,6 +2,7 @@
- // See the LICENCE file in the repository root for full licence text.
- 
- using System;
-+using System.Diagnostics;
- using System.Drawing;
- using System.Runtime.InteropServices;
- using System.Runtime.Versioning;
-@@ -26,6 +27,11 @@ internal class SDL3WindowsWindow : SDL3DesktopWindow, IWindowsWindow
-         private const int large_icon_size = 256;
-         private const int small_icon_size = 16;
- 
-+        private const int max_windows_messages_per_pump = 64;
-+        private static readonly long max_windows_message_pump_ticks = Math.Max(1, Stopwatch.Frequency / 2000);
-+
-+        private uint lastCursorWarpTick;
-+
-         private Icon? smallIcon;
-         private Icon? largeIcon;
- 
-@@ -43,6 +49,73 @@ public override void Create()
-                 Native.Input.SetWindowFeedbackSetting(WindowHandle, feedbackType, false);
-         }
- 
-+        protected override void OnCursorWarped()
-+        {
-+            uint tick = unchecked((uint)Environment.TickCount);
-+            lastCursorWarpTick = tick == 0 ? 1u : tick;
-+        }
-+
-+        protected override void PumpSDLEvents()
-+        {
-+            if (!SDL_GetHintBoolean(SDL_HINT_WINDOWS_ENABLE_MESSAGELOOP, true))
-+            {
-+                base.PumpSDLEvents();
-+                return;
-+            }
-+
-+            pumpWindowsMessages();
-+
-+            if (SDL_SetHint(SDL_HINT_WINDOWS_ENABLE_MESSAGELOOP, "0"u8))
-+            {
-+                try
-+                {
-+                    base.PumpSDLEvents();
-+                }
-+                finally
-+                {
-+                    SDL_SetHint(SDL_HINT_WINDOWS_ENABLE_MESSAGELOOP, "1"u8);
-+                }
-+            }
-+            else
-+            {
-+                base.PumpSDLEvents();
-+            }
-+        }
-+
-+        private void pumpWindowsMessages()
-+        {
-+            long deadline = Stopwatch.GetTimestamp() + max_windows_message_pump_ticks;
-+
-+            for (int i = 0; i < max_windows_messages_per_pump; i++)
-+            {
-+                if (!Execution.PeekMessageW(out Execution.MSG msg, IntPtr.Zero, 0, 0, Execution.PM_REMOVE))
-+                    break;
-+
-+                if (shouldDispatchMessage(in msg))
-+                {
-+                    Execution.TranslateMessage(in msg);
-+                    Execution.DispatchMessageW(in msg);
-+                }
-+
-+                if (Stopwatch.GetTimestamp() >= deadline)
-+                    break;
-+            }
-+        }
-+
-+        private bool shouldDispatchMessage(in Execution.MSG msg)
-+        {
-+            if (msg.Message == Execution.WM_MOUSEMOVE && lastCursorWarpTick != 0)
-+            {
-+                // Match SDL3's WIN_PumpEvents filter that discards synthetic WM_MOUSEMOVE generated by SetCursorPos.
-+                if (unchecked((int)(lastCursorWarpTick - msg.Time + 1u)) > 0)
-+                    return false;
-+
-+                lastCursorWarpTick = 0;
-+            }
-+
-+            return true;
-+        }
-+
-         protected override bool HandleEventFromFilter(SDL_Event e)
-         {
-             switch (e.Type)
-@@ -73,6 +146,7 @@ private void warpCursorFromFocusLoss()
-             {
-                 var pt = PointToScreen(new Point((int)LastMousePosition.Value.X, (int)LastMousePosition.Value.Y));
-                 SDL_WarpMouseGlobal(pt.X, pt.Y).LogErrorIfFailed(); // this directly calls the SetCursorPos win32 API
-+                OnCursorWarped();
-             }
-         }
- 
 diff --git a/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs b/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs
 index ae9cb3c7f..a9ed284c3 100644
 --- a/osu.Framework/Platform/Windows/WindowsMouseHandler.SDL2.cs

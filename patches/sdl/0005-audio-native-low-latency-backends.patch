@@ -1,16 +1,16 @@
-From f7918fbf5f638455161832560c5811ad1a53b3d7 Mon Sep 17 00:00:00 2001
+From c8a3dd641c5479e87cb50f967bd2d285c6881913 Mon Sep 17 00:00:00 2001
 From: shavitush <3672466+shavitush@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 21:08:06 +0200
 Subject: [PATCH] Audio: lower native latency across CoreAudio, AAudio, WASAPI,
  and PipeWire
 
 ---
- src/audio/aaudio/SDL_aaudio.c       | 24 +++++++++------
+ src/audio/aaudio/SDL_aaudio.c       | 24 ++++++++++--------
  src/audio/aaudio/SDL_aaudiofuncs.h  |  2 +-
- src/audio/coreaudio/SDL_coreaudio.m | 33 +++++++++++++++++++-
- src/audio/pipewire/SDL_pipewire.c   | 11 +++++++
- src/audio/wasapi/SDL_wasapi.c       | 48 +++++++++++++++--------------
- 5 files changed, 83 insertions(+), 35 deletions(-)
+ src/audio/coreaudio/SDL_coreaudio.m | 33 +++++++++++++++++++++++-
+ src/audio/pipewire/SDL_pipewire.c   | 11 ++++++++
+ src/audio/wasapi/SDL_wasapi.c       | 39 +++++++++++++++++------------
+ 5 files changed, 81 insertions(+), 28 deletions(-)
 
 diff --git a/src/audio/aaudio/SDL_aaudio.c b/src/audio/aaudio/SDL_aaudio.c
 index 6e92dce..3eb4ff0 100644
@@ -177,7 +177,7 @@ index f9ae360..0017a58 100644
      return (Uint8 *) spa_buf->datas[0].data;
  }
 diff --git a/src/audio/wasapi/SDL_wasapi.c b/src/audio/wasapi/SDL_wasapi.c
-index 54957f4..f50f298 100644
+index 54957f4..0945e4a 100644
 --- a/src/audio/wasapi/SDL_wasapi.c
 +++ b/src/audio/wasapi/SDL_wasapi.c
 @@ -730,18 +730,6 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
@@ -199,35 +199,7 @@ index 54957f4..f50f298 100644
      newspec.freq = waveformat->nSamplesPerSec;
  
      if (device->recording && device->hidden->isplayback) {
-@@ -762,25 +750,20 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
-         SDL_zero(audioProps);
-         audioProps.a.cbSize = sizeof(audioProps);
- 
--// Setting AudioCategory_GameChat breaks audio on several devices, including Behringer U-PHORIA UM2 and RODE NT-USB Mini.
--// We'll disable this for now until we understand more about what's happening.
--#if 0
-+        // Setting AudioCategory_GameChat breaks audio on several devices, including Behringer U-PHORIA UM2 and RODE NT-USB Mini.
-+        // Keep GameChat disabled, but honor Game, Communications, Movie, and Media stream roles.
-         const char *hint = SDL_GetHint(SDL_HINT_AUDIO_DEVICE_STREAM_ROLE);
-         if (hint && *hint) {
-             if (SDL_strcasecmp(hint, "Communications") == 0) {
-                 audioProps.a.eCategory = AudioCategory_Communications;
-             } else if (SDL_strcasecmp(hint, "Game") == 0) {
--                // We'll add support for GameEffects as distinct from GameMedia later when we add stream roles
-                 audioProps.a.eCategory = AudioCategory_GameEffects;
--            } else if (SDL_strcasecmp(hint, "GameChat") == 0) {
--                audioProps.a.eCategory = AudioCategory_GameChat;
-             } else if (SDL_strcasecmp(hint, "Movie") == 0) {
-                 audioProps.a.eCategory = AudioCategory_Movie;
-             } else if (SDL_strcasecmp(hint, "Media") == 0) {
-                 audioProps.a.eCategory = AudioCategory_Media;
-             }
-         }
--#endif
- 
-         if (WIN_IsWindows81OrGreater() &&
-             SDL_GetHintBoolean(SDL_HINT_AUDIO_DEVICE_RAW_STREAM, false)) {
-@@ -799,7 +782,9 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+@@ -799,7 +787,9 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
  #endif
  
  #ifdef __IAudioClient3_INTERFACE_DEFINED__
@@ -238,7 +210,7 @@ index 54957f4..f50f298 100644
      if (sharemode == AUDCLNT_SHAREMODE_SHARED) {
          IAudioClient3 *client3 = NULL;
          ret = IAudioClient_QueryInterface(client, &SDL_IID_IAudioClient3, (void **)&client3);
-@@ -810,9 +795,13 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+@@ -810,9 +800,13 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
              UINT32 max_period_in_frames = 0;
              ret = IAudioClient3_GetSharedModeEnginePeriod(client3, waveformat,
                                                            &default_period_in_frames, &fundamental_period_in_frames, &min_period_in_frames, &max_period_in_frames);
@@ -254,7 +226,7 @@ index 54957f4..f50f298 100644
                  period_in_frames = SDL_clamp(period_in_frames, min_period_in_frames, max_period_in_frames);
  
                  ret = IAudioClient3_InitializeSharedAudioStream(client3, streamflags, period_in_frames, waveformat, NULL);
-@@ -827,8 +816,21 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
+@@ -827,8 +821,21 @@ static bool mgmtthrtask_PrepDevice(void *userdata)
      }
  #endif
  
