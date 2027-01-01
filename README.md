@@ -1,6 +1,6 @@
 # lazer-but-fast
 
-This is an unofficial patchset and proof-of-concept build for osu!lazer. It is not affiliated with, endorsed by, or supported by ppy Pty Ltd. Unofficial builds cannot submit scores to official osu! leaderboards.
+This is an unofficial patchset and proof-of-concept build for osu!lazer. It is not affiliated with, endorsed by, or supported by ppy Pty Ltd. Unofficial builds cannot use online connectivity at all (whether for score submission or any online usage).
 
 ## Click [here](https://github.com/shavitush/lazer-but-fast/releases/latest) to download for Windows/Linux/macOS/Android
 
@@ -19,7 +19,7 @@ osu! doesn't accept contributions at the moment; so this patchset cannot be merg
 That however, isn't to discredit the benefit of the patches here. They still do work, target real issues in the game and they're valid.  
 If osu! opens to external contributors again, you're more than welcome to pick a patch (or many patches) then reimplement the ideas behind them & submit upstream.
 
-peppy is heavily against downstream forks/patches using the osu! name trademark, especially if there's any AI use, even if there's no profit to be made. So this project is just named "lazer-but-fast" and it also includes a patch to remove the osu! branding from the game entirely. The prebuilt release is copyright-compliant, includes all licenses, and excludes every asset that is problematic. If there's any issue with any of the bundled assets being used, let me know instead of sending a DMCA request and I'll remove the problematic assets & replace them with free variants.
+peppy is heavily against downstream forks/patches using the osu! name trademark, especially if there's any AI use, even if there's no profit to be made. So this project is just named "lazer-but-fast" and it also includes a patch to remove the osu! branding from the game entirely. The prebuilt release is copyright-compliant, includes all licenses, and excludes every asset that is problematic. If there's any issue with any of the bundled assets/code being used, let me know instead of sending a DMCA request and I'll remove the problematic assets & replace them with free variants.
 
 ## Applying
 
@@ -130,6 +130,7 @@ Every measured number came from my setup, during my profiling while running the 
 - [0011](patches/osu/0011-beatmap-decoder-replays-and-scoring.patch) Replace string-splitting allocations in `LegacyBeatmapDecoder`, `Parsing`, and `ConvertHitObjectParser` with span-based parsing, cache `SliderPath` calculations, trim `HitObject` start-time subscriptions, add allocation-free action sequence checks across `ReplayInputHandler` and ruleset replay handlers, and remove LINQ allocations in `ScoreProcessor` and `ScoreInfoExtensions`.
 - [0012](patches/osu/0012-android-build-manifest-and-props.patch) Reference the local patched `osu.Framework.Android` project in `osu.Android.props`, strip `linux-*` NuGet glibc fallbacks, declare required Vulkan 1.0 support, `android:appCategory="game"`, `<profileable android:shell="true" />`, and `${applicationId}.fileprovider` in `AndroidManifest.xml`, and support optional `AndroidEnvironmentFile` overrides.
 - [0013](patches/osu/0013-copyright.patch) Replace commercial Torus and Venera fonts with SIL OFL 1.1 Outfit, Plus Jakarta Sans, and Orbitron atlases, replace osu! logos, desktop icons, and Android launcher drawables with generic `lazer` artwork, rename the desktop binary to `lazer` and Android package ID to `it.shav.lazer.fast`, update visible UI branding, and remove ppy's Discord Rich Presence client ID. Skip this patch to keep upstream osu! branding and fonts.
+- [0014](patches/osu/0014-disable-online-services.patch) Replace `APIAccess` with `OfflineAPIAccess`, clear `ppy.sh` URLs and OAuth client credentials from endpoint configurations, block `TrustedDomainOnlineStore` HTTP fetches, and disable `LocalCachedBeatmapMetadataSource` downloads, `OnlineMenuBanner` polling, GitHub update checks, and Sentry initialization.
 
 ## Licence and trademark
 

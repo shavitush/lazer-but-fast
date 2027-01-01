@@ -1,0 +1,642 @@
+From 1b20e08d59cb3b327db26cff214e5962d0ae616a Mon Sep 17 00:00:00 2001
+From: shavitush <3672466+shavitush@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:54:10 +0200
+Subject: [PATCH] Online: disable ppy.sh connectivity, updater, and Sentry
+ error reporting
+
+- Add OfflineAPIAccess and wire it in OsuGameBase in place of APIAccess, disabling OAuth, REST API calls, WebSocket notifications, SignalR spectator/multiplayer/metadata hubs, chat polling, and online beatmap lookups on import.
+- Clear ppy.sh endpoints and hardcoded OAuth client credentials from ProductionEndpointConfiguration and DevelopmentEndpointConfiguration while keeping localhost URLs so link formatting and ExternalLinkOpener stay valid.
+- Make TrustedDomainOnlineStore return null without performing HTTP requests so avatars, covers, medals, and audio previews do not contact ppy.sh.
+- Disable online.db.bz2 downloads in LocalCachedBeatmapMetadataSource, menu-content.json polling in OnlineMenuBanner, GitHub update checks in UpdateManager, and Sentry initialisation in SentryLogger.
+---
+ .../LocalCachedBeatmapMetadataSource.cs       | 124 +-----------
+ osu.Game/Online/API/OfflineAPIAccess.cs       | 179 ++++++++++++++++++
+ .../DevelopmentEndpointConfiguration.cs       |  14 +-
+ .../Online/ProductionEndpointConfiguration.cs |  14 +-
+ osu.Game/Online/TrustedDomainOnlineStore.cs   |  21 +-
+ osu.Game/OsuGameBase.cs                       |   6 +-
+ osu.Game/Screens/Menu/OnlineMenuBanner.cs     |  39 +---
+ osu.Game/Updater/UpdateManager.cs             |   4 +-
+ osu.Game/Utils/SentryLogger.cs                |  25 +--
+ 9 files changed, 211 insertions(+), 215 deletions(-)
+ create mode 100644 osu.Game/Online/API/OfflineAPIAccess.cs
+
+diff --git a/osu.Game/Beatmaps/LocalCachedBeatmapMetadataSource.cs b/osu.Game/Beatmaps/LocalCachedBeatmapMetadataSource.cs
+index d5edc067b8..a3e7d2f03a 100644
+--- a/osu.Game/Beatmaps/LocalCachedBeatmapMetadataSource.cs
++++ b/osu.Game/Beatmaps/LocalCachedBeatmapMetadataSource.cs
+@@ -7,13 +7,9 @@
+ using System.IO;
+ using System.Threading.Tasks;
+ using Microsoft.Data.Sqlite;
+-using osu.Framework.Development;
+-using osu.Framework.IO.Network;
+ using osu.Framework.Logging;
+ using osu.Framework.Platform;
+ using osu.Game.Database;
+-using SharpCompress.Compressors;
+-using SharpCompress.Compressors.BZip2;
+ using SQLitePCL;
+ 
+ namespace osu.Game.Beatmaps
+@@ -26,9 +22,6 @@ public class LocalCachedBeatmapMetadataSource : IOnlineBeatmapMetadataSource
+     {
+         private readonly Storage storage;
+ 
+-        private FileWebRequest? cacheDownloadRequest;
+-        private Task? ongoingFetchTask;
+-
+         private const string cache_database_name = @"online.db";
+ 
+         public LocalCachedBeatmapMetadataSource(Storage storage)
+@@ -45,40 +38,9 @@ public LocalCachedBeatmapMetadataSource(Storage storage)
+             }
+ 
+             this.storage = storage;
+-
+-            if (shouldFetchCache())
+-                FetchCache();
+         }
+ 
+-        private bool shouldFetchCache()
+-        {
+-            // avoid downloading / using cache for unit tests.
+-            if (DebugUtils.IsNUnitRunning)
+-                return false;
+-
+-            if (!storage.Exists(cache_database_name))
+-            {
+-                log(@"Fetching local cache because it does not exist.");
+-                return true;
+-            }
+-
+-            // periodically update the cache to include newer beatmaps.
+-            var fileInfo = new FileInfo(storage.GetFullPath(cache_database_name));
+-
+-            if (fileInfo.LastWriteTime < DateTime.Now.AddMonths(-1))
+-            {
+-                log($@"Refetching local cache because it was last written to on {fileInfo.LastWriteTime}.");
+-                return true;
+-            }
+-
+-            return false;
+-        }
+-
+-        public bool Available =>
+-            // no download in progress.
+-            cacheDownloadRequest == null
+-            // cached database exists on disk.
+-            && storage.Exists(cache_database_name);
++        public bool Available => storage.Exists(cache_database_name);
+ 
+         public bool TryLookup(BeatmapInfo beatmapInfo, [NotNullWhen(true)] out OnlineBeatmapMetadata? onlineMetadata)
+         {
+@@ -127,12 +89,7 @@ public bool TryLookup(BeatmapInfo beatmapInfo, [NotNullWhen(true)] out OnlineBea
+                 {
+                     case 26: // SQLITE_NOTADB
+                     case 11: // SQLITE_CORRUPT
+-                        // only attempt purge & re-download if there is no other refetch in progress
+-                        if (cacheDownloadRequest != null)
+-                            return false;
+-
+                         tryPurgeCache();
+-                        FetchCache();
+                         return false;
+                 }
+ 
+@@ -169,83 +126,7 @@ private SqliteConnection getConnection() =>
+         /// <summary>
+         /// Force an immediate fetch of the latest cache database.
+         /// </summary>
+-        public Task FetchCache()
+-        {
+-            // This is guarded in the local call, but also included as a safety
+-            // for any incorrect public usage.
+-            if (DebugUtils.IsNUnitRunning)
+-                return Task.CompletedTask;
+-
+-            if (ongoingFetchTask != null && !ongoingFetchTask.IsCompleted)
+-                return ongoingFetchTask;
+-
+-            bool isRefetch = storage.Exists(cache_database_name);
+-
+-            string cacheFilePath = storage.GetFullPath(cache_database_name);
+-            string compressedCacheFilePath = Path.ChangeExtension(Path.GetRandomFileName(), @"bz2");
+-
+-            cacheDownloadRequest = new FileWebRequest(compressedCacheFilePath, $@"https://assets.ppy.sh/client-resources/{cache_database_name}.bz2?{DateTimeOffset.UtcNow:yyyyMMdd}");
+-
+-            cacheDownloadRequest.Failed += ex =>
+-            {
+-                File.Delete(compressedCacheFilePath);
+-
+-                // don't clobber the cache when refetching if the download didn't succeed. seems excessive.
+-                // consequently, also null the download request to allow the existing cache to be used (see `Available`).
+-                if (isRefetch)
+-                    cacheDownloadRequest = null;
+-                else
+-                    File.Delete(cacheFilePath);
+-
+-                log($@"Online cache download failed: {ex}");
+-            };
+-
+-            cacheDownloadRequest.Finished += () =>
+-            {
+-                try
+-                {
+-                    // `SqliteConnection` by default uses pooling.
+-                    // disposing an `SqliteConnection` is not enough to get `Microsoft.Data.Sqlite` to close the database file.
+-                    // this means that overwriting the file may fail if the pools are not cleared before trying.
+-                    // this fails especially loudly on Windows because of Windows file delete semantics being exclusive-write
+-                    // rather than Unix's "file is marked for deletion after last reader closes the fd".
+-                    SqliteConnection.ClearAllPools();
+-
+-                    using (var stream = File.OpenRead(cacheDownloadRequest.Filename))
+-                    using (var outStream = storage.CreateFileSafely(cache_database_name))
+-                    {
+-                        using (var bz2 = BZip2Stream.Create(stream, CompressionMode.Decompress, false))
+-                            bz2.CopyTo(outStream);
+-                    }
+-
+-                    // set to null on completion to allow lookups to begin using the new source
+-                    cacheDownloadRequest = null;
+-                    log(@"Local cache fetch completed successfully.");
+-                }
+-                catch (Exception ex)
+-                {
+-                    log($@"Online cache extraction failed: {ex}");
+-                    // at this point clobber the cache regardless of whether we're refetching, because by this point who knows what state the cache file is in.
+-                    File.Delete(cacheFilePath);
+-                }
+-                finally
+-                {
+-                    File.Delete(compressedCacheFilePath);
+-                }
+-            };
+-
+-            return ongoingFetchTask = Task.Run(async () =>
+-            {
+-                try
+-                {
+-                    await cacheDownloadRequest.PerformAsync().ConfigureAwait(false);
+-                }
+-                catch
+-                {
+-                    // Prevent throwing unobserved exceptions, as they will be logged from the network request to the log file anyway.
+-                }
+-            });
+-        }
++        public Task FetchCache() => Task.CompletedTask;
+ 
+         public bool IsAtLeastVersion(int version)
+         {
+@@ -426,7 +307,6 @@ private void logForModel(BeatmapSetInfo set, string message) =>
+ 
+         public void Dispose()
+         {
+-            cacheDownloadRequest?.Dispose();
+         }
+     }
+ }
+diff --git a/osu.Game/Online/API/OfflineAPIAccess.cs b/osu.Game/Online/API/OfflineAPIAccess.cs
+new file mode 100644
+index 0000000000..eb13c54e62
+--- /dev/null
++++ b/osu.Game/Online/API/OfflineAPIAccess.cs
+@@ -0,0 +1,179 @@
++// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
++// See the LICENCE file in the repository root for full licence text.
++
++using System;
++using System.Collections.Generic;
++using System.Threading;
++using System.Threading.Tasks;
++using osu.Framework.Bindables;
++using osu.Framework.Graphics;
++using osu.Framework.Localisation;
++using osu.Game.Localisation;
++using osu.Game.Online.API.Requests.Responses;
++using osu.Game.Online.Chat;
++using osu.Game.Online.Notifications.WebSocket;
++
++namespace osu.Game.Online.API
++{
++    public partial class OfflineAPIAccess : Component, IAPIProvider
++    {
++        private const string offline_error_message = @"Online services are disabled in this unofficial build.";
++
++        private readonly OsuGameBase game;
++        private readonly OfflineLocalUserState localUserState = new OfflineLocalUserState();
++        private readonly Bindable<APIState> state = new Bindable<APIState>(APIState.Offline);
++
++        public IBindable<APIUser> LocalUser => localUserState.User;
++
++        public ILocalUserState LocalUserState => localUserState;
++
++        public string ScoreProcessingNoticeUrl => string.Empty;
++
++        public Language Language => game.CurrentLanguage.Value;
++
++        public string AccessToken => string.Empty;
++
++        public Guid SessionIdentifier { get; } = Guid.NewGuid();
++
++        public bool IsLoggedIn => false;
++
++        public string ProvidedUsername => string.Empty;
++
++        public EndpointConfiguration Endpoints { get; }
++
++        public int APIVersion => 0;
++
++        public Exception? LastLoginError { get; private set; }
++
++        public IBindable<APIState> State => state;
++
++        public IBindable<LocalisableString?> UserFacingOutageMessage { get; } = new Bindable<LocalisableString?>();
++
++        public SessionVerificationMethod? SessionVerificationMethod => null;
++
++        public INotificationsClient NotificationsClient { get; } = new OfflineNotificationsClient();
++
++        public OfflineAPIAccess(OsuGameBase game, EndpointConfiguration endpoints)
++        {
++            this.game = game;
++            Endpoints = endpoints;
++        }
++
++        public void Queue(APIRequest request) => failRequest(request);
++
++        public void Perform(APIRequest request) => failRequest(request);
++
++        public Task PerformAsync(APIRequest request)
++        {
++            failRequest(request);
++            return Task.CompletedTask;
++        }
++
++        public void Login(string username, string password)
++        {
++            LastLoginError = new APIException(offline_error_message, null);
++            state.TriggerChange();
++        }
++
++        public void AuthenticateSecondFactor(string code)
++        {
++        }
++
++        public void Logout()
++        {
++        }
++
++        void IAPIProvider.Schedule(Action action) => base.Schedule(action);
++
++        public IHubClientConnector? GetHubConnector(string clientName, string endpoint) => null;
++
++        public IChatClient GetChatClient() => new OfflineChatClient();
++
++        public RegistrationRequest.RegistrationRequestErrors CreateAccount(string email, string username, string password)
++            => new RegistrationRequest.RegistrationRequestErrors
++            {
++                Message = offline_error_message,
++            };
++
++        private void failRequest(APIRequest request)
++        {
++            request.AttachAPI(this);
++            request.Fail(new APIException(offline_error_message, null));
++        }
++
++        private sealed class OfflineLocalUserState : ILocalUserState
++        {
++            public Bindable<APIUser> User { get; } = new Bindable<APIUser>(new GuestUser());
++
++            public BindableList<APIRelation> Friends { get; } = new BindableList<APIRelation>();
++            public BindableList<APIRelation> Blocks { get; } = new BindableList<APIRelation>();
++            public BindableList<int> FavouriteBeatmapSets { get; } = new BindableList<int>();
++
++            IBindable<APIUser> ILocalUserState.User => User;
++            IBindableList<APIRelation> ILocalUserState.Friends => Friends;
++            IBindableList<APIRelation> ILocalUserState.Blocks => Blocks;
++            IBindableList<int> ILocalUserState.FavouriteBeatmapSets => FavouriteBeatmapSets;
++
++            public void UpdateFriends()
++            {
++            }
++
++            public void UpdateBlocks()
++            {
++            }
++
++            public void UpdateFavouriteBeatmapSets()
++            {
++            }
++        }
++
++        private sealed class OfflineNotificationsClient : INotificationsClient
++        {
++            public IBindable<bool> IsConnected { get; } = new BindableBool();
++
++            public event Action<SocketMessage>? MessageReceived
++            {
++                add { }
++                remove { }
++            }
++
++            public Task SendAsync(SocketMessage message, CancellationToken? cancellationToken = null)
++                => Task.FromException(new InvalidOperationException(offline_error_message));
++        }
++
++        private sealed class OfflineChatClient : IChatClient
++        {
++            public event Action<Channel>? ChannelJoined
++            {
++                add { }
++                remove { }
++            }
++
++            public event Action<Channel>? ChannelParted
++            {
++                add { }
++                remove { }
++            }
++
++            public event Action<List<Message>>? NewMessages
++            {
++                add { }
++                remove { }
++            }
++
++            public event Action? PresenceReceived
++            {
++                add { }
++                remove { }
++            }
++
++            public void RequestPresence()
++            {
++            }
++
++            public void Dispose()
++            {
++            }
++        }
++    }
++}
+diff --git a/osu.Game/Online/DevelopmentEndpointConfiguration.cs b/osu.Game/Online/DevelopmentEndpointConfiguration.cs
+index e36e36ee9f..e41edb7c49 100644
+--- a/osu.Game/Online/DevelopmentEndpointConfiguration.cs
++++ b/osu.Game/Online/DevelopmentEndpointConfiguration.cs
+@@ -7,13 +7,13 @@ public class DevelopmentEndpointConfiguration : EndpointConfiguration
+     {
+         public DevelopmentEndpointConfiguration()
+         {
+-            WebsiteUrl = APIUrl = @"https://dev.ppy.sh";
+-            APIClientSecret = @"3LP2mhUrV89xxzD1YKNndXHEhWWCRLPNKioZ9ymT";
+-            APIClientID = "5";
+-            SpectatorUrl = $@"{APIUrl}/signalr/spectator";
+-            MultiplayerUrl = $@"{APIUrl}/signalr/multiplayer";
+-            MetadataUrl = $@"{APIUrl}/signalr/metadata";
+-            BeatmapSubmissionServiceUrl = $@"{APIUrl}/beatmap-submission";
++            WebsiteUrl = APIUrl = @"http://localhost";
++            APIClientSecret = string.Empty;
++            APIClientID = string.Empty;
++            SpectatorUrl = string.Empty;
++            MultiplayerUrl = string.Empty;
++            MetadataUrl = string.Empty;
++            BeatmapSubmissionServiceUrl = null;
+         }
+     }
+ }
+diff --git a/osu.Game/Online/ProductionEndpointConfiguration.cs b/osu.Game/Online/ProductionEndpointConfiguration.cs
+index 37ce2b64e1..62361fb075 100644
+--- a/osu.Game/Online/ProductionEndpointConfiguration.cs
++++ b/osu.Game/Online/ProductionEndpointConfiguration.cs
+@@ -7,13 +7,13 @@ public class ProductionEndpointConfiguration : EndpointConfiguration
+     {
+         public ProductionEndpointConfiguration()
+         {
+-            WebsiteUrl = APIUrl = @"https://osu.ppy.sh";
+-            APIClientSecret = @"FGc9GAtyHzeQDshWP5Ah7dega8hJACAJpQtw6OXk";
+-            APIClientID = "5";
+-            SpectatorUrl = "https://spectator.osu.ppy.sh/spectator";
+-            MultiplayerUrl = "https://spectator.osu.ppy.sh/multiplayer";
+-            MetadataUrl = "https://spectator.osu.ppy.sh/metadata";
+-            BeatmapSubmissionServiceUrl = "https://bss.ppy.sh";
++            WebsiteUrl = APIUrl = @"http://localhost";
++            APIClientSecret = string.Empty;
++            APIClientID = string.Empty;
++            SpectatorUrl = string.Empty;
++            MultiplayerUrl = string.Empty;
++            MetadataUrl = string.Empty;
++            BeatmapSubmissionServiceUrl = null;
+         }
+     }
+ }
+diff --git a/osu.Game/Online/TrustedDomainOnlineStore.cs b/osu.Game/Online/TrustedDomainOnlineStore.cs
+index 2b47f159e6..650577c327 100644
+--- a/osu.Game/Online/TrustedDomainOnlineStore.cs
++++ b/osu.Game/Online/TrustedDomainOnlineStore.cs
+@@ -1,23 +1,20 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
+-using System;
++using System.Threading;
++using System.Threading.Tasks;
+ using osu.Framework.IO.Stores;
+-using osu.Framework.Logging;
+ 
+ namespace osu.Game.Online
+ {
+-    public sealed class TrustedDomainOnlineStore : OnlineStore
++    public sealed class TrustedDomainOnlineStore : OnlineStore, IResourceStore<byte[]>
+     {
+-        protected override string GetLookupUrl(string url)
+-        {
+-            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !uri.Host.EndsWith(@".ppy.sh", StringComparison.OrdinalIgnoreCase))
+-            {
+-                Logger.Log($@"Blocking resource lookup from external website: {url}", LoggingTarget.Network, LogLevel.Important);
+-                return string.Empty;
+-            }
++        public override byte[] Get(string url) => null!;
+ 
+-            return url;
+-        }
++        public new Task<byte[]> GetAsync(string url, CancellationToken cancellationToken = default) => Task.FromResult<byte[]>(null!);
++
++        Task<byte[]> IResourceStore<byte[]>.GetAsync(string name, CancellationToken cancellationToken) => Task.FromResult<byte[]>(null!);
++
++        protected override string GetLookupUrl(string url) => string.Empty;
+     }
+ }
+diff --git a/osu.Game/OsuGameBase.cs b/osu.Game/OsuGameBase.cs
+index f8670ec828..48bbb7aaad 100644
+--- a/osu.Game/OsuGameBase.cs
++++ b/osu.Game/OsuGameBase.cs
+@@ -326,7 +326,7 @@ private void load(ReadableKeyCombinationProvider keyCombinationProvider, Framewo
+ 
+             CurrentLanguage.BindValueChanged(val => frameworkLocale.Value = val.NewValue.ToCultureCode());
+ 
+-            dependencies.CacheAs(API ??= new APIAccess(this, LocalConfig, endpoints, VersionHash));
++            dependencies.CacheAs(API ??= new OfflineAPIAccess(this, endpoints));
+ 
+             var defaultBeatmap = new DummyWorkingBeatmap(Audio, Textures);
+ 
+@@ -335,7 +335,7 @@ private void load(ReadableKeyCombinationProvider keyCombinationProvider, Framewo
+             // ordering is important here to ensure foreign keys rules are not broken in ModelStore.Cleanup()
+             dependencies.Cache(ScoreManager = new ScoreManager(RulesetStore, () => BeatmapManager, Storage, realm, API, LocalConfig));
+ 
+-            dependencies.Cache(BeatmapManager = new BeatmapManager(Storage, realm, API, Audio, Resources, Host, defaultBeatmap, difficultyCache, performOnlineLookups: true));
++            dependencies.Cache(BeatmapManager = new BeatmapManager(Storage, realm, API, Audio, Resources, Host, defaultBeatmap, difficultyCache, performOnlineLookups: false));
+             dependencies.CacheAs<IWorkingBeatmapCache>(BeatmapManager);
+ 
+             dependencies.Cache(BeatmapDownloader = new BeatmapModelDownloader(BeatmapManager, API));
+@@ -393,6 +393,8 @@ private void load(ReadableKeyCombinationProvider keyCombinationProvider, Framewo
+             // add api components to hierarchy.
+             if (API is APIAccess apiAccess)
+                 base.Content.Add(apiAccess);
++            else if (API is OfflineAPIAccess offlineApi)
++                base.Content.Add(offlineApi);
+ 
+             base.Content.Add(SpectatorClient);
+             base.Content.Add(MultiplayerClient);
+diff --git a/osu.Game/Screens/Menu/OnlineMenuBanner.cs b/osu.Game/Screens/Menu/OnlineMenuBanner.cs
+index c94a438512..64f4b1017a 100644
+--- a/osu.Game/Screens/Menu/OnlineMenuBanner.cs
++++ b/osu.Game/Screens/Menu/OnlineMenuBanner.cs
+@@ -1,10 +1,8 @@
+ // Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+ // See the LICENCE file in the repository root for full licence text.
+ 
+-using System;
+ using System.Linq;
+ using System.Threading;
+-using System.Threading.Tasks;
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Graphics;
+@@ -15,7 +13,6 @@
+ using osu.Framework.Threading;
+ using osu.Framework.Utils;
+ using osu.Game.Graphics.Containers;
+-using osu.Game.Online.API.Requests;
+ using osu.Game.Online.API.Requests.Responses;
+ 
+ namespace osu.Game.Screens.Menu
+@@ -24,7 +21,7 @@ public partial class OnlineMenuBanner : VisibilityContainer
+     {
+         public double DelayBetweenRotation { get; set; } = 7500;
+ 
+-        public bool FetchOnlineContent { get; set; } = true;
++        public bool FetchOnlineContent { get; set; }
+ 
+         internal Bindable<APIMenuContent> Current { get; } = new Bindable<APIMenuContent>(new APIMenuContent());
+ 
+@@ -61,40 +58,6 @@ protected override void LoadComplete()
+             base.LoadComplete();
+ 
+             Current.BindValueChanged(loadNewImages, true);
+-            checkForUpdates();
+-        }
+-
+-        private void checkForUpdates()
+-        {
+-            if (!FetchOnlineContent)
+-                return;
+-
+-            var request = new GetMenuContentRequest();
+-            Task.Run(request.Perform)
+-                .ContinueWith(r =>
+-                {
+-                    if (!FetchOnlineContent)
+-                        return;
+-
+-                    if (r.IsCompletedSuccessfully)
+-                    {
+-                        Schedule(() =>
+-                        {
+-                            if (!FetchOnlineContent)
+-                                return;
+-
+-                            Current.Value = request.ResponseObject;
+-                        });
+-                    }
+-
+-                    // if the request failed, "observe" the exception.
+-                    // it isn't very important why this failed, as it's only for display.
+-                    // the inner error will be logged by framework mechanisms anyway.
+-                    if (r.IsFaulted)
+-                        _ = r.Exception;
+-
+-                    Scheduler.AddDelayed(checkForUpdates, TimeSpan.FromMinutes(5).TotalMilliseconds);
+-                });
+         }
+ 
+         /// <summary>
+diff --git a/osu.Game/Updater/UpdateManager.cs b/osu.Game/Updater/UpdateManager.cs
+index 091fe7061f..3b776c3bce 100644
+--- a/osu.Game/Updater/UpdateManager.cs
++++ b/osu.Game/Updater/UpdateManager.cs
+@@ -31,9 +31,7 @@ public partial class UpdateManager : CompositeDrawable
+         /// <summary>
+         /// Whether this UpdateManager should be or is capable of checking for updates.
+         /// </summary>
+-        public bool CanCheckForUpdate => game.IsDeployedBuild &&
+-                                         // only implementations will actually check for updates.
+-                                         GetType() != typeof(UpdateManager);
++        public bool CanCheckForUpdate => false;
+ 
+         public virtual ReleaseStream? FixedReleaseStream => null;
+ 
+diff --git a/osu.Game/Utils/SentryLogger.cs b/osu.Game/Utils/SentryLogger.cs
+index a1cee547e2..98251a6fbf 100644
+--- a/osu.Game/Utils/SentryLogger.cs
++++ b/osu.Game/Utils/SentryLogger.cs
+@@ -15,7 +15,6 @@
+ using osu.Framework.Allocation;
+ using osu.Framework.Bindables;
+ using osu.Framework.Configuration;
+-using osu.Framework.Development;
+ using osu.Framework.Logging;
+ using osu.Framework.Platform;
+ using osu.Framework.Statistics;
+@@ -40,35 +39,13 @@ public class SentryLogger : IDisposable
+     {
+         private IBindable<APIUser>? localUser;
+ 
+-        private readonly IDisposable? sentrySession;
++        private readonly IDisposable? sentrySession = null;
+ 
+         private readonly OsuGame game;
+ 
+         public SentryLogger(OsuGame game, Storage? storage = null)
+         {
+             this.game = game;
+-
+-            if (Environment.GetEnvironmentVariable("OSU_DISABLE_ERROR_REPORTING") == "1")
+-                return;
+-
+-            if (DebugUtils.IsNUnitRunning)
+-                return;
+-
+-            if (!game.IsDeployedBuild || !game.CreateEndpoints().WebsiteUrl.EndsWith(@".ppy.sh", StringComparison.Ordinal))
+-                return;
+-
+-            sentrySession = SentrySdk.Init(options =>
+-            {
+-                options.Dsn = string.Empty;
+-                options.AutoSessionTracking = true;
+-                options.IsEnvironmentUser = false;
+-                options.IsGlobalModeEnabled = true;
+-                options.CacheDirectoryPath = storage?.GetFullPath(string.Empty);
+-                // The reported release needs to match version as reported to Sentry in .github/workflows/sentry-release.yml
+-                options.Release = $"osu@{game.Version.Split('-').First()}";
+-            });
+-
+-            Logger.NewEntry += processLogEntry;
+         }
+ 
+         ~SentryLogger()
+-- 
+2.56.1
+
